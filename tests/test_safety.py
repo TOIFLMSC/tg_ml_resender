@@ -61,9 +61,31 @@ def test_round_and_epoch(tmp_path):
     with rep.db:
         rep.db.execute("INSERT INTO runs VALUES('old','','')")
     data.update(invalid=["p"], epoch=1)
+    data["posts"] = [{"id": "q", "seq": 2, "invalid": 0, "items": [{"key": "a" * 64}]}]
+    with pytest.raises(OSError):
+        rep.sync()
+    assert rep.epoch == 0 and not rep.synced
+    data["posts"] = []
     rep.sync()
     assert not rep.snapshot()
     assert not rep.db.execute("SELECT * FROM runs").fetchall()
+
+
+async def test_close_during_album_stops_controls(tmp_path):
+    s = fixture(tmp_path)
+
+    async def send_album(*args, **kwargs):
+        with s.db:
+            s.put("mode", "closed")
+        return [NS(message_id=1)]
+
+    bot = NS(send_media_group=send_album, send_message=AsyncMock())
+    pub = Publisher(
+        s, {**CFG, "delivery_enabled": True}, bot, NS(verify=AsyncMock(return_value=True))
+    )
+    with pytest.raises(ValueError, match="Paused"):
+        await pub.send(open_offer(s))
+    bot.send_message.assert_not_called()
 
 
 async def test_deleted_source_does_not_send(tmp_path):

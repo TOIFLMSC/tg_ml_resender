@@ -89,9 +89,9 @@ async function media(item,container,zoom=false){
 $('close').onclick=()=>$('zoom').close()
 function round(){
  const p=state.current
- $('roundInfo').textContent='Раунд '+state.round+' · Проверено постов '+state.reviewed
+ $('roundInfo').textContent='Раунд '+state.round+' · Проверено постов '+state.reviewed+(state.panel.length?' · Моделей в раунде '+state.panel.length:'')
  $('grid').replaceChildren();$('save').hidden=!p;$('closeRound').disabled=!state.reviewed
- if(!p){$('grid').textContent='Нет новых работ для сверки.';return}
+ if(!p){$('grid').textContent=state.total&&!state.panel.length?'Ждём прогнозы всех моделей для этого раунда.':'Нет новых работ для сверки.';return}
  roundVotes=p.items.map(()=>null)
  p.items.forEach((item,i)=>{
  let tile=document.createElement('div');tile.innerHTML='<div class="view"></div><div class="votes"></div><label>№'+item.pos+' · Съёмка<select>'+['?','-',...'ABCDEFGHIJ'].map(x=>'<option value="'+x+'">'+(x==='?'?'Неясно':x==='-'?'Отдельно':'Серия '+x)+'</option>').join('')+'</select></label>'
@@ -118,7 +118,9 @@ function metrics(kind=''){
  const scores=Object.entries(state.metrics).map(([version,rows])=>{
  const all=rows.filter(x=>!kind||x[2]===kind).sort((a,b)=>b[0]-a[0])
  const total=all.filter(x=>x[1]>0).length,k=Math.min(25,Math.ceil(all.length/2)),found=all.slice(0,k).filter(x=>x[1]>0).length
- return '<div class="line"><b>'+safe(version)+'</b><span>В топ-'+k+' найдено '+found+' из '+total+' понравившихся</span><span>Пропущено · '+(total-found)+'<small>Размечено вложений · '+all.length+'</small></span></div>'
+ const picked=all.filter(x=>x[0]*100>=state.threshold),hits=picked.filter(x=>x[1]>0).length
+ const pct=(a,b)=>b?Math.round(100*a/b)+'%':'—'
+ return '<div class="line"><b>'+safe(version)+'<small>Порог '+state.threshold+' · Полнота '+pct(hits,total)+' · Точность '+pct(hits,picked.length)+'</small>'+'</b><span>В топ-'+k+' найдено '+found+' из '+total+' понравившихся</span><span>Пропущено · '+(total-found)+'<small>Размечено вложений · '+all.length+'</small></span></div>'
  });$('scores').innerHTML=scores.join('')||'Для сравнения нужны прогнозы до сверки и завершённый раунд.'
 }
 function invalidate(){tag='';$('release').disabled=true;$('count').textContent='';$('preview').replaceChildren();$('thr').textContent=$('threshold').value}

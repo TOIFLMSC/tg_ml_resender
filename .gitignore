@@ -14,6 +14,15 @@ dist/
 build/
 *.egg-info/
 config.yaml
+config.json
+worker.json
+ssh.json
+*.safetensors
+*.pth
+*.pt
+*.rclone.conf
+*.age
+*.session-journal
 data/
 *.log
 node_modules/

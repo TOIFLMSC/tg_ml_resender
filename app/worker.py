@@ -60,27 +60,25 @@ class Replica:
         req.add_unredirected_header("Authorization", "Bearer " + self.cfg["worker_key"])
         return urllib.request.urlopen(req, timeout=90)
 
-    def sync(self, predictions=()):
+    def sync(self, predictions=(), ready=()):
         d = self.db
         a = d.execute("SELECT COALESCE(max(seq),0) FROM posts").fetchone()[0]
         b = d.execute("SELECT COALESCE(max(id),0) FROM events").fetchone()[0]
+        self.synced = False
         with self.fetch(
             "sync",
             {
                 "after": a,
                 "event": b,
                 "predictions": predictions,
+                "ready": ready,
                 "epoch": self.epoch,
                 "round": self.round,
             },
         ) as r:
             res = json.load(r)
         epoch = res.get("epoch", 0)
-        stale = bool(predictions) and (epoch != self.epoch or res["round"] != self.round)
-        self.round = res["round"]
-        self.model = res.get("model")
-        self.history_done = res.get("history_done", False)
-        self.epoch = epoch
+        stale = bool(predictions or ready) and (epoch != self.epoch or res["round"] != self.round)
         with d:
             last = d.execute("SELECT value FROM meta WHERE key='epoch'").fetchone()
             if last and last[0] != epoch:
@@ -114,8 +112,14 @@ class Replica:
                 d.execute("UPDATE posts SET content=NULL WHERE post=?", (pid,))
             for item in [] if stale else predictions:
                 d.execute("INSERT OR IGNORE INTO sent VALUES(?,?)", (item["version"], item["post"]))
+        self.panel = res.get("panel", [])
+        self.round = res["round"]
+        self.model = res.get("model")
+        self.history_done = res.get("history_done", False)
+        self.epoch = epoch
         if stale:
             raise Conflict("Dataset changed")
+        self.synced = True
         return res
 
     def snapshot(self):
@@ -283,7 +287,7 @@ def cycle(rep, gate, recipe, extract):
     import numpy as np
 
     posts = rep.snapshot()
-    if not posts or not rep.history_done:
+    if not posts or not rep.history_done or not rep.synced:
         return
     db = rep.db
     items = {i["key"]: i for p in posts for i in p["items"]}
@@ -349,7 +353,7 @@ def cycle(rep, gate, recipe, extract):
     for ver, raw in db.execute(
         "SELECT version,weights FROM runs WHERE recipe=? ORDER BY rowid DESC", (dump(recipe),)
     ).fetchall():
-        if ver not in {version, rep.model}:
+        if ver not in {version, rep.model, *rep.panel}:
             continue
         weights = json.loads(raw)
         for p in posts:
@@ -374,6 +378,8 @@ def cycle(rep, gate, recipe, extract):
             if len(scores) == len(keys):
                 rep.sync([{"post": p["id"], "version": ver, "scores": scores, "groups": groups}])
 
+    return version
+
 
 def main():
     from .vision import extract
@@ -391,13 +397,24 @@ def main():
                 snap = rep.sync()
                 if len(snap["posts"]) < 100 and len(snap["events"]) < 300:
                     break
+            round_id = (rep.round, rep.epoch)
+            ready = []
             for recipe in cfg["recipes"]:
                 try:
-                    cycle(rep, gate, recipe, extract)
+                    version = cycle(rep, gate, recipe, extract)
+                    if version:
+                        ready.append(version)
                 except Exception as e:
-                    if args.once:
+                    if args.once or not rep.synced:
                         raise
                     print(recipe["id"], type(e).__name__, flush=True)
+            if (
+                ready
+                and len(ready) == len(cfg["recipes"])
+                and round_id == (rep.round, rep.epoch)
+                and not rep.panel
+            ):
+                rep.sync(ready=ready)
         except Exception as e:
             if args.once:
                 raise

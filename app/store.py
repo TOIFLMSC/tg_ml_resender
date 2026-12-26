@@ -67,6 +67,7 @@ class Store:
     def reset_learning(self):
         self.put("epoch", self.get("epoch", 0) + 1)
         self.put("model", None)
+        self.put("panel", [])
         self.put("mode", "closed")
         self.db.execute("DELETE FROM predictions")
         self.db.execute(
@@ -136,6 +137,16 @@ class Store:
             raise Conflict("Пост недоступен или изменился")
         return {**row, **{k: json.loads(row[k]) for k in ["items", "entities", "review"] if row[k]}}
 
+    def ready(self, p):
+        panel = self.get("panel", [])
+        versions = {
+            r[0]
+            for r in self.db.execute(
+                "SELECT version FROM predictions WHERE post=? AND blind=1", (p,)
+            )
+        }
+        return bool(versions and set(panel) <= versions)
+
     def review(self, p, revision, votes, groups):
         with self.db:
             r = self.post(p)
@@ -201,10 +212,13 @@ class Store:
         used = set()
         current = self.get("round", 1)
         for r in self.db.execute(
-            """SELECT version,scores,items,review FROM predictions JOIN posts ON post=id
+            """SELECT version,scores,items,review,round FROM predictions JOIN posts ON post=id
             WHERE blind=1 AND invalid=0 AND round<? AND review IS NOT NULL ORDER BY round,post""",
             (current,),
         ):
+            panel = self.get("panel:" + str(r["round"]), [])
+            if panel and r["version"] not in panel:
+                continue
             for s, it, v in zip(
                 json.loads(r["scores"]), json.loads(r["items"]), json.loads(r["review"])["votes"]
             ):

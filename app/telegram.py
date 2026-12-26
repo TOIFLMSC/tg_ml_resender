@@ -425,12 +425,16 @@ class Publisher:
             parts.extend([[x] for x in group] if k else [group])
         single = len(items) == 1 and not overflow
         last = None
-        for i, group in enumerate(parts):
+
+        def check_active():
             self.s.post(row["post"])
             if self.s.get("mode", "closed") == "closed" or payload["epoch"] != self.s.get(
                 "epoch", 0
             ):
                 raise ValueError("Paused")
+
+        for i, group in enumerate(parts):
+            check_active()
 
             def media(x):
                 suffix = {
@@ -459,6 +463,7 @@ class Publisher:
                 last = msgs[-1]
             archive(row["state"] + str(i), msgs)
         if overflow or (not final and not single):
+            check_active()
             last = await self.bot.send_message(
                 chat,
                 text if overflow else f"Вложений · {len(items)}",

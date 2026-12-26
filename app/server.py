@@ -110,8 +110,14 @@ def make_app(root, cfg):
             r[0] for r in sql.execute("SELECT DISTINCT version FROM predictions ORDER BY version")
         ]
         catalog = db.get("catalog", {"channels": [], "folders": []})
-        post = sql.execute("""SELECT id FROM posts WHERE history=0 AND invalid=0 AND review IS NULL
-            AND NOT EXISTS(SELECT 1 FROM offers WHERE post=posts.id) ORDER BY stamp,id LIMIT 1""").fetchone()
+        panel = db.get("panel", [])
+        pending = sql.execute("""SELECT id FROM posts WHERE history=0 AND invalid=0 AND review IS NULL
+            AND NOT EXISTS(SELECT 1 FROM offers WHERE post=posts.id) ORDER BY stamp,id""")
+        post = (
+            next((r for r in pending if db.ready(r[0])), None)
+            if panel or not cfg.get("processing_enabled")
+            else None
+        )
         current = None
         if post:
             p = db.post(post[0])
@@ -153,6 +159,7 @@ def make_app(root, cfg):
                 "round": db.get("round", 1),
                 "current": current,
                 "versions": models,
+                "panel": panel,
                 "model": db.get("model"),
                 "footer_only": db.get("footer_only", False),
                 "threshold": db.get("threshold", 70),
@@ -184,6 +191,8 @@ def make_app(root, cfg):
         elif name == "review":
             if data["round"] != db.get("round", 1):
                 raise Conflict("Раунд закрыт")
+            if (cfg.get("processing_enabled") and not db.get("panel")) or not db.ready(data["id"]):
+                raise Conflict("Ожидаем прогнозы моделей")
             db.review(data["id"], data["revision"], data["votes"], data["groups"])
         elif name == "close":
             n = db.get("round", 1)
@@ -193,6 +202,8 @@ def make_app(root, cfg):
             ):
                 raise Conflict("Нет решений")
             with sql:
+                db.put("panel:" + str(n), db.get("panel", []))
+                db.put("panel", [])
                 db.put("round", n + 1)
         elif name == "settings":
             model = data.get("model")
@@ -247,6 +258,16 @@ def make_app(root, cfg):
             raise TypeError()
         with sql:
             db.put("worker", int(time.time()))
+            ready = data.get("ready")
+            if (
+                ready
+                and not db.get("panel")
+                and data.get("epoch") == db.get("epoch", 0)
+                and data.get("round") == db.get("round", 1)
+            ):
+                if not isinstance(ready, list) or not all(VERSION.fullmatch(v) for v in ready):
+                    raise ValueError()
+                db.put("panel", ready)
             for pred in (
                 data.get("predictions", [])
                 if data.get("epoch") == db.get("epoch", 0)
@@ -291,6 +312,7 @@ def make_app(root, cfg):
                 "model": db.get("model"),
                 "epoch": db.get("epoch", 0),
                 "history_done": db.get("history_done", False),
+                "panel": db.get("panel", []),
                 "invalid": [x[0] for x in sql.execute("SELECT id FROM posts WHERE invalid=1")],
             }
         )
