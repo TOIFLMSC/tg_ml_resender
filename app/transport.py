@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import subprocess
 import time
+from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from contextlib import closing
 from pathlib import Path
@@ -233,7 +234,9 @@ def run_encoders(rep, jobs, report, waits=None):
                 requests.setdefault(name, {})[j["key"]] = j["item"]
     errors = {}
     eligible = [n for n in requests if waits.get(n, {}).get("retry", 0) <= now()]
-    for pair in schedule(eligible, PROFILES):
+    pairs = deque(schedule(eligible, PROFILES))
+    while pairs:
+        pair = pairs.popleft()
         if not report(" · ".join(pair)):
             break
         with ProcessPoolExecutor(max_workers=len(pair)) as pool:
@@ -249,6 +252,8 @@ def run_encoders(rep, jobs, report, waits=None):
             }
             pending = {task: name for name, task in tasks.items()}
             connection_error = None
+            cpu_denied = None
+            partner_progress = False
             while pending:
                 done, _ = wait(pending, timeout=25, return_when=FIRST_COMPLETED)
                 for t in done:
@@ -264,9 +269,18 @@ def run_encoders(rep, jobs, report, waits=None):
                             [(k, name, v) for k, v in vectors.items()],
                         )
                     errors.update({k: name + " " + err for k, err in failed.items()})
-                    if deferred:
+                    if (
+                        len(pair) == 2
+                        and PROFILES[name]["route"]["device"] == "cpu"
+                        and deferred == "cpu"
+                        and not vectors
+                        and not failed
+                    ):
+                        cpu_denied = name
+                    elif deferred:
                         record_wait(waits, name, "unknown" if deferred is True else deferred)
                     else:
+                        partner_progress |= bool(vectors)
                         waits.pop(name, None)
                 if not done and connection_error is None:
                     try:
@@ -276,6 +290,13 @@ def run_encoders(rep, jobs, report, waits=None):
                         connection_error = exc
             if connection_error:
                 raise connection_error
+            # A GPU grant can temporarily leave too few CPU threads for its partner.
+            # One solo retry goes through report() and a fresh Hub claim, never a loop.
+            if cpu_denied:
+                if partner_progress:
+                    pairs.appendleft([cpu_denied])
+                else:
+                    record_wait(waits, cpu_denied, "cpu")
     return errors
 
 

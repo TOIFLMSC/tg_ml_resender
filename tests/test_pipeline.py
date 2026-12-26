@@ -632,3 +632,34 @@ def test_resource_calibration():
         "audio-gpu": 6144,
         "siglip-gpu": 8192,
     }
+
+
+def test_cpu_refusal_in_pair_retries_once_alone(tmp_path, monkeypatch):
+    rep = Replica(tmp_path, {"recipes": [{"encoders": ["clip-cpu", "dino-gpu"]}]})
+    calls = []
+    phases = []
+
+    def stub(root, cfg, name, items):
+        calls.append(name)
+        if name == "clip-cpu" and calls.count(name) != 2:
+            return {}, {}, "cpu"
+        return dict.fromkeys(items, b"vector"), {}, False
+
+    monkeypatch.setattr(transport, "ProcessPoolExecutor", transport.ThreadPoolExecutor)
+    monkeypatch.setattr(transport, "encode", stub)
+    try:
+        waits = {}
+
+        def process(key):
+            jobs = [{"key": key, "item": {"kind": "photo"}}]
+            return transport.run_encoders(rep, jobs, lambda s: phases.append(s) or True, waits)
+
+        assert process("one") == {}
+        assert not waits and phases == ["clip-cpu · dino-gpu", "clip-cpu"]
+        assert calls.count("dino-gpu") == 1
+        assert process("two") == {}
+        assert calls.count("clip-cpu") == 4
+        assert waits["clip-cpu"]["reason"] == "cpu"
+        assert rep.db.execute("SELECT count(*) FROM features").fetchone()[0] == 3
+    finally:
+        rep.db.close()
