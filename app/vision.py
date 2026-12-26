@@ -2,6 +2,7 @@
 
 import io
 import json
+import math
 import subprocess
 from pathlib import Path
 
@@ -13,14 +14,15 @@ def normalized(x):
     return x / max(float(np.linalg.norm(x)), 1e-8)
 
 
-def duration(path):
+def duration(path, *, track="video"):
+    """Use the chosen stream clock. The container can include a longer audio tail."""
     out = subprocess.check_output(
         [
             "ffprobe",
             "-v",
             "error",
             "-show_entries",
-            "format=duration:stream=codec_type",
+            "format=duration:stream=codec_type,duration:stream_disposition=attached_pic",
             "-of",
             "json",
             str(path),
@@ -28,9 +30,24 @@ def duration(path):
         timeout=30,
     )
     data = json.loads(out)
-    return float(data["format"]["duration"]), any(
-        s["codec_type"] == "audio" for s in data["streams"]
+    streams = data["streams"]
+    has_audio = any(s["codec_type"] == "audio" for s in streams)
+    stream = next(
+        (
+            s
+            for s in streams
+            if s["codec_type"] == track and not s.get("disposition", {}).get("attached_pic")
+        ),
+        {},
     )
+    for source in (stream, data.get("format", {})):
+        try:
+            seconds = float(source.get("duration"))
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(seconds) and seconds > 0:
+            return seconds, has_audio
+    raise ValueError("No valid media duration")
 
 
 def ffmpeg(path, start, options):
@@ -66,6 +83,8 @@ def frames(path, kind, check):
             path,
             max(0, seconds * i / n - 0.05),
             [
+                "-map",
+                "0:V:0",
                 "-frames:v",
                 "1",
                 "-vf",
@@ -81,6 +100,29 @@ def frames(path, kind, check):
     if not images:
         raise ValueError("No frames")
     return images
+
+
+def motion_frames(path, start, n):
+    raw = ffmpeg(
+        path,
+        start,
+        [
+            "-map",
+            "0:V:0",
+            "-an",
+            "-frames:v",
+            str(n),
+            "-vf",
+            "fps=15,scale=256:256:force_original_aspect_ratio=increase,crop=256:256",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+        ],
+    )
+    if not raw:
+        raise ValueError("No frames in motion clip")
+    return raw
 
 
 def cpu_encoder(name, path):
@@ -145,21 +187,7 @@ def torch_encoder(name, path, device):
             outputs = []
             for position in [0, 0.5, 1]:
                 check(0)
-                raw = ffmpeg(
-                    file,
-                    position * max(0, seconds - n / 15),
-                    [
-                        "-an",
-                        "-frames:v",
-                        str(n),
-                        "-vf",
-                        "fps=15,scale=256:256:force_original_aspect_ratio=increase,crop=256:256",
-                        "-f",
-                        "rawvideo",
-                        "-pix_fmt",
-                        "rgb24",
-                    ],
-                )
+                raw = motion_frames(file, position * max(0, seconds - n / 15), n)
                 x = (
                     torch.frombuffer(bytearray(raw), dtype=torch.uint8)
                     .reshape(-1, 256, 256, 3)
@@ -181,13 +209,13 @@ def torch_encoder(name, path, device):
         processor = ClapFeatureExtractor.from_pretrained(path, local_files_only=True)
 
         def encode(file, kind, check):
-            seconds, has_audio = duration(file)
+            seconds, has_audio = duration(file, track="audio")
             if not has_audio:
                 return np.zeros(model.config.projection_dim)
             raw = ffmpeg(
                 file,
                 max(0, (seconds - 10) / 2),
-                ["-vn", "-ac", "1", "-ar", "48000", "-t", "10", "-f", "f32le"],
+                ["-map", "0:a:0", "-vn", "-ac", "1", "-ar", "48000", "-t", "10", "-f", "f32le"],
             )
             inputs = processor(
                 np.frombuffer(raw, dtype="<f4"), sampling_rate=48000, return_tensors="pt"
