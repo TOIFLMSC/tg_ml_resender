@@ -51,6 +51,16 @@ class Store:
                 "UPDATE offers SET state='uncertain',error='Interrupted' WHERE state IN ('sending','publishing')"
             )
 
+            # Old releases implicitly included the destination. Require explicit opt-in.
+            if self.get("training") is None:
+                self.put("training", {})
+                had_history = self.db.execute(
+                    "UPDATE posts SET invalid=1 WHERE history=1 AND invalid=0"
+                ).rowcount
+                if had_history or self.get("history_done") or self.get("history_end"):
+                    self.reset_learning()
+                self.put("history_done", False)
+
     def get(self, k, default=None):
         row = self.db.execute("SELECT value FROM settings WHERE key=?", (k,)).fetchone()
         return json.loads(row[0]) if row else default
@@ -79,6 +89,36 @@ class Store:
             self.db.execute("UPDATE posts SET invalid=1 WHERE id=?", (p,))
             self.reset_learning()
 
+    def training(self, ids, expected, allowed):
+        if not isinstance(ids, list) or not all(isinstance(i, str) and i in allowed for i in ids):
+            raise Conflict("Источник обучения недоступен")
+        with self.db:
+            old = self.get("training", {})
+            if expected != self.get("training_rev", 0):
+                raise Conflict("Список обучения изменился. Обновите страницу.")
+            new = {i: old.get(i, expected + 1) for i in sorted(set(ids))}
+            if old == new:
+                return
+            for source in old.keys() - new.keys():
+                self.db.execute(
+                    "UPDATE posts SET invalid=1 WHERE history=1 AND source=?", (source,)
+                )
+            self.put("training", new)
+            self.put("training_rev", expected + 1)
+            self.put(
+                "history_done", bool(new) and all(self.get(f"done:{v}:{k}") for k, v in new.items())
+            )
+            self.reset_learning()
+            self.event(None, "training", list(new))
+
+    def complete_history(self, source, version):
+        selected = self.get("training", {})
+        if selected.get(source) != version:
+            return
+        with self.db:
+            self.put(f"done:{version}:{source}", True)
+            self.put("history_done", all(self.get(f"done:{v}:{k}") for k, v in selected.items()))
+
     def sources(self, ids, expected, allowed):
         if not isinstance(ids, list) or not all(isinstance(i, str) and i in allowed for i in ids):
             raise Conflict("Источник недоступен")
@@ -89,6 +129,11 @@ class Store:
                 return
             if expected != self.get("rev", 0):
                 raise Conflict("Список изменился. Обновите страницу.")
+            for source in new.keys() - old.keys():
+                version = self.get("training", {}).get(source)
+                end = self.get(f"history_end:{version}:{source}")
+                if end is not None:
+                    new[source] = max(new[source], end + 1)
             self.put("sources", new)
             self.put("rev", expected + 1)
             for i in old.keys() - new.keys():
@@ -234,7 +279,7 @@ class Store:
         rows = []
         seen = set()
         for r in self.db.execute(
-            "SELECT items FROM posts WHERE history=1 UNION ALL SELECT items FROM offers"
+            "SELECT items FROM posts WHERE history=1 AND invalid=0 UNION ALL SELECT items FROM offers"
         ):
             seen.update(i["key"] for i in json.loads(r[0]))
         for row in self.db.execute(

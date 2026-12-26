@@ -4,9 +4,10 @@
 <div hidden id="shell"><header><div><div class="brand"><span class="mark"></span>Agent Hub</div><nav aria-label="Разделы"><a href="#sources">Источники</a><a href="#round">Сверка</a><a href="#quality">Модели</a><a href="#batch">Отбор</a><a href="#review">Telegram</a><a href="#stream">Поток</a></nav><button id="logout" class="plain">Выйти</button></div></header>
 <main><div id="status" role="status"></div>
 <section id="sources" hidden>
-<div class="row source-title"><h1>Каналы Telegram</h1><button class="plain" id="chosen" aria-pressed="false">Выбранные · 0</button></div>
-<p class="intro">Откройте папку по названию или отметьте её целиком. Сохранение подключит только выбранные каналы.</p>
-<div class="row"><small id="reader"></small><button class="plain" id="refresh">Обновить список</button></div><div id="folders" role="group" aria-label="Папки Telegram"></div>
+<div class="row source-title"><h1 id="pickTitle">Каналы Telegram</h1><button class="plain" id="chosen" aria-pressed="false">Выбранные · 0</button></div>
+<div class="scope" role="group" aria-label="Назначение каналов"><button id="externalTab">Новые посты</button><button id="trainingTab">Обучение</button></div>
+<p class="intro" id="pickInfo"></p>
+<div class="row"><small id="reader"></small><button class="primary" id="connect" hidden>Войти по QR-коду</button><button class="plain" id="refresh">Обновить список</button></div><div id="folders" role="group" aria-label="Папки Telegram"></div>
 <div class="tools"><input type="search" placeholder="Название или @username" aria-label="Поиск каналов" autocomplete="off" id="query"><span class="dim" id="found" role="status"></span></div>
 <div id="catalog" aria-label="Список каналов" role="group"></div>
 <div class="commit"><div><b id="selectedCount" role="status"></b><small id="msg"></small></div><div class="cmd"><button id="undo">Отменить</button><button class="primary" id="apply">Сохранить выбор</button></div></div>
@@ -20,6 +21,7 @@
 <div class="row mt"><button id="previewBtn">Рассчитать состав</button><span id="count"></span></div><div id="preview"></div><div class="commit"><small>Только в канал проверки. Для публикации потребуется лайк.</small><button class="primary" id="release" disabled>Отправить на проверку</button></div></section>
 <section id="review" hidden><h1>Доставка в Telegram</h1><p class="intro">Голосование доступно только владельцу под постом в канале проверки.</p><div id="offers"></div></section>
 <section id="stream" hidden><h1>Поток</h1><p class="intro">Настройки проекта и связь с обработчиком на ПК</p>
+<div class="line"><b>Каналы для обучения</b><div id="trainingState"></div><a class="btnlink" href="#training">Выбрать каналы</a></div>
 <div class="line"><b>Внешние каналы</b><div id="sourceState"></div><a class="btnlink" href="#sources">Выбрать каналы</a></div>
 <div class="line"><b>История</b><span id="history"></span><span id="total"></span></div>
 <div class="line"><b>Обработчик на ПК</b><span id="worker"></span><small>Вычисления через ML Hub</small></div>
@@ -28,5 +30,12 @@
 <div class="line"><label for="autoThreshold">Порог автоотбора · <span id="autoValue"></span></label><input type="range" min="0" max="100" id="autoThreshold"><label><input type="checkbox" id="only"> Только подпись канала</label></div>
 <button class="primary mt" id="settings">Сохранить настройки</button></section>
 </main><footer>TG ML Resender · <button class="plain" id="reload">Обновить состояние</button></footer></div>
+<dialog id="authBox" aria-labelledby="authTitle"><div class="row"><h2 id="authTitle">Вход в Telegram</h2><button id="authClose" class="plain">Закрыть</button></div>
+<p id="instructions">В Telegram на телефоне откройте «Настройки» → «Устройства» → «Подключить устройство» и отсканируйте код.</p>
+<img id="qrImage" alt="QR-код входа в Telegram" hidden>
+<p id="authStatus" role="status"></p>
+<form id="twoFactor" hidden><label for="cloudPassword">Облачный пароль Telegram</label><input id="cloudPassword" type="password" autocomplete="off" maxlength="1024" required><button class="primary">Подтвердить</button></form>
+<button class="primary" id="again" hidden>Новый код</button>
+</dialog>
 <dialog id="zoom"><button id="close">Закрыть</button><div id="large"></div></dialog>
 </body></html>

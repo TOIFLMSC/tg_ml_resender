@@ -2,6 +2,7 @@
 const $=id=>document.getElementById(id)
 const safe=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
 let state,selected,committed,folder=0,folderNames=[],catalog=[],tag='',roundVotes=[],urls=[],generation=0
+let training=location.hash==='#training'
 let key=sessionStorage.getItem('owner')||''
 if(/^#login=[A-Za-z0-9_-]{32,120}$/.test(location.hash)){
  key=location.hash.slice(7);history.replaceState(null,'',location.pathname)
@@ -13,7 +14,7 @@ async function request(path,data){
  return r.json()
 }
 function action(id,fn){$(id).onclick=async()=>{let b=$(id);if(b.disabled)return;b.disabled=true;notice('');try{await fn()}catch(e){notice(e.message)}finally{b.disabled=false;if(id==='apply')showSources();if(id==='release')b.disabled=!tag}}}
-const inFolder=(n,i)=>n===0|| (n===folderNames.length?selected.has(i):n===folderNames.length-1?!catalog[i][2].length:catalog[i][2].includes(n))
+const inFolder=(n,i)=>n===folderNames.length-2?catalog[i][4]:n===0|| (n===folderNames.length?selected.has(i):n===folderNames.length-1?!catalog[i][2].length:catalog[i][2].includes(n))
 const members=n=>catalog.map((r,i)=>i).filter(i=>inFolder(n,i))
 function buildFolders(){ $("folders").innerHTML=folderNames.map((name,n)=>`<div class="folder">${n?'<label><input type="checkbox" aria-label="Все каналы папки «'+safe(name)+'»" data-check="'+n+'"></label>':''}<button data-folder="${n}">${safe(name)}<span></span></button></div>`).join('') }
 function showSources(moveFocus){
@@ -33,9 +34,10 @@ return `<button data-peer="${i}" class="tile" aria-pressed="${selected.has(i)}">
 }).join('')||'<div class="nofound"><p style="margin:auto">'+(q?'Совпадений нет':'Нет доступных каналов')+'</p><button class="plain" id="allSources">Показать все каналы</button></div>'
 const dirty=selected.size!==committed.size||[...selected].some(i=>!committed.has(i))
 $('selectedCount').textContent='Выбрано каналов · '+selected.size
-$('msg').textContent=dirty?(selected.size?'Есть несохранённые изменения':'Сохранение остановит сбор со всех внешних каналов'):'Изменений нет'
+$('msg').textContent=dirty?(selected.size?'Есть несохранённые изменения':(training?'Сохранение очистит выбор для обучения':'Сохранение остановит сбор со всех внешних каналов')):'Изменений нет'
 $('undo').disabled=$('apply').disabled=!dirty
-$('sourceState').textContent=committed.size?'Подключено · '+committed.size:'Каналы не выбраны'
+$('sourceState').textContent=state.sources.length?'Подключено · '+state.sources.length:'Каналы не выбраны'
+ $('trainingState').textContent=state.training.length?state.training.map(id=>state.catalog.channels.find(c=>c.id===id)?.name||id).join(', '):'Каналы не выбраны'
 
 if(moveFocus!==undefined){let next=$('catalog').querySelector('[data-peer="'+moveFocus+'"]')||$('catalog').querySelector('button');next?.focus({preventScroll:true})}
 }
@@ -49,22 +51,114 @@ $('catalog').onclick=e=>{let b=e.target.closest('button');if(!b)return;if(b.id==
 $('undo').onclick=()=>{selected=new Set(committed);pickFolder(0);$('query').focus()}
 action('apply',async()=>{
  let next=new Set(selected)
- if([...committed].some(i=>!next.has(i))&&!confirm('Исключить источники? Выдача остановится, прогнозы будут пересчитаны, ожидающие предложения будут отозваны.'))return
- await request('sources',{ids:[...next].map(i=>catalog[i][3]),rev:state.rev})
+ if((training&&committed.size||[...committed].some(i=>!next.has(i)))&&!confirm('Изменить набор каналов? Выдача остановится, прогнозы будут пересчитаны, ожидающие предложения будут отозваны.'))return
+ await request(training?'training':'sources',{ids:[...next].map(i=>catalog[i][3]),rev:training?state.training_rev:state.rev})
  await load('Список сохранён');$('note').textContent='Список сохранён';showSources()
 })
 action('refresh',async()=>{
  if(!$('apply').disabled&&!confirm('Обновление отменит несохранённый выбор. Продолжить?'))return
- await request('refresh',{});await load('Запрошено обновление каталога. Повторите проверку через несколько секунд.')
+ await reloadCatalog('Запрос списка каналов завершён')
 })
 function initSources(){
- folderNames=['Все',...state.catalog.folders.map(f=>f.title),'Без папки']
+ training=location.hash==='#training'
+ const chosen=training?state.training:state.sources
+ $('note').textContent=''
+ $('externalTab').setAttribute('aria-pressed',!training)
+ $('trainingTab').setAttribute('aria-pressed',training)
+ $('pickTitle').textContent=training?'Каналы для обучения':'Каналы Telegram'
+ $('pickInfo').textContent=training?'Выберите один или несколько каналов. Медиа из их истории'+(state.history_since?' с '+new Date(state.history_since*1000).toLocaleDateString('ru',{timeZone:'Europe/Moscow'}):'')+' станут примерами того, что вам нравится. Если канал есть и в новых постах, в обучение попадёт только история до его подключения.':'Отметьте каналы или целые папки для поиска новых постов.'
+ $('connect').hidden=state.account||!state.qr_enabled
+ $('refresh').hidden=!state.account
+ $('apply').textContent=training?'Сохранить для обучения':'Сохранить выбор'
+ folderNames=['Все',...state.catalog.folders.map(f=>f.title),'Архив','Без папки']
  const folders=state.catalog.folders.map(f=>f.id)
- catalog=state.catalog.channels.map(c=>[c.name||'Без названия',c.user,c.folders.map(id=>folders.indexOf(id)+1).filter(Boolean),c.id])
- for(const id of state.sources)if(!catalog.some(c=>c[3]===id))catalog.push(['Недоступен · '+id,'',[],id])
- committed=new Set(members(0).filter(i=>state.sources.includes(catalog[i][3])));selected=new Set(committed)
+ catalog=state.catalog.channels.filter(c=>training||!state.excluded.includes(c.id)).map(c=>[c.name||'Без названия',c.user,c.folders.map(id=>folders.indexOf(id)+1).filter(Boolean),c.id,!!c.archived])
+ for(const id of chosen)if(!catalog.some(c=>c[3]===id))catalog.push(['Недоступен · '+id,'',[],id])
+ committed=new Set(members(0).filter(i=>chosen.includes(catalog[i][3])));selected=new Set(committed)
  buildFolders();pickFolder(0)
- $('reader').textContent=!state.account?'Сессия Telegram не подключена. Подключите её на сервере.':state.reader==='online'?'Список получен из Telegram':'Ожидаем Telegram · '+state.reader
+ $('reader').textContent=!state.account?(state.qr_enabled?'Подключите Telegram, чтобы увидеть свои каналы.':'Вход в Telegram ещё не настроен.'):state.reader==='online'?'Список получен из Telegram':'Ожидаем Telegram · '+state.reader
+}
+$('externalTab').onclick=()=>location.hash='sources'
+$('trainingTab').onclick=()=>location.hash='training'
+let authGeneration=0,authId=null,pollTimer,expireTimer
+function hideQR(){
+ clearTimeout(expireTimer)
+ $('qrImage').hidden=true
+ $('qrImage').removeAttribute('src')
+}
+function endAuth(){
+ ++authGeneration;clearTimeout(pollTimer);hideQR()
+ $('cloudPassword').value=''
+ $('twoFactor').hidden=true
+ const old=authId;authId=null
+ if(old)request('telegram',{op:'cancel',attempt:old}).catch(()=>{})
+}
+$('authClose').onclick=()=>$('authBox').close()
+$('authBox').onclose=endAuth
+async function handshake(op,password){
+ clearTimeout(pollTimer)
+ const current=authGeneration
+ try{
+  const r=await request('telegram',{op,attempt:authId,password})
+  if(current!==authGeneration||!$('authBox').open){
+   if(op==='start'&&r.attempt)request('telegram',{op:'cancel',attempt:r.attempt}).catch(()=>{})
+   return
+  }
+  authId=r.attempt
+  const p=r.phase
+  $('instructions').hidden=!['scanning','starting'].includes(p)
+  $('again').hidden=true
+  if(p!=='scanning')hideQR()
+  if(p==='connected'){
+   authId=null;$('authBox').close()
+   await reloadCatalog('Telegram подключён')
+   return
+  }
+  if(p==='password'){
+   if($('twoFactor').hidden){$('twoFactor').hidden=false;$('cloudPassword').focus()}
+   $('authStatus').textContent=r.retry?'Пароль не подошёл. Попробуйте ещё раз.':'Включена двухэтапная проверка.'
+  }else{
+   $('twoFactor').hidden=true
+   if(p==='scanning'){
+    const ttl=r.expires*1000-Date.now()
+    if(ttl>0&&$('qrImage').getAttribute('src')!==r.image){
+     hideQR();$('qrImage').src=r.image;$('qrImage').hidden=false
+     expireTimer=setTimeout(hideQR,ttl)
+    }
+    $('authStatus').textContent=ttl>0?'Код обновится через '+Math.ceil(ttl/1000)+' с':'Обновляем код…'
+   }else if(p==='starting'||p==='verifying'){
+    $('authStatus').textContent=p==='starting'?'Получаем код…':'Проверяем пароль…'
+   }else{
+    $('authStatus').textContent=({expired:'Время входа истекло.',mismatch:'Откройте Telegram на ранее подключённом аккаунте.',limited:'Повторите через '+r.seconds+' с.'})[p]||'Не удалось подключиться к Telegram.'
+    $('again').hidden=false;return
+   }
+  }
+  pollTimer=setTimeout(()=>handshake('poll'),1000)
+ }catch(e){
+  if(current!==authGeneration)return
+  endAuth();$('authStatus').textContent=e.message;$('again').hidden=false
+ }
+}
+function beginLogin(){
+ if(!$('authBox').open)$('authBox').showModal()
+ $('authStatus').textContent='Подключаемся к Telegram…'
+ $('instructions').hidden=false;$('again').hidden=true
+ ++authGeneration;handshake('start')
+}
+$('connect').onclick=$('again').onclick=beginLogin
+$('twoFactor').onsubmit=e=>{
+ e.preventDefault();const value=$('cloudPassword').value
+ $('cloudPassword').value='';$('twoFactor').hidden=true
+ ++authGeneration;handshake('password',value)
+}
+async function reloadCatalog(message){
+ await request('refresh',{})
+ for(let i=0;i<16;i++){
+  const latest=await request('state')
+  if(latest.catalog_time||!latest.account)break
+  await new Promise(resolve=>setTimeout(resolve,800))
+ }
+ await load(message)
 }
 function clearMedia(){generation++;urls.forEach(x=>URL.revokeObjectURL(x));urls=[]}
 async function media(item,container,zoom=false){
@@ -162,7 +256,12 @@ action('settings',async()=>{
 })
 function view(){
  if(!state)return
- const id=location.hash.slice(1),name=['sources','round','quality','batch','review','stream'].includes(id)?id:'sources'
+ const id=location.hash.slice(1)
+ if((id==='training')!==training){
+  if(!$('apply').disabled&&!confirm('Перейти без сохранения выбора?')){history.replaceState(null,'',training?'#training':'#sources');return}
+  initSources()
+ }
+ const name=['sources','round','quality','batch','review','stream'].includes(id)?id:'sources'
  document.querySelectorAll('section').forEach(s=>s.hidden=s.id!==name)
  document.querySelectorAll('nav a').forEach(a=>{if(a.hash==='#'+name)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')})
  clearMedia();invalidate();if(name==='round')round();notice('');$('status').textContent='';scrollTo(0,0)

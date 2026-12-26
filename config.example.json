@@ -2,7 +2,7 @@
  "ui_key": null, "worker_key": null,
  "port": 18789,
  "owner": null, "target": null, "review": null,
- "api_id": null, "api_hash": null, "session": null, "token": null,
+ "api_id": null, "api_hash": null, "session": null, "qr_session": null, "token": null,
  "footer": "[Channel](https://example.org)",
  "history_since": 1784149200,
  "max_bytes": 200000000, "reserve_bytes": 8000000000,

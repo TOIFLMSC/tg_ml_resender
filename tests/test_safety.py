@@ -113,6 +113,8 @@ async def test_large_file_skip_and_resume(tmp_path):
     reader.client = NS(get_messages=AsyncMock(return_value=[m]))
     reader.cfg = {"history_since": 1}
     reader.s = s
+    reader.allowed = {"-100"}
+    s.training(["-100"], 0, reader.allowed)
     await reader.collect("-100", True)
-    assert s.get("cursor:-100") == 123
+    assert s.get("archive:1:-100") == 123
     assert s.db.execute("SELECT 1 FROM events WHERE kind='skip'").fetchone()

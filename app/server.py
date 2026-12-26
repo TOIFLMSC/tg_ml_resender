@@ -10,8 +10,9 @@ from pathlib import Path
 
 from aiohttp import web
 
+from .connection import TelegramConnection
 from .store import Conflict, Store
-from .telegram import Publisher, Reader
+from .telegram import Publisher
 
 STATIC = Path(__file__).with_name("web")
 VERSION = re.compile(r"[a-zA-Z0-9._-]{1,85}")
@@ -30,6 +31,12 @@ def read_config():
 
 
 def validate(cfg):
+    if cfg.get("qr_session") and (
+        cfg.get("session") or not cfg.get("api_id") or not cfg.get("api_hash")
+    ):
+        raise ValueError("QR requires application credentials and a separate session")
+    if cfg.get("processing_enabled") and cfg.get("qr_session") and not cfg.get("history_since"):
+        raise ValueError("Missing history date")
     if cfg.get("delivery_enabled") and Path("/run/systemd/system").exists():
         import subprocess
 
@@ -48,7 +55,7 @@ def validate(cfg):
     ):
         raise ValueError("Configure owner and two distinct channel IDs")
     if cfg.get("delivery_enabled") and not (
-        cfg.get("session")
+        (cfg.get("session") or cfg.get("qr_session"))
         and cfg.get("processing_enabled")
         and cfg.get("token")
         and cfg.get("footer")
@@ -60,6 +67,7 @@ def make_app(root, cfg):
     validate(cfg)
     db = Store(root, [cfg.get(k) for k in ("owner", "review", "target")])
     sql = db.db
+    connection = TelegramConnection(db, cfg)
 
     @web.middleware
     async def auth(req, handler):
@@ -83,7 +91,7 @@ def make_app(root, cfg):
                 "Cache-Control": "no-store",
                 "Referrer-Policy": "no-referrer",
                 "X-Content-Type-Options": "nosniff",
-                "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; img-src 'self' blob:; media-src 'self' blob:",
+                "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; img-src 'self' blob: data:; media-src 'self' blob:",
             }
         )
         return resp
@@ -135,6 +143,11 @@ def make_app(root, cfg):
             {
                 "catalog": catalog,
                 "sources": list(db.get("sources", {})),
+                "training": list(db.get("training", {})),
+                "training_rev": db.get("training_rev", 0),
+                "excluded": [str(cfg.get(k)) for k in ("target", "review") if cfg.get(k)],
+                "qr_enabled": bool(cfg.get("qr_session")),
+                "catalog_time": db.get("catalog_time", 0),
                 "rev": db.get("rev", 0),
                 "reader": db.get("reader", "offline"),
                 "history_since": cfg.get("history_since"),
@@ -144,10 +157,12 @@ def make_app(root, cfg):
                 ],
                 "issues": [
                     db.get("issue:" + k)
-                    for k in [str(cfg.get("target")), *db.get("sources", {})]
+                    for k in [*db.get("training", {}), *db.get("sources", {})]
                     if db.get("issue:" + k)
                 ],
-                "history": sql.execute("SELECT count(*) FROM posts WHERE history=1").fetchone()[0],
+                "history": sql.execute(
+                    "SELECT count(*) FROM posts WHERE history=1 AND invalid=0"
+                ).fetchone()[0],
                 "total": sql.execute(
                     "SELECT count(*) FROM posts WHERE history=0 AND invalid=0"
                 ).fetchone()[0],
@@ -165,7 +180,7 @@ def make_app(root, cfg):
                 "threshold": db.get("threshold", 70),
                 "can_send": bool(cfg.get("delivery_enabled")),
                 "metrics": db.metrics(),
-                "account": bool(cfg.get("session")),
+                "account": connection.connected,
                 "offers": [
                     dict(x)
                     for x in sql.execute(
@@ -180,7 +195,14 @@ def make_app(root, cfg):
         data = await req.json()
         if not isinstance(data, dict):
             raise TypeError()
-        if name == "sources":
+        if name == "telegram":
+            return web.json_response(await connection.action(data))
+        if name == "training":
+            allowed = {x["id"] for x in db.get("catalog", {}).get("channels", [])} - {
+                str(cfg.get("review"))
+            }
+            db.training(data["ids"], data["rev"], allowed)
+        elif name == "sources":
             allowed = {x["id"] for x in db.get("catalog", {}).get("channels", [])} - {
                 str(cfg.get(k)) for k in ["target", "review"]
             }
@@ -319,18 +341,16 @@ def make_app(root, cfg):
 
     async def manage(app):
         tasks = []
-        reader = None
-        if cfg.get("session"):
-            reader = Reader(db, cfg)
-            tasks.append(asyncio.create_task(reader.run()))
+        connection.restore()
         if cfg.get("delivery_enabled"):
-            tasks.append(asyncio.create_task(Publisher(db, cfg, reader=reader).run()))
+            tasks.append(asyncio.create_task(Publisher(db, cfg, reader=connection).run()))
         try:
             yield
         finally:
             for t in tasks:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            await connection.close()
             sql.close()
 
     app.cleanup_ctx.append(manage)

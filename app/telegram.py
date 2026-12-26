@@ -18,7 +18,7 @@ from aiogram.types import (
     InputMediaVideo,
 )
 from telethon import TelegramClient, functions, utils
-from telethon.errors import FloodWaitError, RPCError
+from telethon.errors import AuthKeyError, FloodWaitError, RPCError, UnauthorizedError
 
 from app.models.config_models import CleanerConfig
 from app.models.domain import TextEntity
@@ -60,7 +60,13 @@ def channels(dialogs, filters, blocked):
             if d.id in include or (implicit and d.id not in ignore):
                 ids.append(str(f.id))
         rows.append(
-            {"id": str(d.id), "name": d.name, "user": d.entity.username or "", "folders": ids}
+            {
+                "id": str(d.id),
+                "name": d.name,
+                "user": d.entity.username or "",
+                "folders": ids,
+                "archived": bool(getattr(d, "archived", False)),
+            }
         )
     return {"folders": folders, "channels": rows}
 
@@ -128,6 +134,10 @@ def fingerprint(part):
     ).hexdigest()
 
 
+class AccountMismatch(ValueError):
+    pass
+
+
 class Reader:
     def __init__(self, store, cfg):
         self.s = store
@@ -140,33 +150,46 @@ class Reader:
             flood_sleep_threshold=0,
         )
         self.allowed = set()
+        self.ready = False
 
     async def refresh(self):
         me = await self.client.get_me()
         if not me or me.id != self.cfg["owner"]:
-            raise ValueError("Session mismatch")
-        dialogs = await self.client.get_dialogs()
+            raise AccountMismatch("Session mismatch")
+        dialogs = await self.client.get_dialogs(folder=0)
+        dialogs.extend(await self.client.get_dialogs(folder=1))
         filters = (await self.client(functions.messages.GetDialogFiltersRequest())).filters
-        data = channels(dialogs, filters, {self.cfg["target"], self.cfg["review"]})
+        data = channels(
+            list({d.id: d for d in dialogs}.values()), filters, {self.cfg.get("review")}
+        )
         self.allowed = {r["id"] for r in data["channels"]}
         with self.s.db:
             self.s.put("catalog", data)
             self.s.put("catalog_time", int(time.time()))
+        self.ready = True
 
     async def collect(self, source, history):
         s = self.s
+        if source not in self.allowed or source == str(self.cfg.get("review")):
+            return
+        version = s.get("training", {}).get(source) if history else None
+        cursor_key = "cursor:" + source
         if history:
-            if s.get("history_done"):
+            if version is None or s.get(f"done:{version}:{source}"):
                 return
+            cursor_key = f"archive:{version}:{source}"
             since = self.cfg["history_since"]
-            if not s.get("history_end"):
+            end_key = f"history_end:{version}:{source}"
+            if not s.get(end_key):
                 with s.db:
-                    s.put("history_end", int(time.time()))
+                    now = int(time.time())
+                    s.put(end_key, min(now, s.get("sources", {}).get(source, now + 1) - 1))
+            end = s.get(end_key)
         else:
             since = s.get("sources", {}).get(source)
-            if not since or source not in self.allowed:
+            if not since or source == str(self.cfg.get("target")):
                 return
-        cursor = s.get("cursor:" + source)
+        cursor = s.get(cursor_key)
         options = (
             {"min_id": cursor, "reverse": True}
             if cursor
@@ -175,11 +198,15 @@ class Reader:
         batch = await self.client.get_messages(int(source), limit=110, **options)
         if not batch:
             if history:
-                with s.db:
-                    s.put("history_done", True)
+                s.complete_history(source, version)
             return
         for _, group in groupby(batch, lambda m: m.grouped_id or -m.id):
+            if history and s.get("training", {}).get(source) != version:
+                return
             part = list(group)
+            if history and part[0].date.timestamp() > end:
+                s.complete_history(source, version)
+                return
             if part[-1].grouped_id and (
                 len(batch) == 110
                 and part[-1] == batch[-1]
@@ -188,27 +215,22 @@ class Reader:
                 break
             if (
                 part[0].date.timestamp() >= since
-                and (not history or part[-1].date.timestamp() <= s.get("history_end"))
+                and (not history or part[-1].date.timestamp() <= end)
                 and not any(getattr(m, "noforwards", False) for m in part)
             ):
                 try:
-                    await self.ingest(source, part, history)
+                    await self.ingest(source, part, history, version)
                 except MediaSkipped as exc:
                     with s.db:
                         s.event(f"{source}:{part[0].id}", "skip", str(exc))
             if not history and s.get("sources", {}).get(source) != since:
                 return
             with s.db:
-                s.put("cursor:" + source, part[-1].id)
-        if (
-            history
-            and (len(batch) < 110 or batch[-1].date.timestamp() > s.get("history_end"))
-            and s.get("cursor:" + source) == batch[-1].id
-        ):
-            with s.db:
-                s.put("history_done", True)
+                s.put(cursor_key, part[-1].id)
+        if history and len(batch) < 110 and s.get(cursor_key) == batch[-1].id:
+            s.complete_history(source, version)
 
-    async def ingest(self, source, part, history):
+    async def ingest(self, source, part, history, version=None):
         s = self.s
         items = []
         if len(part) > 10:
@@ -249,11 +271,13 @@ class Reader:
                     )
             finally:
                 tmp.unlink(missing_ok=True)
+        if history and s.get("training", {}).get(source) != version:
+            return
         if not history and source not in s.get("sources", {}):
             return
         caption = next((m for m in part if m.message), part[0])
         s.add(
-            f"{source}:{part[0].id}",
+            (f"history:{version}:" if history else "") + f"{source}:{part[0].id}",
             source,
             int(part[0].date.timestamp()),
             history,
@@ -281,17 +305,30 @@ class Reader:
                 try:
                     if not self.client.is_connected():
                         await self.client.connect()
-                    if not self.allowed or time.time() - self.s.get("catalog_time", 0) > 600:
+                    if (
+                        not self.ready
+                        or not self.allowed
+                        or time.time() - self.s.get("catalog_time", 0) > 600
+                    ):
                         await self.refresh()
                     if self.cfg.get("processing_enabled"):
                         sources = [
-                            (str(self.cfg["target"]), True),
+                            *((src, True) for src in self.s.get("training", {})),
                             *((src, False) for src in self.s.get("sources", {})),
                         ]
                         for src, history in sources:
+                            if src not in self.allowed:
+                                with self.s.db:
+                                    self.s.put(
+                                        "issue:" + src,
+                                        "Нет доступа к каналу "
+                                        + src
+                                        + ". Проверьте или уберите его из списка.",
+                                    )
+                                continue
                             try:
                                 await self.collect(src, history)
-                            except FloodWaitError:
+                            except (FloodWaitError, UnauthorizedError, AuthKeyError):
                                 raise
                             except (RPCError, ValueError, OSError) as exc:
                                 with self.s.db:
@@ -301,12 +338,19 @@ class Reader:
                                     self.s.put("issue:" + src, None)
                     with self.s.db:
                         self.s.put("reader", "online")
+                except (UnauthorizedError, AuthKeyError, AccountMismatch):
+                    with self.s.db:
+                        self.s.put("reader", "expired")
+                        self.s.put("catalog", {"folders": [], "channels": []})
+                    return
                 except (RPCError, OSError, ValueError) as e:
+                    self.ready = False
                     with self.s.db:
                         self.s.put("reader", type(e).__name__)
                     await asyncio.sleep(getattr(e, "seconds", 20))
                 await asyncio.sleep(10)
         finally:
+            self.ready = False
             await self.client.disconnect()
 
 
@@ -487,6 +531,9 @@ class Publisher:
         task = asyncio.create_task(self.poll())
         try:
             while True:
+                if not self.reader or not self.reader.ready:
+                    await asyncio.sleep(1)
+                    continue
                 row = self.s.claim()
                 if not row:
                     await asyncio.sleep(1)

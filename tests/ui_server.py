@@ -21,7 +21,7 @@ async def start():
             {
                 "folders": [{"id": "a", "title": "Фото"}, {"id": "b", "title": "Портреты"}],
                 "channels": [
-                    {"id": str(i), "name": name, "user": user, "folders": f}
+                    {"id": str(i), "name": name, "user": user, "folders": f, "archived": i == 2}
                     for i, (name, user, f) in enumerate(
                         [
                             ("Дневной свет", "daylight", ["a"]),
@@ -47,7 +47,33 @@ async def start():
     s.add("fixture", "0", 123, False, data)
     s.predict("fixture", "fixture-cpu", [0.9, 0.5, 0.88, 0.77], ["A", "A", "-", "?"])
     s.db.close()
-    runner = web.AppRunner(make_app(path, CFG))
+    import time
+
+    import segno
+
+    from app.connection import TelegramConnection
+
+    async def fake_login(self):
+        self.state = {
+            "phase": "scanning",
+            "image": segno.make("browser fixture").png_data_uri(),
+            "expires": time.time() + 30,
+        }
+        await asyncio.Event().wait()
+
+    TelegramConnection.login = fake_login
+    runner = web.AppRunner(
+        make_app(
+            path,
+            {
+                **CFG,
+                "qr_session": path + "/fixture.session",
+                "api_id": 1,
+                "api_hash": "fake",
+                "history_since": 1784149200,
+            },
+        )
+    )
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()
