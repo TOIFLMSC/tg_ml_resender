@@ -84,3 +84,75 @@ input[type=date]:invalid{border-color:#a72e1e}
 #waitInfo{margin:10px 0 16px}
 #waitInfo summary{cursor:pointer;color:var(--accent);font-weight:600;width:fit-content}
 #waitRows .dim{margin:8px 0;font-size:14px}
+
+/* Сверка одного поста */
+#grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(345px,39%);gap:clamp(20px,3vw,42px)}
+#viewer{background:#1d2220;color:white;min-width:0;position:relative;min-height:clamp(410px,calc(100dvh - 290px),800px);border-radius:6px;overflow:hidden}
+#viewer>div{position:absolute;inset:0;display:grid;place-items:center;grid-template:minmax(0,1fr)/minmax(0,1fr)}
+#viewer img,#viewer video,#viewer .expand{width:100%;height:100%;object-fit:contain;display:block;min-height:0}
+#viewer .expand{padding:0;background:transparent;border:0;cursor:zoom-in;touch-action:pan-y pinch-zoom;outline-offset:-4px}
+#viewer small{color:white;text-align:center}
+#viewer small button{color:var(--ink);background:white}
+.decisions{display:flex;flex-direction:column;gap:12px;min-width:0}
+.decisions strong{font-size:18px}
+.stepper{display:flex;gap:6px}
+.stepper button{font-size:22px;line-height:1;width:48px;padding:0}
+#frames{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:9px;margin:1px 3px 4px}
+#frames button{position:relative;background:#202523;color:white;padding:0;border:0;border-radius:4px;overflow:hidden;min-width:0}
+#frames button[aria-current=true]{outline:3px solid var(--accent);outline-offset:2px}
+#frames button:focus-visible{outline-color:#c35013;outline-width:3px}
+#frames button:hover span{opacity:.8}
+#frames span{display:block;height:clamp(52px,8.5dvh,98px);position:relative}
+#frames img,#frames video{display:block;width:100%;height:100%;object-fit:cover;pointer-events:none}
+#frames .motion span::after{content:'▶';position:absolute;left:3px;top:3px;background:#121815cc;font-size:11px;border-radius:3px;padding:1px 4px}
+#frames small{display:block;color:white;background:#39423f;font-size:13px;line-height:22px;font-variant-numeric:tabular-nums}
+#frames [data-mark="1"] small{background:var(--accent)}
+#frames [data-mark="-1"] small{background:#903226}
+#frames [data-mark="0"] small{background:#5e6260}
+#frames [data-mark="1"] small::after{content:' ✓'}
+#frames [data-mark="-1"] small::after{content:' ×'}
+#frames [data-mark="0"] small::after{content:' »'}
+#shoot{display:flex;align-items:center;gap:10px;padding:14px 0;border-block:1px solid var(--line);margin-bottom:4px}
+#shoot label{font-weight:600}
+#series{flex:1;min-width:0;background:white;padding-inline:8px}
+#allDifferent{font-size:15px;padding-inline:10px;min-width:112px}
+#grid .votes{gap:8px}
+#grid .votes button{border-radius:7px;border:1px solid #87938d;font-size:16px;flex:1}
+#grid .votes button:last-child{flex:1.45}
+#grid .votes [data-vote="0"][aria-pressed=true]{background:#46514e}
+.saveReview{margin-top:auto;padding-top:12px}
+#save{width:100%;padding:12px 8px}
+.saveReview small{display:block;text-align:center;margin-top:6px}
+@media(max-width:730px){
+ #grid{grid-template-columns:minmax(0,1fr);gap:8px}
+ #viewer{min-height:clamp(195px,34svh,440px)}
+ #grid:has(#frames[hidden]) #viewer{min-height:48svh}
+ .decisions{gap:8px}
+ #frames{gap:7px;margin-bottom:2px}
+ #frames small{font-size:12px;line-height:19px}
+ #frames span{height:clamp(45px,7svh,78px)}
+ #shoot{gap:6px;padding:8px 0;margin:0;font-size:14px}
+ #allDifferent{min-width:99px;font-size:14px;padding-inline:5px}
+ #grid .votes button{font-size:14px}
+ .saveReview{padding-top:5px}
+ #roundInfo{font-size:14px;margin-bottom:12px}
+ #round .row h1{font-size:28px}
+}
+@media(max-width:355px){
+ #frames small{font-size:11px}
+ #grid .votes button{font-size:13px}
+ #series{padding-inline:2px}
+}
+
+#round button:disabled{cursor:default;opacity:.55}
+#frames .sameShoot{box-shadow:0 0 0 2px #f6f6f2,0 0 0 4px #6c9588}
+#grid .votes [data-vote="-1"][aria-pressed=true]::before{content:'× '}
+#grid .votes [data-vote="0"][aria-pressed=true]::before{content:'» '}
+#grid{scroll-margin-block:12px}
+@media(max-width:730px){
+ #progress{font-size:13px}
+}
+@media(max-width:355px){
+ #grid .votes [aria-pressed=true]::before{content:none}
+ #progress{font-size:12px}
+}

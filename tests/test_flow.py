@@ -65,6 +65,15 @@ def open_offer(s):
     return s.claim()
 
 
+def test_single_shoot_is_always_separate(tmp_path):
+    s = Store(tmp_path)
+    s.add("solo", "a", 125, False, items(1))
+    with pytest.raises(Conflict):
+        s.review("solo", 0, [1], [])
+    s.review("solo", 0, [1], ["A"])
+    assert s.post("solo")["review"] == {"votes": [1], "groups": ["-"]}
+
+
 def test_gate_and_blind(tmp_path):
     s = fixture(tmp_path)
     before = s.batch("cpu", 70)

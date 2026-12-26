@@ -15,7 +15,33 @@
 <div class="info" id="note" role="status"></div><a class="btnlink" href="#collection">Перейти к сбору данных</a>
 </section>
 <section id="round" hidden><div class="row"><h1>Сверка</h1><button id="closeRound">Завершить раунд</button></div><p class="intro" id="roundInfo"></p>
-<div id="grid" class="gallery"></div><div class="commit"><small>Оценки помогают обучению. В Telegram ничего не уйдёт.</small><button id="save" class="primary">Сохранить и продолжить</button></div></section>
+<p id="emptyRound"></p>
+<div id="grid" hidden>
+ <div id="viewer"></div>
+ <div class="decisions">
+  <div class="row" id="browse">
+   <strong id="position" aria-live="polite"></strong>
+   <div class="stepper">
+    <button id="previous" aria-label="Предыдущее вложение" title="Назад (←)">←</button>
+    <button id="next" aria-label="Следующее вложение" title="Дальше (→)">→</button>
+   </div>
+  </div>
+  <div id="frames" role="group" aria-label="Вложения альбома"></div>
+  <div id="shoot">
+   <label for="series">Съёмка</label>
+   <select id="series"></select>
+   <button id="allDifferent" title="Пометить каждое вложение как отдельную съёмку">Все разные</button>
+  </div>
+  <div class="row"><strong id="voteTitle">Нравится?</strong><small id="progress" role="status"></small></div>
+  <div class="votes" role="group" aria-labelledby="voteTitle">
+   <button data-vote="1">Да</button><button data-vote="-1">Нет</button><button data-vote="0">Пропустить</button>
+  </div>
+  <div class="saveReview">
+   <button id="save" class="primary">Сохранить и продолжить</button>
+   <small>Оценки для обучения. В Telegram ничего не уйдёт.</small>
+  </div>
+ </div>
+</div></section>
 <section id="quality" hidden><h1>Сравнение моделей</h1><p class="intro">Прогнозы до вашего ответа на завершённых раундах. Покрытие зависит от полноты разметки.</p><div class="controls" id="filters"></div><div id="scores"></div></section>
 <section id="batch" hidden><h1>Повторный отбор</h1><p class="intro">Один исходный пост даёт один комплект. Отобранные работы остаются в исходном порядке.</p>
 <div class="line"><label for="threshold">Порог · <span id="thr"></span> из 100</label><input id="threshold" type="range" min="0" max="100"><label><input id="recheck" type="checkbox"> Пересмотреть отказы</label></div>

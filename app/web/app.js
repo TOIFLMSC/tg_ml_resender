@@ -1,7 +1,7 @@
 'use strict'
 const $=id=>document.getElementById(id)
 const safe=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
-let state,selected,committed,folder=0,folderNames=[],catalog=[],tag='',roundVotes=[],urls=[],generation=0
+let state,selected,committed,folder=0,folderNames=[],catalog=[],tag='',urls=[],generation=0
 let training=location.hash==='#training'
 let key=sessionStorage.getItem('owner')||''
 if(/^#login=[A-Za-z0-9_-]{32,120}$/.test(location.hash)){
@@ -256,49 +256,176 @@ async function reloadCatalog(message){
  }
  await load(message)
 }
-function clearMedia(){generation++;urls.forEach(x=>URL.revokeObjectURL(x));urls=[]}
-async function media(item,container,zoom=false){
+function clearMedia(){
+ generation++
+ $('viewer').querySelectorAll('video').forEach(v=>v.pause())
+ $('viewer').replaceChildren()
+ $('frames').replaceChildren()
+ $('zoom').close()
+ $('large').replaceChildren()
+ urls.forEach(x=>URL.revokeObjectURL(x));urls=[]
+}
+async function media(item,container,{thumb,zoom=false}={}){
  const gen=generation
- const video=item.kind==='video'||item.mime==='video/mp4'
- const element=document.createElement(video?'video':'img')
- element.alt='Вложение '+item.pos
- if(video){element.controls=true;element.playsInline=true;element.preload='metadata'}
  const label=document.createElement('small');label.textContent='Загрузка…';container.append(label)
+ function failed(){
+  if(gen!==generation||!container.isConnected)return
+  label.textContent='Не удалось открыть файл. '
+  const retry=document.createElement('button')
+  retry.textContent='Повторить'
+  retry.onclick=()=>{label.remove();media(item,container,{thumb,zoom})}
+  label.append(retry)
+  if(zoom)container.replaceChildren(label)
+  if(thumb)thumb.textContent='!'
+ }
  try{
- const r=await fetch('/api/media/'+item.key,{headers:{Authorization:'Bearer '+key}})
- if(!r.ok)throw Error()
- const data=await r.blob()
- if(gen!==generation||!container.isConnected)return
- const type=['image/webp','video/mp4','image/gif','image/jpeg'].includes(data.type)?data.type:video?'video/mp4':item.kind==='animation'?'image/gif':'image/jpeg'
- const url=URL.createObjectURL(data.slice(0,data.size,type))
- urls.push(url);element.src=url
- element.onerror=()=>{label.textContent='Не удалось открыть файл';element.replaceWith(label)}
- if(zoom&&!video){const b=document.createElement('button');b.className='expand';b.append(element);b.onclick=()=>{$('large').replaceChildren(element.cloneNode());$('zoom').showModal()};label.replaceWith(b)}
- else label.replaceWith(element)
- }catch{label.textContent='Ошибка загрузки. Обновите страницу.'}
+  const r=await fetch('/api/media/'+item.key,{headers:{Authorization:'Bearer '+key}})
+  if(!r.ok)throw Error()
+  const data=await r.blob()
+  if(gen!==generation||!container.isConnected)return
+  const fallback=item.kind==='video'||item.mime==='video/mp4'?'video/mp4':item.kind==='animation'?'image/gif':'image/jpeg'
+  const type=['image/webp','video/mp4','image/gif','image/jpeg'].includes(data.type)?data.type:fallback
+  const video=type==='video/mp4'
+  const element=document.createElement(video?'video':'img')
+  const url=URL.createObjectURL(data.slice(0,data.size,type))
+  urls.push(url)
+  element.setAttribute('aria-label','Вложение '+item.pos)
+  if(video){element.controls=true;element.playsInline=true;element.preload='metadata'}
+  element.onerror=()=>{element.replaceWith(label);failed()}
+  element.src=url
+  if(thumb){
+   const mini=element.cloneNode()
+   if(video){mini.controls=false;mini.muted=true;mini.preload='auto'}
+   thumb.replaceChildren(mini)
+  }
+  if(zoom&&!video){
+   const b=document.createElement('button');b.className='expand';b.append(element)
+   b.setAttribute('aria-label','Увеличить фото')
+   b.onclick=()=>{$('large').replaceChildren(element.cloneNode());$('zoom').showModal()}
+   label.replaceWith(b)
+  }else label.replaceWith(element)
+ }catch{failed()}
 }
 $('close').onclick=()=>$('zoom').close()
+const shootName=x=>x==='?'?'Неясно':x==='-'?'Отдельно':'Серия '+x
+for(const x of ['?','-',...'ABCDEFGHIJ'])$('series').add(new Option(shootName(x),x))
+const choices=[...document.querySelectorAll('#grid [data-vote]')]
+let draft
 function round(){
  const p=state.current
  $('roundInfo').textContent='Раунд '+state.round+' · Проверено постов '+state.reviewed+(state.panel.length?' · Моделей в раунде '+state.panel.length:'')
- $('grid').replaceChildren();$('save').hidden=!p;$('closeRound').disabled=!state.reviewed
- if(!p){$('grid').textContent=state.total&&!state.panel.length?'Ждём прогнозы всех моделей для этого раунда.':'Нет новых работ для сверки.';return}
- roundVotes=p.items.map(()=>null)
- p.items.forEach((item,i)=>{
- let tile=document.createElement('div');tile.innerHTML='<div class="view"></div><div class="votes"></div><label>№'+item.pos+' · Съёмка<select>'+['?','-',...'ABCDEFGHIJ'].map(x=>'<option value="'+x+'">'+(x==='?'?'Неясно':x==='-'?'Отдельно':'Серия '+x)+'</option>').join('')+'</select></label>'
- tile.querySelector('select').value=p.groups[i]
- for(const [v,label] of [[1,'Да'],[-1,'Нет'],[0,'Пропустить']]){
- const b=document.createElement('button');b.textContent=label;b.setAttribute('aria-label',label+', вложение '+item.pos);b.setAttribute('aria-pressed','false')
- b.onclick=()=>{roundVotes[i]=v;tile.querySelectorAll('.votes button').forEach(t=>t.setAttribute('aria-pressed',t===b))}
- tile.querySelector('.votes').append(b)
+ $('grid').hidden=!p;$('emptyRound').hidden=!!p;$('closeRound').disabled=!state.reviewed
+ if(!p){
+  draft=null
+  $('emptyRound').textContent=state.total&&!state.panel.length?'Ждём прогнозы всех моделей для этого раунда.':'Нет новых работ для сверки.'
+  return
  }
- $('grid').append(tile);media(item,tile.querySelector('.view'),true)
+ const solo=p.items.length===1
+ $('browse').hidden=$('frames').hidden=$('shoot').hidden=solo
+ const token=JSON.stringify([state.round,p.id,p.revision,p.items.map(x=>x.key)])
+ if(draft?.token!==token){
+  draft={token,index:0,votes:p.items.map(()=>null),groups:solo?['-']:[...p.groups],undo:null}
+ }
+ p.items.forEach((item,i)=>{
+  const slide=document.createElement('div')
+  slide.hidden=true;$('viewer').append(slide)
+  let thumb=null
+  if(!solo){
+   const frame=document.createElement('button')
+   frame.innerHTML='<span aria-hidden="true"></span><small aria-hidden="true"></small>'
+   thumb=frame.firstChild
+   if(item.kind!=='photo')frame.className='motion'
+   frame.onclick=()=>showFrame(i)
+   $('frames').append(frame)
+  }
+  media(item,slide,{thumb,zoom:true})
  })
+ showFrame(draft.index)
 }
+function showFrame(index){
+ const {votes,groups,undo}=draft
+ const count=votes.length
+ if(index<0||index>=count)return
+ if(index!==draft.index)$('viewer').children[draft.index].querySelector('video')?.pause()
+ draft.index=index
+ const kind=state.current.items[index].kind
+ $('position').textContent=({photo:'Фото',video:'Видео',animation:'GIF'}[kind]||'Вложение')+' '+(index+1)+' из '+count
+ $('previous').disabled=index===0
+ $('next').disabled=index===count-1
+ $('series').value=groups[index]
+ $('allDifferent').textContent=undo?'Отменить':'Все разные'
+ $('allDifferent').setAttribute('aria-label',undo?'Отменить «Все разные»':'Все разные для всего альбома')
+ $('allDifferent').title=undo?'Вернуть прежние съёмки':'Пометить каждое вложение как отдельную съёмку'
+ $('progress').textContent=count>1?'Осталось оценить '+votes.filter(x=>x===null).length+' из '+count:''
+ choices.forEach(b=>b.setAttribute('aria-pressed',votes[index]===Number(b.dataset.vote)))
+ for(let i=0;i<count;i++){
+  $('viewer').children[i].hidden=i!==index
+  if(count===1)continue
+  const frame=$('frames').children[i],v=votes[i]
+  const vote=v===null?'Без оценки':v===1?'Да':v===-1?'Нет':'Пропуск'
+  frame.setAttribute('aria-current',i===index)
+  frame.setAttribute('aria-label','Вложение '+(i+1)+', '+shootName(groups[i])+', '+vote)
+  frame.title=frame.getAttribute('aria-label')
+  frame.classList.toggle('sameShoot',i!==index&&groups[i]===groups[index]&&/^[A-J]$/.test(groups[i]))
+  frame.dataset.mark=v
+  frame.lastChild.textContent=(i+1)+' · '+(groups[i]==='-'?'—':groups[i])
+ }
+}
+for(const b of choices)b.onclick=()=>{
+ draft.votes[draft.index]=Number(b.dataset.vote)
+ showFrame(draft.index)
+}
+$('series').onchange=e=>{
+ draft.groups[draft.index]=e.target.value
+ draft.undo=null
+ showFrame(draft.index)
+}
+$('allDifferent').onclick=()=>{
+ if(draft.undo){draft.groups=draft.undo;draft.undo=null}
+ else{draft.undo=draft.groups;draft.groups=draft.groups.map(()=>'-')}
+ showFrame(draft.index)
+}
+$('previous').onclick=()=>showFrame(draft.index-1)
+$('next').onclick=()=>showFrame(draft.index+1)
+document.addEventListener('keydown',e=>{
+ if(!draft||$('grid').inert||$('round').hidden||$('zoom').open||e.altKey||e.ctrlKey||e.metaKey||
+    e.target.closest('select,input,textarea,video,dialog'))return
+ if(e.key==='ArrowRight'||e.key==='ArrowLeft'){
+  e.preventDefault()
+  showFrame(draft.index+(e.key==='ArrowRight'?1:-1))
+ }
+})
+let startTouch
+$('viewer').addEventListener('touchstart',e=>{
+ startTouch=e.touches.length===1&&!e.target.closest('video')?e.touches[0]:null
+},{passive:true})
+$('viewer').addEventListener('touchend',e=>{
+ if(!startTouch||!draft||$('grid').inert)return
+ const dx=e.changedTouches[0].clientX-startTouch.clientX
+ const dy=e.changedTouches[0].clientY-startTouch.clientY
+ startTouch=null
+ if(Math.abs(dx)>=48&&Math.abs(dx)>Math.abs(dy)){
+  if(e.cancelable)e.preventDefault()
+  showFrame(draft.index+(dx<0?1:-1))
+ }
+})
 action('save',async()=>{
- if(roundVotes.includes(null))throw Error('Отметьте каждую работу или выберите «Пропустить».')
- await request('review',{id:state.current.id,revision:state.current.revision,round:state.round,votes:roundVotes,groups:[...$('grid').querySelectorAll('select')].map(s=>s.value)})
- await load('Сверка сохранена. Публикаций нет.')
+ const {votes,groups}=draft
+ const missing=votes.indexOf(null)
+ if(missing!==-1){
+  showFrame(missing)
+  choices[0].focus()
+  throw Error('Отметьте вложение '+(missing+1)+' или выберите «Пропустить».')
+ }
+ $('grid').inert=true
+ $('closeRound').disabled=true
+ try{
+  await request('review',{id:state.current.id,revision:state.current.revision,round:state.round,votes,groups})
+  await load('Сверка сохранена. Публикаций нет.')
+ }finally{
+  $('grid').inert=false
+  $('closeRound').disabled=!state.reviewed
+ }
 })
 action('closeRound',async()=>{if(confirm('Завершить раунд по сохранённым оценкам?')){await request('close',{round:state.round});await load('Раунд завершён')}})
 function metrics(kind=''){
@@ -483,6 +610,9 @@ function view(){
  document.querySelectorAll('.flowTabs a').forEach(a=>a.hash==='#'+name?a.setAttribute('aria-current','page'):a.removeAttribute('aria-current'))
  refreshFlow()
  clearMedia();invalidate();if(name==='round')round();notice('');$('status').textContent='';scrollTo(0,0)
+ if(name==='round'&&state.current&&$('save').getBoundingClientRect().bottom>innerHeight){
+  $('grid').scrollIntoView({block:'start'})
+ }
 }
 async function load(msg=''){
  state=await request('state');sessionStorage.setItem('owner',key);$('key').value='';$('login').hidden=true;$('shell').hidden=false

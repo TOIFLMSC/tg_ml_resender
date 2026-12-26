@@ -254,7 +254,7 @@ class Store:
                 and all(x in ["?", "-", *list("ABCDEFGHIJ")] for x in groups)
             ):
                 raise Conflict("Проверьте все вложения")
-            data = {"votes": votes, "groups": groups}
+            data = {"votes": votes, "groups": ["-"] if n == 1 else groups}
             self.db.execute(
                 "UPDATE posts SET review=?,revision=revision+1,round=? WHERE id=?",
                 (dump(data), self.get("round", 1), p),

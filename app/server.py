@@ -194,7 +194,9 @@ def make_app(root, cfg):
                 "id": p["id"],
                 "revision": p["revision"],
                 "items": p["items"],
-                "groups": json.loads(pred[0]) if pred else ["?"] * len(p["items"]),
+                "groups": ["-"] if len(p["items"]) == 1 else (
+                    json.loads(pred[0]) if pred else ["?"] * len(p["items"])
+                ),
             }
         return web.json_response(
             {

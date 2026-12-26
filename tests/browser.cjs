@@ -42,9 +42,126 @@ for (let width of [320,375,768,1280,1920]){
  if(process.env.SHOTS&&['sources','round'].includes(id)&&[375,1280].includes(width))await page.screenshot({path:path.join(process.env.SHOTS,id+width+'.png')})
  }}
 await nav('round')
-await page.waitForSelector('.expand img')
-await click('#grid > div:first-child .expand');await page.keyboard.press('Escape')
-for(let i=0;i<4;i++)await page.locator('#grid .votes').nth(i).locator('button').nth(i===1?1:0).click()
+const vote=value=>click('#grid [data-vote="'+value+'"]')
+const frame=n=>click('#frames button:nth-child('+n+')')
+const series=x=>page.selectOption('#series',x)
+const saved=[]
+await page.route('**/api/review',async route=>{
+ saved.push(route.request().postDataJSON())
+ await route.fulfill({json:{}})
+})
+await page.evaluate(()=>{
+ const p=state.current
+ p.id='ten'
+ p.items=Array.from({length:10},(_,i)=>({...p.items[i%4],pos:2*i+1}))
+ p.groups=Array(10).fill('?')
+ view()
+})
+await page.waitForFunction(()=>[...document.querySelectorAll('#frames img')].filter(i=>i.naturalWidth).length===10)
+await vote(1);await series('A');await click('#next');await vote(-1);await series('B')
+await frame(3);await vote(0);await series('C')
+for(const width of [320,375,768,1280,1920]){
+ await page.setViewportSize({width,height:width===375?812:900})
+ assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),width+' album')
+ assert.equal(await page.locator('#frames button:visible').count(),10)
+ if(process.env.SHOTS){
+  if(width===375){
+   await page.locator('#grid').evaluate(el=>el.scrollIntoView({block:'start'}))
+   await page.screenshot({path:path.join(process.env.SHOTS,'compact375.png')})
+  }
+  for(const colorScheme of ['light','dark']){
+   await page.emulateMedia({colorScheme})
+   await page.screenshot({path:path.join(process.env.SHOTS,'album'+width+(colorScheme==='dark'?'-dark':'')+'.png'),fullPage:true})
+  }
+ }
+}
+await page.emulateMedia({colorScheme:'light'})
+await page.setViewportSize({width:1280,height:900})
+await page.setViewportSize({width:640,height:450})
+assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
+if(process.env.SHOTS)await page.screenshot({path:path.join(process.env.SHOTS,'album200.png'),fullPage:true})
+await page.setViewportSize({width:1280,height:900})
+await click('#allDifferent')
+assert.equal(await page.inputValue('#series'),'-')
+assert.equal(await page.locator('#frames button[aria-label*="Отдельно"]').count(),10)
+await click('#allDifferent')
+assert.equal(await page.inputValue('#series'),'C')
+await click('#allDifferent');await series('A')
+await frame(1);await series('A')
+await nav('quality');await nav('round')
+assert.equal(await page.inputValue('#series'),'A')
+await click('#save')
+assert.match(await text('#position'),/4 из 10/)
+assert.equal(saved.length,0)
+for(let i=4;i<=10;i++){await frame(i);await vote(i%2)}
+let resume
+const pending=new Promise(r=>{resume=r})
+await page.route('**/api/review',async route=>{await pending;await route.fulfill({status:503})},{times:1})
+await click('#save')
+await page.waitForSelector('#grid[inert]',{state:'attached'})
+resume()
+await page.waitForSelector('#alert:visible')
+assert.equal(await page.locator('#grid').evaluate(e=>e.inert),false)
+assert.equal(await page.locator('#grid [aria-pressed=true]').innerText(),'Пропустить')
+await click('#save')
+await page.waitForSelector('#frames button:nth-child(4):last-child')
+assert.deepEqual(saved[0].groups,['A','-','A','-','-','-','-','-','-','-'])
+assert.deepEqual(saved[0].votes,[1,-1,0,0,1,0,1,0,1,0])
+await page.evaluate(()=>{
+ const p=state.current
+ p.id='solo';p.items=p.items.slice(0,1);p.groups=['B'];view()
+})
+for(const id of ['#frames','#series','#allDifferent','#browse'])assert(await page.locator(id).isHidden())
+await click('#viewer .expand:visible');await page.waitForSelector('#zoom:visible');await page.keyboard.press('Escape')
+await vote(1);await click('#save')
+await page.waitForSelector('#frames button:nth-child(4)')
+assert.deepEqual(saved[1].groups,['-'])
+assert.equal(saved.length,2)
+// Telegram animations can arrive as MP4 previews even with an image/gif source.
+const clip=cp.execFileSync('ffmpeg',[
+ '-v','error','-f','lavfi','-i','testsrc2=size=160x90:rate=12','-t','1',
+ '-c:v','libx264','-pix_fmt','yuv420p','-movflags','frag_keyframe+empty_moov','-f','mp4','pipe:1'
+],{windowsHide:true})
+let fail=true
+await page.route('**/api/media/test-*',async route=>{
+ if(fail&&route.request().url().endsWith('test-video')){
+  fail=false;await route.fulfill({status:503});return
+ }
+ await route.fulfill({contentType:'video/mp4',body:clip})
+})
+await page.evaluate(()=>{
+ const p=state.current
+ p.id='mixed'
+ p.items[1]={...p.items[1],key:'test-gif',mime:'image/gif',kind:'animation'}
+ p.items[2]={...p.items[2],key:'test-video',mime:'video/mp4',kind:'video'}
+ view()
+})
+await vote(1)
+await page.waitForSelector('#viewer .expand:visible')
+const client=await page.context().newCDPSession(page)
+await client.send('Emulation.setTouchEmulationEnabled',{enabled:true})
+const rect=await page.locator('#viewer').boundingBox()
+for(const [type,dx] of [['touchStart',180],['touchMove',90],['touchEnd',0]]){
+ await client.send('Input.dispatchTouchEvent',{type,touchPoints:dx?[{x:rect.x+dx,y:rect.y+80}]:[]})
+}
+await page.waitForSelector('#viewer video:visible')
+await client.send('Emulation.setTouchEmulationEnabled',{enabled:false})
+assert.match(await text('#position'),/GIF 2/)
+await page.locator('#viewer video:visible').evaluate(async v=>{v.muted=true;v.loop=true;await v.play()})
+await vote(0);await click('#next')
+assert(await page.locator('#viewer video').first().evaluate(v=>v.paused))
+await click('#viewer button:has-text("Повторить")')
+await page.waitForFunction(()=>document.querySelector('#viewer > div:not([hidden]) video')?.readyState>=1)
+await vote(-1);await click('#next');await vote(1)
+await click('#save');await page.waitForFunction(()=>state.current?.id==='fixture')
+assert.deepEqual(saved[2].votes,[1,0,-1,1])
+assert.deepEqual(saved[2].groups,['A','A','-','?'])
+await page.unroute('**/api/review')
+await page.waitForSelector('.expand img:visible')
+await click('#viewer .expand:visible');await page.waitForSelector('#zoom:visible');await page.keyboard.press('Escape')
+await vote(1);await page.keyboard.press('ArrowRight');await vote(-1)
+await click('#previous');assert.equal(await page.locator('#grid [aria-pressed=true]').innerText(),'Да')
+await frame(3);await vote(1);await click('#next');await vote(1)
 await click('#save');await page.waitForSelector('#save',{state:'hidden'})
 page.on('dialog',d=>d.accept());await click('#closeRound');await page.waitForFunction(()=>document.querySelector('#roundInfo').textContent.includes('Раунд 2'))
 await nav('quality');assert.match(await text('#scores'),/fixture-cpu/)
@@ -146,6 +263,6 @@ for(let section of ['collection','dataset']){
  }
 }
 assert.deepEqual(errors,[])
-console.log('Chrome OK: pipeline, dataset, QR, archive, training, external sources, reload, layouts, review, scores, batch gate')
+console.log('Chrome OK: album, swipe, mixed media, retry, solo, pipeline, dataset, QR, archive, training, external sources, reload, layouts, review, scores, batch gate')
 }finally{if(b)await b.close();service.kill()}
 })().catch(e=>{console.error(e);process.exitCode=1})
