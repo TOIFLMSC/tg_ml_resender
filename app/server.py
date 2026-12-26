@@ -171,8 +171,12 @@ def make_app(root, cfg):
         panel = db.get("panel", [])
         reviewed = db.reviewed()
         round_limit = db.flow.limits["round_posts"]
-        pending = sql.execute("""SELECT id FROM posts WHERE history=0 AND invalid=0 AND review IS NULL
-            AND NOT EXISTS(SELECT 1 FROM offers WHERE post=posts.id) ORDER BY stamp,id""")
+        pending = sql.execute(
+            """SELECT id FROM posts WHERE history=0 AND invalid=0 AND review IS NULL
+            AND NOT EXISTS(SELECT 1 FROM offers WHERE post=posts.id)
+            ORDER BY source<=?,source,stamp,rowid""",
+            (db.get("last_reviewed_source", ""),),
+        )
         post = (
             next(
                 (

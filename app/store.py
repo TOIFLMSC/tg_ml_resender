@@ -298,6 +298,7 @@ class Store:
                 "UPDATE posts SET review=?,revision=revision+1,round=? WHERE id=?",
                 (dump(data), self.get("round", 1), p),
             )
+            self.put("last_reviewed_source", r["source"])
             self.event(p, "review", {**data, "round": self.get("round", 1)})
 
     def predict(self, p, version, scores, groups):

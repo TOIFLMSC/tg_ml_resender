@@ -123,6 +123,7 @@ class Flow:
                 raise Conflict("Неизвестная операция")
 
     def register(self, post, source, version, history, doc, items):
+        accepted = False
         for it in items:
             size = it["bytes"]
             issue = (
@@ -132,7 +133,7 @@ class Flow:
                 if size > self.limits["file"]
                 else None
             )
-            self.db.execute(
+            inserted = self.db.execute(
                 """INSERT OR IGNORE INTO parts(post,source,version,history,slot,doc,size,stage,issue,at)
                 VALUES(?,?,?,?,?,?,?,?,?,?)""",
                 (
@@ -148,6 +149,9 @@ class Flow:
                     now(),
                 ),
             )
+            if inserted.rowcount and not issue:
+                accepted = True
+        return accepted
 
     def current(self, r):
         key = "training" if r["history"] else "sources"
@@ -173,6 +177,9 @@ class Flow:
             )
         )
 
+    def preview_reserve(self, held=0):
+        return min(self.limits["vps"] // 10, 2_500_000 * (held + 150))
+
     def round_room(self):
         """Reserve one place per pending post, including partially transferred albums."""
         if self.s.get("mode", "closed") != "closed":
@@ -196,15 +203,26 @@ class Flow:
             }
             if len(kinds) == 1:
                 missing = 1 - next(iter(kinds))
+        limits = self.limits
+        # A reduced limit must not reserve a round slot forever. Only account for
+        # permanent capacity here, not transient free space during transfers.
         pending = self.db.execute(
             """
+            WITH blocked AS (
+                SELECT DISTINCT post FROM parts WHERE history=0 AND (
+                    stage='failed'
+                    OR (stage IN ('waiting','retry','downloaded') AND size>:file)
+                    OR (stage='verified' AND size>:batch)
+                    OR (stage='waiting' AND size>:download)
+                )
+            )
             SELECT count(*) FROM (
                 SELECT p.id FROM posts p WHERE p.history=0 AND p.invalid=0 AND p.review IS NULL
                   AND NOT EXISTS (SELECT 1 FROM offers WHERE post=p.id)
-                  AND (? IS NULL OR NOT EXISTS (
+                  AND (:missing IS NULL OR NOT EXISTS (
                     SELECT 1 FROM json_each(p.items) i
-                    WHERE (json_extract(i.value,'$.kind')='photo')=?))
-                  AND NOT EXISTS (SELECT 1 FROM parts WHERE post=p.id AND stage='failed')
+                    WHERE (json_extract(i.value,'$.kind')='photo')=:missing))
+                  AND NOT EXISTS (SELECT 1 FROM blocked WHERE post=p.id)
                   AND NOT EXISTS (SELECT 1 FROM predictions m WHERE m.post=p.id AND m.blind=0
                     AND m.version IN (SELECT value FROM json_each(
                         (SELECT value FROM settings WHERE key='panel'))))
@@ -213,10 +231,15 @@ class Flow:
                   JOIN json_each(s.value) j ON j.key=r.source AND j.value=r.version
                 WHERE r.history=0 AND r.stage NOT IN ('retired','oversize')
                   AND NOT EXISTS (SELECT 1 FROM posts WHERE id=r.post)
-                GROUP BY r.post HAVING sum(r.stage='failed')=0
+                  AND NOT EXISTS (SELECT 1 FROM blocked WHERE post=r.post)
             )
         """,
-            (missing, missing),
+            {
+                "missing": missing,
+                "file": limits["file"],
+                "batch": limits["batch"],
+                "download": limits["vps"] - self.preview_reserve(),
+            },
         ).fetchone()[0]
         return max(0, room - pending)
 
@@ -226,15 +249,35 @@ class Flow:
             reserved = self.db.execute(
                 "SELECT count(*) FROM parts WHERE history=0 AND hold=1 AND stage IN ('downloaded','verified','retry')"
             ).fetchone()[0]
-            available = max(
-                0, available - min(self.limits["vps"] // 10, 2_500_000 * (reserved + 150))
-            )
+            available = max(0, available - self.preview_reserve(reserved))
+        # Rank post IDs before applying the file window: one channel may already
+        # have hundreds of waiting files. Resume a split album before rotating.
+        last = self.s.get("last_download", {})
         rows = self.db.execute(
-            """SELECT * FROM parts WHERE (stage='waiting' OR (stage='retry' AND (key IS NULL OR issue LIKE 'fetch:%')))
-            AND retry<=? ORDER BY history DESC,id LIMIT 150""",
-            (now(),),
+            """
+            WITH pending AS (
+              SELECT r.id,r.post,r.history,r.source FROM parts r
+              JOIN settings s ON s.key=CASE r.history WHEN 1 THEN 'training' ELSE 'sources' END
+              JOIN json_each(s.value) j ON j.key=r.source AND j.value=r.version
+              WHERE (r.stage='waiting' OR (r.stage='retry' AND (r.key IS NULL OR r.issue LIKE 'fetch:%')))
+                AND r.retry<=:now AND r.size<=:capacity
+            ), turns AS (
+              SELECT post, row_number() OVER (
+                PARTITION BY source,post=:tail ORDER BY min(id)
+              ) AS turn FROM pending WHERE history=0 GROUP BY post
+            )
+            SELECT r.* FROM pending p JOIN parts r ON r.id=p.id LEFT JOIN turns t ON t.post=p.post
+            ORDER BY p.history DESC, CASE WHEN p.history=1 THEN p.id END,
+              (p.post=:tail) DESC, t.turn, p.source<=:last,p.source,p.id LIMIT 150
+            """,
+            {
+                "now": now(),
+                "tail": last.get("post", ""),
+                "last": last.get("source", ""),
+                "capacity": min(available, self.limits["batch"], self.limits["file"]),
+            },
         )
-        return plan((r for r in rows if self.current(r)), available, self.limits)
+        return plan(rows, available, self.limits)
 
     def failed(self, r, issue):
         if r["stage"] == "waiting" or (r["issue"] or "").startswith("fetch:"):
@@ -249,10 +292,19 @@ class Flow:
 
     def downloaded(self, r, key):
         with self.db:
+            # Fast downloads can share a timestamp. Preserve their order for the PC.
+            sequence = self.s.get("last_download", {}).get("sequence", 0) + 1
             self.db.execute(
-                "UPDATE parts SET key=?,hold=1,stage='downloaded',issue=NULL,at=?,retry=0 WHERE id=?",
-                (key, now(), r["id"]),
+                """UPDATE parts SET key=?,hold=1,stage='downloaded',issue=NULL,at=?,retry=0,
+                doc=CASE WHEN history=0 THEN json_set(doc,'$.download_order',?) ELSE doc END
+                WHERE id=?""",
+                (key, now(), sequence, r["id"]),
             )
+            if not r["history"]:
+                self.s.put(
+                    "last_download",
+                    {"source": r["source"], "post": r["post"], "sequence": sequence},
+                )
         self.assemble(r["post"])
 
     def assemble(self, post):
@@ -308,15 +360,18 @@ class Flow:
         rows = self.db.execute(
             """SELECT * FROM parts WHERE stage IN ('verified','downloaded','retry') AND key IS NOT NULL
         AND COALESCE(issue,'') NOT LIKE 'fetch:%' AND retry<=? AND (?=0 OR hold=1 AND stage!='verified')
+            AND size<=CASE WHEN stage='verified' THEN ? ELSE ? END
             AND (? IS NULL OR stage='verified' OR size<=?)
             ORDER BY CASE WHEN stage='verified' AND retry=0 THEN 0
                           WHEN id=(SELECT id FROM parts WHERE stage='verified' AND retry>0
                                    AND retry<=? ORDER BY retry,id LIMIT 1) THEN 1 ELSE 2 END,
                      CASE WHEN stage='verified' AND retry>0 THEN retry ELSE at END,
-                     history DESC, id LIMIT 150""",
+                     history DESC, json_extract(doc,'$.download_order'), id LIMIT 150""",
             (
                 now(),
                 int(bool(self.s.get("pc_status", {}).get("hub", {}).get("reason"))),
+                self.limits["batch"],
+                self.limits["file"],
                 room,
                 room,
                 now(),

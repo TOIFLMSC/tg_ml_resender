@@ -6,6 +6,8 @@ import hashlib
 import json
 import shutil
 import time
+from bisect import bisect_right
+from collections import deque
 from datetime import UTC, datetime
 from functools import cached_property
 from itertools import groupby
@@ -309,7 +311,29 @@ class Reader:
             raise Conflict("Не все каналы вернули границу непрочитанных. Выбор не сохранён.")
         return borders
 
+    def _collection_key(self):
+        s = self.s
+        return (
+            s.get("rev", 0),
+            s.flow.mode,
+            s.get("mode", "closed"),
+            s.get("round", 1),
+            s.flow.limits["round_posts"],
+        )
+
     async def collect(self, source, history):
+        """Consume a single source without multiplexing, including training history."""
+        room = None if history else self.s.flow.round_room()
+        if room == 0:
+            return
+        async for _ in self._posts(source, history):
+            if room is not None:
+                room -= 1
+                if not room:
+                    break
+
+    async def _posts(self, source, history, cycle=None):
+        """Keep one Telegram page in memory, yielding only after a usable post."""
         s = self.s
         if source not in self.allowed or source == str(self.cfg.get("review")):
             return
@@ -333,52 +357,119 @@ class Reader:
             since = start["floor"] if start.get("mode") == "unread" else s.source_since(source)
             if version is None or source == str(self.cfg.get("target")):
                 return
-            if s.flow.round_room() == 0:
-                return False
-        cursor = s.get(cursor_key)
-        options = (
-            {"min_id": cursor, "reverse": True}
-            if cursor is not None
-            else {"offset_date": datetime.fromtimestamp(since - 1, UTC), "reverse": True}
-        )
-        batch = await self.client.get_messages(int(source), limit=110, **options)
-        if not history and s.get("sources", {}).get(source) != version:
-            return
-        room = None if history else s.flow.round_room()
-        if not batch:
-            if history:
-                s.complete_history(source, version)
-            return
-        for _, group in groupby(batch, lambda m: m.grouped_id or -m.id):
-            if room == 0 or (history and s.get("training", {}).get(source) != version):
+        while True:
+            cursor = s.get(cursor_key)
+            options = (
+                {"min_id": cursor, "reverse": True}
+                if cursor is not None
+                else {"offset_date": datetime.fromtimestamp(since - 1, UTC), "reverse": True}
+            )
+            batch = await self.client.get_messages(int(source), limit=110, **options)
+            if cycle is not None and cycle != self._collection_key():
                 return
-            part = list(group)
-            if history and part[0].date.timestamp() > end:
-                s.complete_history(source, version)
+            if not history and (
+                s.get("sources", {}).get(source) != version or s.flow.round_room() == 0
+            ):
                 return
-            if part[-1].grouped_id and (
-                len(batch) == 110
-                and part[-1] == batch[-1]
-                or time.time() - part[-1].date.timestamp() < 12
-            ):
-                break
-            if (
-                part[0].date.timestamp() >= since
-                and (not history or part[-1].date.timestamp() <= end)
-                and not any(getattr(m, "noforwards", False) for m in part)
-            ):
-                try:
-                    if await self.ingest(source, part, history, version) and room is not None:
-                        room -= 1
-                except MediaSkipped as exc:
+            if not batch:
+                if history:
+                    s.complete_history(source, version)
+                return
+            emitted = False
+            for _, group in groupby(batch, lambda m: m.grouped_id or -m.id):
+                if history and s.get("training", {}).get(source) != version:
+                    return
+                part = list(group)
+                if history and part[0].date.timestamp() > end:
+                    s.complete_history(source, version)
+                    return
+                if part[-1].grouped_id and (
+                    len(batch) == 110
+                    and part[-1] == batch[-1]
+                    or time.time() - part[-1].date.timestamp() < 12
+                ):
+                    break
+                accepted = False
+                if (
+                    part[0].date.timestamp() >= since
+                    and (not history or part[-1].date.timestamp() <= end)
+                    and not any(getattr(m, "noforwards", False) for m in part)
+                ):
+                    try:
+                        accepted = await self.ingest(source, part, history, version)
+                    except MediaSkipped as exc:
+                        with s.db:
+                            s.event(f"{source}:{part[0].id}", "skip", str(exc))
+                if not history and s.get("sources", {}).get(source) != version:
+                    return
+                if history or not accepted:
                     with s.db:
-                        s.event(f"{source}:{part[0].id}", "skip", str(exc))
-            if not history and s.get("sources", {}).get(source) != version:
+                        s.put(cursor_key, part[-1].id)
+                if accepted:
+                    emitted = True
+                    yield True
+            if history and len(batch) < 110 and s.get(cursor_key) == batch[-1].id:
+                s.complete_history(source, version)
+            if cycle is None or len(batch) < 110 or s.get(cursor_key) == cursor:
                 return
-            with s.db:
-                s.put(cursor_key, part[-1].id)
-        if history and len(batch) < 110 and s.get(cursor_key) == batch[-1].id:
-            s.complete_history(source, version)
+            if not emitted:
+                # A full page of text is not the end. Let other sources go first.
+                yield None
+
+    async def _advance(self, source, iterator=None):
+        if source not in self.allowed:
+            issue = f"Нет доступа к каналу {source}. Проверьте или уберите его из списка."
+        else:
+            try:
+                accepted = False
+                if iterator is None:
+                    await self.collect(source, True)
+                else:
+                    accepted = await anext(iterator, False)
+                if self.s.get("issue:" + source):
+                    with self.s.db:
+                        self.s.put("issue:" + source, None)
+                return accepted
+            except (FloodWaitError, UnauthorizedError, AuthKeyError):
+                raise
+            except (RPCError, ValueError, OSError) as exc:
+                issue = type(exc).__name__
+        with self.s.db:
+            self.s.put("issue:" + source, issue)
+        return False
+
+    async def collect_sources(self):
+        """One external post per source per turn, resuming after the last commit."""
+        s = self.s
+        for source in s.get("training", {}):
+            if s.flow.mode not in ("inventory", "running"):
+                return
+            await self._advance(source)
+        sources = sorted(s.get("sources", {}))
+        if not sources or s.flow.mode not in ("inventory", "running"):
+            return
+        cycle = self._collection_key()
+        room = s.flow.round_room()
+        # Bound the working set even when automatic collection has no round quota.
+        budget = min(110, room) if room is not None else 110
+        offset = bisect_right(sources, s.get("last_collected_source", ""))
+        queue = deque(
+            (src, self._posts(src, False, cycle)) for src in sources[offset:] + sources[:offset]
+        )
+        empty = set()
+        while queue and budget and cycle == self._collection_key():
+            source, iterator = queue.popleft()
+            if source in empty:
+                break  # No usable posts in one complete pass. Resume at the next poll.
+            result = await self._advance(source, iterator)
+            if result is False:
+                continue
+            if result is None:
+                empty.add(source)
+            else:
+                empty.clear()
+                budget -= 1
+            queue.append((source, iterator))
 
     async def ingest(self, source, part, history, version=None):
         s = self.s
@@ -419,8 +510,11 @@ class Reader:
             for i, m in enumerate(part)
         ]
         with s.db:
-            s.flow.register(post, source, version, history, doc, items)
-        return any(0 < it["bytes"] <= s.flow.limits["file"] for it in items)
+            accepted = s.flow.register(post, source, version, history, doc, items)
+            if accepted and not history:
+                s.put("cursor:" + source, part[-1].id)
+                s.put("last_collected_source", source)
+        return accepted
 
     @cached_property
     def download_lock(self):
@@ -546,31 +640,7 @@ class Reader:
                         await self.refresh()
                     self.s.flow.clean()
                     if self.s.flow.mode in ("inventory", "running"):
-                        sources = [
-                            *((src, True) for src in self.s.get("training", {})),
-                            *((src, False) for src in self.s.get("sources", {})),
-                        ]
-                        for src, history in sources:
-                            if src not in self.allowed:
-                                with self.s.db:
-                                    self.s.put(
-                                        "issue:" + src,
-                                        "Нет доступа к каналу "
-                                        + src
-                                        + ". Проверьте или уберите его из списка.",
-                                    )
-                                continue
-                            try:
-                                if await self.collect(src, history) is False:
-                                    break
-                            except (FloodWaitError, UnauthorizedError, AuthKeyError):
-                                raise
-                            except (RPCError, ValueError, OSError) as exc:
-                                with self.s.db:
-                                    self.s.put("issue:" + src, type(exc).__name__)
-                            else:
-                                with self.s.db:
-                                    self.s.put("issue:" + src, None)
+                        await self.collect_sources()
                         if self.s.flow.mode == "running":
                             await self.drain()
                     with self.s.db:
