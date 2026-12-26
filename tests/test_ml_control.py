@@ -15,14 +15,17 @@ def test_control(stop):
     if stop == "initial":
         signal.set()
     attempt = NS(
-        stop=signal, suspended=False, report=lambda: signal.set() if stop == "exit" else None
+        threads=2,
+        stop=signal,
+        suspended=False,
+        report=lambda: signal.set() if stop == "exit" else None,
     )
 
     @contextmanager
     def job(*args, **kwargs):
         p = PROFILES["clip-cpu"]
         assert args == (p["profile_id"], p["operation"], p["version"])
-        assert kwargs == {"count": 2, "wait": False}
+        assert kwargs == {"count": 2, "wait": False, "adaptive_cpu": True}
         yield attempt
 
     gate = Gate.__new__(Gate)
@@ -30,6 +33,7 @@ def test_control(stop):
 
     def run():
         with gate.job("clip-cpu", 2) as check:
+            assert check.threads == 2
             if stop == "mid":
                 signal.set()
             check(1)
@@ -80,3 +84,26 @@ def test_partial_grants_and_global_gates(monkeypatch):
     assert gate.status()["reason"]
     gate.client = NS(api=lambda _: (_ for _ in ()).throw(Deferred()))
     assert gate.status()["reason"]
+
+
+def test_runtime_threads_are_restored():
+    import numpy as np
+    from threadpoolctl import threadpool_info
+
+    np.ones((2, 2)) @ np.ones((2, 2))
+
+    def pools():
+        return [p["num_threads"] for p in threadpool_info() if p["user_api"] == "blas"]
+
+    before = pools()
+
+    @contextmanager
+    def job(*args, **kwargs):
+        yield NS(threads=2, stop=Event(), suspended=False, report=lambda: None)
+
+    gate = Gate.__new__(Gate)
+    gate.client = NS(job=job)
+    with gate.job("fit-cpu", 1) as check:
+        assert check.threads == 2
+        assert all(t <= 2 for t in pools())
+    assert before == pools()

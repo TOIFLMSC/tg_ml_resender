@@ -57,6 +57,8 @@ def ffmpeg(path, start, options):
             "-v",
             "error",
             "-nostdin",
+            "-filter_threads",
+            "2",
             "-threads",
             "2",
             "-ss",
@@ -64,6 +66,8 @@ def ffmpeg(path, start, options):
             "-i",
             str(path),
             *options,
+            "-threads",
+            "2",
             "pipe:1",
         ],
         timeout=45,
@@ -125,7 +129,7 @@ def motion_frames(path, start, n):
     return raw
 
 
-def cpu_encoder(name, path):
+def cpu_encoder(name, path, threads=4):
     import onnxruntime as ort
 
     from .worker import PROFILES, file_hash
@@ -133,7 +137,7 @@ def cpu_encoder(name, path):
     if file_hash(path) != PROFILES[name]["version"]:
         raise ValueError("Unexpected encoder revision")
     opts = ort.SessionOptions()
-    opts.intra_op_num_threads = 4
+    opts.intra_op_num_threads = threads
     opts.inter_op_num_threads = 1
     session = ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
     dino = name == "dino-cpu"
@@ -163,10 +167,10 @@ def cpu_encoder(name, path):
     return encode
 
 
-def torch_encoder(name, path, device):
+def torch_encoder(name, path, device, threads=4):
     import torch
 
-    torch.set_num_threads(2 if device == "cuda" else 4)
+    torch.set_num_threads(min(2, threads) if device == "cuda" else threads)
     if name.startswith("motion"):
         from torchvision.models import video
 
@@ -248,7 +252,7 @@ def torch_encoder(name, path, device):
 def extract(rep, name, keys, items, check):
     path = Path(rep.cfg["weights"][name])
     if name in ["clip-cpu", "dino-cpu"]:
-        encoder = cpu_encoder(name, path)
+        encoder = cpu_encoder(name, path, getattr(check, "threads", 4))
         for k in keys:
             images = frames(rep.root / k, items[k]["kind"], check)
             yield normalized(encoder(images).mean(0))
@@ -258,7 +262,7 @@ def extract(rep, name, keys, items, check):
         device = "cuda" if name.endswith("-gpu") else "cpu"
         try:
             with torch.inference_mode():
-                encoder = torch_encoder(name, path, device)
+                encoder = torch_encoder(name, path, device, getattr(check, "threads", 4))
                 for k in keys:
                     yield normalized(encoder(rep.root / k, items[k]["kind"], check))
                 del encoder

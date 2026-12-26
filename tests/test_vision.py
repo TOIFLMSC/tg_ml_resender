@@ -86,3 +86,15 @@ def test_real_audio_tail(tmp_path):
     for n in (16, 32):
         raw = vision.motion_frames(path, seconds - n / 15, n)
         assert len(raw) == 256 * 256 * 3 * n
+
+
+def test_ffmpeg_bounds_both_sides(monkeypatch):
+    def run(args, **kwargs):
+        assert args[args.index("-filter_threads") + 1] == "2"
+        assert args.count("-threads") == 2
+        assert args.index("-threads") < args.index("-i")
+        assert args[-3:] == ["-threads", "2", "pipe:1"]
+        return b"frames"
+
+    monkeypatch.setattr(vision.subprocess, "check_output", run)
+    assert vision.ffmpeg("clip", 0, ["-f", "rawvideo"]) == b"frames"

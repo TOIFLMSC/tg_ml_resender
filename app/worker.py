@@ -208,7 +208,7 @@ class Gate:
         self.last_profile = key
         p = PROFILES[key]
         with self.client.job(
-            p["profile_id"], p["operation"], p["version"], count=n, wait=False
+            p["profile_id"], p["operation"], p["version"], count=n, wait=False, adaptive_cpu=True
         ) as attempt:
             if self.waits is not None:
                 self.waits.pop(key, None)
@@ -220,9 +220,15 @@ class Gate:
                     attempt.suspended = True
                     raise InterruptedError("ML Hub paused this batch")
 
+            from threadpoolctl import threadpool_limits
+
+            # One worker per grant. Restore BLAS/OpenMP pools before releasing the grant.
+            limit = p["resources"]["cpu_threads"]
+            check.threads = min(limit, getattr(attempt, "threads", None) or limit)
             try:
                 check(0)
-                yield check
+                with threadpool_limits(limits=check.threads):
+                    yield check
                 attempt.report()
                 check(n)
                 attempt.metrics = {
