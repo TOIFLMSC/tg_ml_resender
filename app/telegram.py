@@ -25,7 +25,7 @@ from telethon.errors import AuthKeyError, FloodWaitError, RPCError, Unauthorized
 from app.models.config_models import CleanerConfig
 from app.models.domain import TextEntity
 from app.services.text_cleaner import TextCleaner
-from app.store import dump, history_start
+from app.store import Conflict, dump, history_start
 from app.utils.entities import domain_entities_to_aiogram, utf16_len
 
 
@@ -273,6 +273,42 @@ class Reader:
             self.s.put("catalog_time", int(time.time()))
         self.ready = True
 
+    async def unread_starts(self, sources):
+        """Read fresh dialog positions without acknowledging messages or using cached folders."""
+        borders = {}
+        ids = sorted(sources)
+        try:
+            async with asyncio.timeout(25):
+                for n in range(0, len(ids), 50):
+                    peers = [int(x) for x in ids[n : n + 50]]
+                    response = await self.client(functions.messages.GetPeerDialogsRequest(peers))
+                    for d in response.dialogs:
+                        source = str(utils.get_peer_id(d.peer))
+                        if source not in sources:
+                            continue
+                        after = d.read_inbox_max_id if d.unread_count else d.top_message
+                        if type(after) is not int or after < 0:
+                            continue
+                        # The ID is authoritative. A timestamp only separates training history.
+                        first = int(time.time())
+                        if d.unread_count:
+                            page = await self.client.get_messages(
+                                int(source), limit=1, min_id=after, reverse=True
+                            )
+                            if not page:
+                                continue
+                            first = int(page[0].date.timestamp())
+                        borders[source] = (after, first)
+        except FloodWaitError as exc:
+            raise Conflict(
+                f"Telegram просит подождать {exc.seconds + 1} с. Повторите сохранение."
+            ) from exc
+        except (RPCError, ValueError, OSError, TypeError) as exc:
+            raise Conflict("Telegram не ответил. Повторите сохранение выбора.") from exc
+        if set(borders) != sources:
+            raise Conflict("Не все каналы вернули границу непрочитанных. Выбор не сохранён.")
+        return borders
+
     async def collect(self, source, history):
         s = self.s
         if source not in self.allowed or source == str(self.cfg.get("review")):
@@ -289,25 +325,32 @@ class Reader:
             if not s.get(end_key):
                 with s.db:
                     now = int(time.time())
-                    s.put(end_key, min(now, s.get("sources", {}).get(source, now + 1) - 1))
+                    s.put(end_key, min(now, (s.source_since(source) or now + 1) - 1))
             end = s.get(end_key)
         else:
-            since = s.get("sources", {}).get(source)
-            if not since or source == str(self.cfg.get("target")):
+            version = s.get("sources", {}).get(source)
+            start = s.get("source_starts", {}).get(source, {})
+            since = start["floor"] if start.get("mode") == "unread" else s.source_since(source)
+            if version is None or source == str(self.cfg.get("target")):
                 return
+            if s.flow.round_room() == 0:
+                return False
         cursor = s.get(cursor_key)
         options = (
             {"min_id": cursor, "reverse": True}
-            if cursor
+            if cursor is not None
             else {"offset_date": datetime.fromtimestamp(since - 1, UTC), "reverse": True}
         )
         batch = await self.client.get_messages(int(source), limit=110, **options)
+        if not history and s.get("sources", {}).get(source) != version:
+            return
+        room = None if history else s.flow.round_room()
         if not batch:
             if history:
                 s.complete_history(source, version)
             return
         for _, group in groupby(batch, lambda m: m.grouped_id or -m.id):
-            if history and s.get("training", {}).get(source) != version:
+            if room == 0 or (history and s.get("training", {}).get(source) != version):
                 return
             part = list(group)
             if history and part[0].date.timestamp() > end:
@@ -325,11 +368,12 @@ class Reader:
                 and not any(getattr(m, "noforwards", False) for m in part)
             ):
                 try:
-                    await self.ingest(source, part, history, version)
+                    if await self.ingest(source, part, history, version) and room is not None:
+                        room -= 1
                 except MediaSkipped as exc:
                     with s.db:
                         s.event(f"{source}:{part[0].id}", "skip", str(exc))
-            if not history and s.get("sources", {}).get(source) != since:
+            if not history and s.get("sources", {}).get(source) != version:
                 return
             with s.db:
                 s.put(cursor_key, part[-1].id)
@@ -355,7 +399,9 @@ class Reader:
         ) and self.cfg.get("max_bytes"):
             raise MediaSkipped("Configured legacy limit")
         caption = next((m for m in part if m.message), part[0])
-        post = (f"history:{version}:" if history else "") + f"{source}:{part[0].id}"
+        generation = s.get("source_starts", {}).get(source, {}).get("generation")
+        prefix = f"history:{version}:" if history else (f"new:{generation}:" if generation else "")
+        post = prefix + f"{source}:{part[0].id}"
         doc = {
             "stamp": int(part[0].date.timestamp()),
             "caption": caption.message or "",
@@ -374,6 +420,7 @@ class Reader:
         ]
         with s.db:
             s.flow.register(post, source, version, history, doc, items)
+        return any(0 < it["bytes"] <= s.flow.limits["file"] for it in items)
 
     @cached_property
     def download_lock(self):
@@ -514,7 +561,8 @@ class Reader:
                                     )
                                 continue
                             try:
-                                await self.collect(src, history)
+                                if await self.collect(src, history) is False:
+                                    break
                             except (FloodWaitError, UnauthorizedError, AuthKeyError):
                                 raise
                             except (RPCError, ValueError, OSError) as exc:

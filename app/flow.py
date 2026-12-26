@@ -11,6 +11,7 @@ from .store import Conflict, dump
 GB = 10**9
 CHUNK = 8 * 1024**2
 LIMITS = {
+    "round_posts": 50,
     "target": 5,
     "maximum": 15,
     "batch": 10 * GB,
@@ -27,6 +28,7 @@ LIMITS = {
     "audit_border": 20,
     "audit_low": 5,
 }
+MAXIMA = {**LIMITS, "round_posts": 500}
 KEY = re.compile("[0-9a-f]{64}")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS parts(
@@ -99,7 +101,7 @@ class Flow:
                     if (
                         k not in LIMITS
                         or type(v) != int
-                        or not 1 <= v <= LIMITS[k]
+                        or not 1 <= v <= MAXIMA[k]
                         or (k.endswith("reserve") and v != LIMITS[k])
                     ):
                         raise Conflict("Значение вне согласованного лимита")
@@ -170,6 +172,53 @@ class Flow:
                 "SELECT * FROM parts WHERE history=1 AND stage NOT IN ('extracted','completed','oversize','failed','retired')"
             )
         )
+
+    def round_room(self):
+        """Reserve one place per pending post, including partially transferred albums."""
+        if self.s.get("mode", "closed") != "closed":
+            return None
+        room = self.limits["round_posts"] - self.s.reviewed()
+        if room <= 0:
+            return 0
+        # A completed training set with e.g. photos only cannot score video.
+        # Do not let such posts consume every slot while waiting for a missing head.
+        missing = None
+        if self.s.get("history_done") and self.s.get("panel"):
+            kinds = {
+                row[0]
+                for row in self.db.execute("""
+                SELECT DISTINCT json_extract(i.value,'$.kind')='photo'
+                FROM posts p, json_each(p.items) i
+                WHERE p.invalid=0 AND (p.history=1 OR
+                  (p.review IS NOT NULL AND json_extract(p.review,'$.votes['||i.key||']')=1))
+                LIMIT 2
+            """)
+            }
+            if len(kinds) == 1:
+                missing = 1 - next(iter(kinds))
+        pending = self.db.execute(
+            """
+            SELECT count(*) FROM (
+                SELECT p.id FROM posts p WHERE p.history=0 AND p.invalid=0 AND p.review IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM offers WHERE post=p.id)
+                  AND (? IS NULL OR NOT EXISTS (
+                    SELECT 1 FROM json_each(p.items) i
+                    WHERE (json_extract(i.value,'$.kind')='photo')=?))
+                  AND NOT EXISTS (SELECT 1 FROM parts WHERE post=p.id AND stage='failed')
+                  AND NOT EXISTS (SELECT 1 FROM predictions m WHERE m.post=p.id AND m.blind=0
+                    AND m.version IN (SELECT value FROM json_each(
+                        (SELECT value FROM settings WHERE key='panel'))))
+                UNION
+                SELECT r.post FROM parts r JOIN settings s ON s.key='sources'
+                  JOIN json_each(s.value) j ON j.key=r.source AND j.value=r.version
+                WHERE r.history=0 AND r.stage NOT IN ('retired','oversize')
+                  AND NOT EXISTS (SELECT 1 FROM posts WHERE id=r.post)
+                GROUP BY r.post HAVING sum(r.stage='failed')=0
+            )
+        """,
+            (missing, missing),
+        ).fetchone()[0]
+        return max(0, room - pending)
 
     def batch(self):
         available = self.space()[2]
@@ -410,7 +459,7 @@ class Flow:
         return {
             "mode": self.mode,
             "limits": self.limits,
-            "maxima": LIMITS,
+            "maxima": MAXIMA,
             "worker": self.s.get("worker", 0),
             "online": now() - self.s.get("worker", 0) < 120,
             "pc": self.s.get("pc_status"),

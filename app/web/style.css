@@ -156,3 +156,34 @@ input[type=date]:invalid{border-color:#a72e1e}
  #grid .votes [aria-pressed=true]::before{content:none}
  #progress{font-size:12px}
 }
+
+#startTools,#startDay,.roundLine,.roundLine>div{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+#startTools{margin-top:15px}
+#startTools>label:first-child{font-weight:600}
+#sourceStart{background:white}
+#startTools:not([hidden])+#pickInfo{max-width:none;font-size:15px;margin:7px 0 14px}
+.sourceBadge{text-align:center;color:var(--accent);font-size:13px;overflow-wrap:anywhere}
+.roundLine{justify-content:space-between;margin:9px 0 18px;font-size:15px;color:var(--dim)}
+#roundCount{font-weight:600;color:var(--ink);font-variant-numeric:tabular-nums}
+#roundBar{width:150px;height:12px;accent-color:var(--accent)}
+@media(max-width:730px){
+ #startTools{gap:6px;margin-top:8px}
+ #sourceStart{flex:1;min-width:0;padding-inline:6px}
+ #startDay{width:100%}
+ #sourceDay{flex:1}
+ .roundLine{gap:5px;font-size:14px;margin:5px 0 10px}
+ .roundLine>div{width:100%}
+ #roundBar{flex:1;min-width:50px;width:0}
+}
+@media(max-width:475px){
+ #startTools>label:first-child{width:100%;font-size:14px}
+ #sourceStart{width:100%}
+}
+
+.roundLine>div{scroll-margin-block-start:8px}
+@media(max-width:475px){
+ #startTools>label:first-child{font-weight:550}
+ #startTools:not([hidden])+#pickInfo{font-size:14px;margin-bottom:6px}
+ #sources .scope{margin-block:9px}
+ #folders{padding-block:8px}
+}

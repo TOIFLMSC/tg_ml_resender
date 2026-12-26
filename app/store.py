@@ -162,21 +162,50 @@ class Store:
             self.put(f"done:{version}:{source}", True)
             self.put("history_done", all(self.get(f"done:{v}:{k}") for k, v in selected.items()))
 
-    def sources(self, ids, expected, allowed):
+    def source_since(self, source):
+        return (
+            self.get("source_starts", {})
+            .get(source, {})
+            .get("since", self.get("sources", {}).get(source))
+        )
+
+    def sources(self, ids, expected, allowed, start="connected", day=None, borders=None):
         if not isinstance(ids, list) or not all(isinstance(i, str) and i in allowed for i in ids):
             raise Conflict("Источник недоступен")
+        if expected != self.get("rev", 0):
+            raise Conflict("Список изменился. Обновите страницу.")
+        if start not in ("connected", "unread", "date"):
+            raise Conflict("Выберите начало сбора")
+        old = self.get("sources", {})
+        added = set(ids) - old.keys()
+        if not added and set(ids) == old.keys():
+            return
+        if start == "unread" and added and (not borders or set(borders) != added):
+            raise Conflict("Не удалось определить границу непрочитанных постов")
+        now = int(time.time())
+        since = history_start(day) if start == "date" and added else now
+        starts = self.get("source_starts", {})
+        new = {i: old[i] for i in sorted(set(ids)) if i in old}
         with self.db:
-            old = self.get("sources", {})
-            new = {i: old.get(i, int(time.time())) for i in sorted(set(ids))}
-            if old == new:
-                return
-            if expected != self.get("rev", 0):
-                raise Conflict("Список изменился. Обновите страницу.")
-            for source in new.keys() - old.keys():
-                version = self.get("training", {}).get(source)
-                end = self.get(f"history_end:{version}:{source}")
-                if end is not None:
-                    new[source] = max(new[source], end + 1)
+            for source in sorted(added):
+                # The generation identifies parts even when reconnecting to the same date.
+                training = self.get("training", {}).get(source)
+                end = self.get(f"history_end:{training}:{source}", 0)
+                version = max(now, end + 1, self.get("last_source:" + source, 0) + 1)
+                new[source] = version
+                first = since
+                cursor = None
+                if start == "unread":
+                    cursor, first = borders[source]
+                starts[source] = {
+                    "mode": start,
+                    "since": max(first, end + 1),
+                    "after_history": bool(end and first <= end),
+                    "floor": end + 1,
+                    "day": day if start == "date" else None,
+                    "generation": expected + 1,
+                }
+                self.put("cursor:" + source, cursor)
             self.put("sources", new)
             self.put("rev", expected + 1)
             for i in old.keys() - new.keys():
@@ -185,6 +214,9 @@ class Store:
                     "UPDATE offers SET state='revoked' WHERE state IN ('queued','pending','approved') AND post IN (SELECT id FROM posts WHERE invalid=1)"
                 )
                 self.put("cursor:" + i, None)
+                self.put("last_source:" + i, old[i])
+                starts.pop(i, None)
+            self.put("source_starts", starts)
             if old.keys() - new.keys():
                 self.reset_learning()
             self.event(None, "sources", list(new))
@@ -235,8 +267,15 @@ class Store:
         }
         return bool(versions and set(panel) <= versions)
 
+    def reviewed(self):
+        return self.db.execute(
+            "SELECT count(*) FROM posts WHERE round=?", (self.get("round", 1),)
+        ).fetchone()[0]
+
     def review(self, p, revision, votes, groups):
         with self.db:
+            if self.reviewed() >= self.flow.limits["round_posts"]:
+                raise Conflict("Лимит постов достигнут. Завершите раунд.")
             r = self.post(p)
             if (
                 r["history"]
@@ -336,7 +375,15 @@ class Store:
                 continue
             if not auto and (not r["review"] or r["round"] >= self.get("round", 1)):
                 continue
-            if auto and (r["created"] <= self.get("auto_since", 0) or r["review"]):
+            if auto and (
+                r["created"] <= self.get("auto_since", 0)
+                or r["review"]
+                or (
+                    r["source"] in self.get("source_starts", {})
+                    and r["stamp"]
+                    < max(self.get("auto_since", 0), self.get("sources")[r["source"]])
+                )
+            ):
                 continue
             votes = r["review"]["votes"] if r["review"] else [0] * len(r["items"])
             items = [

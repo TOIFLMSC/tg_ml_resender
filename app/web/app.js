@@ -20,9 +20,35 @@ function buildFolders(){ $("folders").innerHTML=folderNames.map((name,n)=>`<div 
 const days=new Map()
 const savedDay=i=>state.training_dates?.[catalog[i][3]]||state.default_day||state.today
 const dayFor=i=>days.get(i)??(committed.has(i)?savedDay(i):$('since').value)
+const sourceLabels={unread:'С непрочитанных',date:'С даты',connected:'С момента подключения'}
+function sourceHint(){
+ const mode=$('sourceStart').value
+ $('startDay').hidden=mode!=='date'
+ $('pickInfo').textContent={
+  unread:'При сохранении возьмём непрочитанные посты и все следующие. В Telegram ничего не отметим прочитанным.',
+  date:'Начнём с 00:00 по Москве выбранного дня. Уже подключённые каналы продолжат с прежней позиции.',
+  connected:'Возьмём только посты, опубликованные после сохранения выбора.'
+ }[mode]
+}
+function sourceBadge(i){
+ if(training||!selected.has(i))return ''
+ const saved=committed.has(i)
+ const start=state.source_starts?.[catalog[i][3]]
+ const mode=saved?(start?.mode||'connected'):$('sourceStart').value
+ const day=saved?start?.day:$('sourceDay').value
+ let label=mode==='date'&&day?'С '+day.split('-').reverse().join('.'):sourceLabels[mode]
+ if(saved&&start?.after_history){
+  label='После обучения · с '+new Date(start.since*1000).toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})+' МСК'
+ }
+ return '<small class="sourceBadge">'+(saved?'Сохранено · ':'Новый · ')+safe(label)+'</small>'
+}
+$('sourceStart').onchange=()=>{sourceHint();showSources()}
+$('sourceDay').oninput=()=>showSources()
 function updateCommit(){
  const dirty=selected.size!==committed.size||[...selected].some(i=>!committed.has(i)||training&&dayFor(i)!==savedDay(i))
- const invalid=training&&[...selected].some(i=>!dayFor(i)||dayFor(i)<"2013-01-01"||dayFor(i)>state.today)
+ const added=[...selected].filter(i=>!committed.has(i)).length
+ const invalid=training?[...selected].some(i=>!dayFor(i)||dayFor(i)<"2013-01-01"||dayFor(i)>state.today)
+  :added>0&&$('sourceStart').value==='date'&&!$('sourceDay').validity.valid
  $('selectedCount').textContent='Выбрано каналов · '+selected.size
  $('msg').textContent=invalid?'Проверьте даты выбранных каналов':dirty?(selected.size?'Есть несохранённые изменения':(training?'Сохранение очистит выбор для обучения':'Сохранение остановит сбор со всех внешних каналов')):'Изменений нет'
  $('undo').disabled=!dirty
@@ -114,7 +140,7 @@ let ids=members(folder).filter(i=>(catalog[i][0]+' '+catalog[i][1]).toLowerCase(
 $('found').textContent='Показано · '+ids.length
 $('catalog').innerHTML=ids.map(i=>{
 const [name,user]=catalog[i]
-return `<div class="channel"><button data-peer="${i}" class="tile" aria-pressed="${selected.has(i)}">${icon(i)}<strong>${safe(name)}</strong><small>${user?'@'+safe(user):'Частный канал'}</small><span class="tick" aria-hidden="true">✓</span></button>${dayField(i)}</div>`
+return `<div class="channel"><button data-peer="${i}" class="tile" aria-pressed="${selected.has(i)}">${icon(i)}<strong>${safe(name)}</strong><small>${user?'@'+safe(user):'Частный канал'}</small><span class="tick" aria-hidden="true">✓</span></button>${dayField(i)}${sourceBadge(i)}</div>`
 }).join('')||'<div class="nofound"><p style="margin:auto">'+(q?'Совпадений нет':'Нет доступных каналов')+'</p><button class="plain" id="allSources">Показать все каналы</button></div>'
 iconObserver.disconnect()
 visible.clear()
@@ -135,14 +161,21 @@ $('folders').onclick=e=>{let b=e.target.closest('button');if(b){pickFolder(+b.da
 $('folders').onchange=e=>{let t=e.target;members(+t.dataset.check).forEach(i=>t.checked?selected.add(i):selected.delete(i));$('note').textContent='';showSources()}
 $('catalog').onclick=e=>{let b=e.target.closest('button');if(!b)return;if(b.id==='allSources'){pickFolder(0);$('query').focus();return}let i=+b.dataset.peer;selected.has(i)?selected.delete(i):selected.add(i);$('note').textContent='';showSources(i)}
 
-$('undo').onclick=()=>{days.clear();$('since').value=state.default_day||state.today;selected=new Set(committed);pickFolder(0);$('query').focus()}
+$('undo').onclick=()=>{if(!training){$('sourceStart').value='unread';$('sourceDay').value=state.today;sourceHint()}days.clear();$('since').value=state.default_day||state.today;selected=new Set(committed);pickFolder(0);$('query').focus()}
 action('apply',async()=>{
  let next=new Set(selected)
  if((training&&committed.size||[...committed].some(i=>!next.has(i)))&&!confirm('Сохранить изменения? Выдача остановится, прогнозы будут пересчитаны, ожидающие предложения будут отозваны.'))return
  const payload={ids:[...next].map(i=>catalog[i][3]),rev:training?state.training_rev:state.rev}
  if(training)payload.dates=Object.fromEntries([...next].map(i=>[catalog[i][3],dayFor(i)]))
- await request(training?'training':'sources',payload)
- await load('Список сохранён');$('note').textContent='Список сохранён';showSources()
+ else{
+  payload.start=$('sourceStart').value
+  if(payload.start==='date')payload.day=$('sourceDay').value
+ }
+ $('sources').inert=true
+ try{
+  await request(training?'training':'sources',payload)
+  await load('Список сохранён');$('note').textContent='Список сохранён';showSources()
+ }finally{$('sources').inert=false}
 })
 action('refresh',async()=>{
  if(!$('undo').disabled&&!confirm('Обновление отменит несохранённый выбор. Продолжить?'))return
@@ -156,7 +189,11 @@ function initSources(){
  $('externalTab').setAttribute('aria-pressed',!training)
  $('trainingTab').setAttribute('aria-pressed',training)
  $('pickTitle').textContent=training?'Каналы для обучения':'Каналы Telegram'
- $('pickInfo').textContent=training?'История начинается в 00:00 по Москве, включая выбранный день. Дату можно изменить под карточкой канала. Если канал есть в «Новых постах», история заканчивается перед его подключением.':'Сбор новых постов начинается с момента сохранения канала.'
+ $('startTools').hidden=training
+ $('sourceStart').value='unread'
+ $('sourceDay').max=$('sourceDay').value=state.today
+ if(training)$('pickInfo').textContent='История начинается в 00:00 по Москве, включая выбранный день. Дату можно изменить под карточкой канала. Если канал есть в «Новых постах», история заканчивается перед началом внешнего сбора.'
+ else sourceHint()
  days.clear()
  $('dateTools').hidden=!training
  $('since').max=state.today
@@ -313,11 +350,15 @@ const choices=[...document.querySelectorAll('#grid [data-vote]')]
 let draft
 function round(){
  const p=state.current
- $('roundInfo').textContent='Раунд '+state.round+' · Проверено постов '+state.reviewed+(state.panel.length?' · Моделей в раунде '+state.panel.length:'')
+ const full=state.reviewed>=state.round_limit
+ $('roundInfo').textContent='Раунд '+state.round+(state.panel.length?' · Моделей в раунде '+state.panel.length:'')
+ $('roundCount').textContent='Проверено постов · '+state.reviewed+' из '+state.round_limit
+ $('roundBar').max=state.round_limit
+ $('roundBar').value=state.reviewed
  $('grid').hidden=!p;$('emptyRound').hidden=!!p;$('closeRound').disabled=!state.reviewed
  if(!p){
   draft=null
-  $('emptyRound').textContent=state.total&&!state.panel.length?'Ждём прогнозы всех моделей для этого раунда.':'Нет новых работ для сверки.'
+  $('emptyRound').textContent=full?'Все посты проверены. Нажмите «Завершить раунд», чтобы сравнить модели и перейти к следующему раунду.':state.total&&!state.panel.length?'Ждём прогнозы всех моделей для этого раунда.':'Нет новых работ для сверки.'
   return
  }
  const solo=p.items.length===1
@@ -483,7 +524,7 @@ action('settings',async()=>{
 const fmt=n=>Number(n).toLocaleString('ru')
 const bytes=n=>n>=1e9?(n/1e9).toFixed(2)+' ГБ':n>=1e6?(n/1e6).toFixed(1)+' МБ':fmt(Math.ceil(n/1000))+' КБ'
 const line=(a,b,c='')=>'<div class="line"><b>'+safe(a)+'</b><span>'+safe(b)+'</span><small>'+safe(c)+'</small></div>'
-const flowFields={target:'Ориентир, постов',maximum:'Максимум постов',batch:'Батч, ГБ',file:'Файл, ГБ',vps:'Буфер VPS, ГБ',pc:'Буфер ПК, ГБ',uploads:'Передач на ПК',attempts:'Попыток',fit_every:'Обучение каждые N оценок',compare_every:'Сравнение каждые N оценок',calibrate_every:'Калибровка каждые N оценок',audit_border:'Сверка около порога, %',audit_low:'Сверка ниже порога, %'}
+const flowFields={round_posts:'Постов в раунде сверки',target:'Ориентир, постов',maximum:'Максимум постов',batch:'Батч, ГБ',file:'Файл, ГБ',vps:'Буфер VPS, ГБ',pc:'Буфер ПК, ГБ',uploads:'Передач на ПК',attempts:'Попыток',fit_every:'Обучение каждые N оценок',compare_every:'Сравнение каждые N оценок',calibrate_every:'Калибровка каждые N оценок',audit_border:'Сверка около порога, %',audit_low:'Сверка ниже порога, %'}
 const scale=k=>['batch','file','vps','pc'].includes(k)?1e9:1
 function updateHTML(id,value){if($(id)._render!==value){$(id).innerHTML=value;$(id)._render=value}}
 const pluralFiles=n=>({one:'вложение',few:'вложения',many:'вложений'}[new Intl.PluralRules('ru').select(n)]||'вложений')
@@ -595,7 +636,15 @@ $('problems').onclick=e=>{if(e.target.dataset.retry)readFlow({op:'retry',id:+e.t
 $('limitForm').onsubmit=async e=>{
  e.preventDefault()
  const values=Object.fromEntries([...new FormData(e.target)].map(([k,v])=>[k,Math.round(Number(v)*scale(k))]))
- try{await readFlow({op:'limits',values});$('limitsBox').open=false;notice('');$('status').textContent='Лимиты сохранены'}catch(err){notice(err.message)}
+ try{
+  await readFlow({op:'limits',values})
+  if(values.round_posts!==state.round_limit){
+   const fresh=await request('state')
+   for(const k of ['round_limit','round','panel','current','reviewed','total'])state[k]=fresh[k]
+   if(!$('round').hidden){clearMedia();round()}
+  }
+  $('limitsBox').open=false;notice('');$('status').textContent='Лимиты сохранены'
+ }catch(err){notice(err.message)}
 }
 function view(){
  if(!state)return
@@ -611,7 +660,10 @@ function view(){
  refreshFlow()
  clearMedia();invalidate();if(name==='round')round();notice('');$('status').textContent='';scrollTo(0,0)
  if(name==='round'&&state.current&&$('save').getBoundingClientRect().bottom>innerHeight){
-  $('grid').scrollIntoView({block:'start'})
+  const top=$('roundCount').parentElement
+  const box=$('save').getBoundingClientRect().bottom-top.getBoundingClientRect().top
+  if(box+16<=innerHeight)top.scrollIntoView({block:'start'})
+  else $('grid').scrollIntoView({block:'start'})
  }
 }
 async function load(msg=''){

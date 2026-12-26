@@ -169,6 +169,8 @@ def make_app(root, cfg):
         ]
         catalog = db.get("catalog", {"channels": [], "folders": []})
         panel = db.get("panel", [])
+        reviewed = db.reviewed()
+        round_limit = db.flow.limits["round_posts"]
         pending = sql.execute("""SELECT id FROM posts WHERE history=0 AND invalid=0 AND review IS NULL
             AND NOT EXISTS(SELECT 1 FROM offers WHERE post=posts.id) ORDER BY stamp,id""")
         post = (
@@ -180,7 +182,8 @@ def make_app(root, cfg):
                 ),
                 None,
             )
-            if panel or not cfg.get("collection_allowed", cfg.get("processing_enabled"))
+            if reviewed < round_limit
+            and (panel or not cfg.get("collection_allowed", cfg.get("processing_enabled")))
             else None
         )
         current = None
@@ -194,14 +197,15 @@ def make_app(root, cfg):
                 "id": p["id"],
                 "revision": p["revision"],
                 "items": p["items"],
-                "groups": ["-"] if len(p["items"]) == 1 else (
-                    json.loads(pred[0]) if pred else ["?"] * len(p["items"])
-                ),
+                "groups": ["-"]
+                if len(p["items"]) == 1
+                else (json.loads(pred[0]) if pred else ["?"] * len(p["items"])),
             }
         return web.json_response(
             {
                 "catalog": catalog,
                 "sources": list(db.get("sources", {})),
+                "source_starts": db.get("source_starts", {}),
                 "training": list(db.get("training", {})),
                 "training_rev": db.get("training_rev", 0),
                 "training_dates": db.get("training_dates", {}),
@@ -230,9 +234,8 @@ def make_app(root, cfg):
                 "total": sql.execute(
                     "SELECT count(*) FROM posts WHERE history=0 AND invalid=0"
                 ).fetchone()[0],
-                "reviewed": sql.execute(
-                    "SELECT count(*) FROM posts WHERE round=?", (db.get("round", 1),)
-                ).fetchone()[0],
+                "reviewed": reviewed,
+                "round_limit": round_limit,
                 "worker": db.get("worker"),
                 "mode": db.get("mode", "closed"),
                 "round": db.get("round", 1),
@@ -274,7 +277,25 @@ def make_app(root, cfg):
             allowed = {x["id"] for x in db.get("catalog", {}).get("channels", [])} - {
                 str(cfg.get(k)) for k in ["target", "review"]
             }
-            db.sources(data["ids"], data["rev"], allowed)
+            start = data.get("start", "connected")
+            ids = data["ids"]
+            if not isinstance(ids, list) or not all(
+                isinstance(i, str) and i in allowed for i in ids
+            ):
+                raise Conflict("Источник недоступен")
+            if data["rev"] != db.get("rev", 0):
+                raise Conflict("Список изменился. Обновите страницу.")
+            added = set(ids) - db.get("sources", {}).keys()
+            borders = None
+            if start == "unread" and added:
+                if not connection.ready:
+                    raise Conflict("Дождитесь подключения Telegram и повторите сохранение.")
+                reader = connection.reader
+                borders = await reader.unread_starts(added)
+                if not connection.ready or connection.reader is not reader:
+                    raise Conflict("Сессия изменилась. Повторите сохранение.")
+                allowed &= {x["id"] for x in db.get("catalog", {}).get("channels", [])}
+            db.sources(ids, data["rev"], allowed, start, data.get("day"), borders)
         elif name == "refresh":
             with sql:
                 db.put("catalog_time", 0)
@@ -344,6 +365,29 @@ def make_app(root, cfg):
             raise web.HTTPNotFound()
         return web.json_response({"ok": True})
 
+    def first_panel_matches(versions):
+        # Milestones are announced on the next PC poll. Wait for the full training
+        # snapshot instead of freezing the first intermediate fit at 100 posts.
+        if not db.flow.history_settled():
+            return False
+        status = db.get("pc_status") or {}
+        recipes = status.get("recipes", [])
+        count = sql.execute("""
+            SELECT count(*) FROM posts p WHERE history=1 AND invalid=0
+            AND NOT EXISTS (SELECT 1 FROM parts WHERE post=p.id AND stage='failed')
+        """).fetchone()[0]
+        trained = {
+            m["recipe"]: m["version"]
+            for m in status.get("versions", [])
+            if m.get("history", 0) >= count and m.get("recipe") in recipes
+        }
+        return bool(
+            count
+            and recipes
+            and len(trained) == len(recipes)
+            and [trained[r] for r in recipes] == versions
+        )
+
     async def sync(req):
         data = await req.json()
         if not isinstance(data, dict):
@@ -351,6 +395,16 @@ def make_app(root, cfg):
         with sql:
             db.put("worker", int(time.time()))
             ready = data.get("ready")
+            initial = db.get("round", 1) == 1 and bool(db.get("training"))
+            if (
+                initial
+                and db.get("panel")
+                and not db.get("sources")
+                and not db.reviewed()
+                and not first_panel_matches(db.get("panel"))
+            ):
+                # Older builds pinned a panel during inventory. Only reset an empty round.
+                db.put("panel", [])
             if (
                 ready
                 and not db.get("panel")
@@ -359,7 +413,8 @@ def make_app(root, cfg):
             ):
                 if not isinstance(ready, list) or not all(VERSION.fullmatch(v) for v in ready):
                     raise ValueError()
-                db.put("panel", ready)
+                if not initial or first_panel_matches(ready):
+                    db.put("panel", ready)
             for pred in (
                 data.get("predictions", [])
                 if data.get("epoch") == db.get("epoch", 0)
