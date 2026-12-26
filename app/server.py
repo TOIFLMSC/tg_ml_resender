@@ -163,11 +163,7 @@ def make_app(root, cfg):
             db.flow.control(data["op"], data)
         return web.json_response(db.flow.status())
 
-    async def state(req):
-        models = [
-            r[0] for r in sql.execute("SELECT DISTINCT version FROM predictions ORDER BY version")
-        ]
-        catalog = db.get("catalog", {"channels": [], "folders": []})
+    def round_state():
         panel = db.get("panel", [])
         reviewed = db.reviewed()
         round_limit = db.flow.limits["round_posts"]
@@ -205,8 +201,27 @@ def make_app(root, cfg):
                 if len(p["items"]) == 1
                 else (json.loads(pred[0]) if pred else ["?"] * len(p["items"])),
             }
+        return {
+            "round": db.get("round", 1),
+            "panel": panel,
+            "reviewed": reviewed,
+            "round_limit": round_limit,
+            "current": current,
+            "total": sql.execute(
+                "SELECT count(*) FROM posts WHERE history=0 AND invalid=0"
+            ).fetchone()[0],
+        }
+
+    async def state(req):
+        if req.query.get("scope") == "round":
+            return web.json_response(round_state())
+        models = [
+            r[0] for r in sql.execute("SELECT DISTINCT version FROM predictions ORDER BY version")
+        ]
+        catalog = db.get("catalog", {"channels": [], "folders": []})
         return web.json_response(
             {
+                **round_state(),
                 "catalog": catalog,
                 "sources": list(db.get("sources", {})),
                 "source_starts": db.get("source_starts", {}),
@@ -235,17 +250,9 @@ def make_app(root, cfg):
                 "history": sql.execute(
                     "SELECT count(*) FROM posts WHERE history=1 AND invalid=0"
                 ).fetchone()[0],
-                "total": sql.execute(
-                    "SELECT count(*) FROM posts WHERE history=0 AND invalid=0"
-                ).fetchone()[0],
-                "reviewed": reviewed,
-                "round_limit": round_limit,
                 "worker": db.get("worker"),
                 "mode": db.get("mode", "closed"),
-                "round": db.get("round", 1),
-                "current": current,
                 "versions": models,
-                "panel": panel,
                 "model": db.get("model"),
                 "footer_only": db.get("footer_only", False),
                 "threshold": db.get("threshold", 70),

@@ -31,6 +31,21 @@
 <div id="grid" hidden>
  <div id="viewer"></div>
  <div class="decisions">
+  <div class="row"><strong id="voteTitle">Нравится?</strong><small id="progress" role="status"></small></div>
+  <div class="votes" role="group" aria-labelledby="voteTitle">
+   <button data-vote="-1" aria-keyshortcuts="1">Нет</button>
+   <button data-vote="0" aria-keyshortcuts="2">Пропустить</button>
+   <button data-vote="1" aria-keyshortcuts="3">Да</button>
+  </div>
+  <div class="saveReview">
+   <div class="row">
+    <label><input type="checkbox" id="fast" checked>Автопереход</label>
+    <button id="cancelVote" hidden>Отменить</button>
+    <small id="voteKeys">1 нет · 2 пропуск · 3 да</small>
+   </div>
+   <small id="voteHint" role="status"></small>
+   <button id="save" class="primary" hidden>Сохранить и продолжить</button>
+  </div>
   <div class="row" id="browse">
    <strong id="position" aria-live="polite"></strong>
    <div class="stepper">
@@ -44,14 +59,7 @@
    <select id="series"></select>
    <button id="allDifferent" title="Пометить каждое вложение как отдельную съёмку">Все разные</button>
   </div>
-  <div class="row"><strong id="voteTitle">Нравится?</strong><small id="progress" role="status"></small></div>
-  <div class="votes" role="group" aria-labelledby="voteTitle">
-   <button data-vote="1">Да</button><button data-vote="-1">Нет</button><button data-vote="0">Пропустить</button>
-  </div>
-  <div class="saveReview">
-   <button id="save" class="primary">Сохранить и продолжить</button>
-   <small>Оценки для обучения. В Telegram ничего не уйдёт.</small>
-  </div>
+  <small class="reviewNote">Только для обучения. Без публикации в Telegram.</small>
  </div>
 </div></section>
 <section id="quality" hidden><h1>Сравнение моделей</h1><p class="intro">Прогнозы до вашего ответа на завершённых раундах. Покрытие зависит от полноты разметки.</p><div class="controls" id="filters"></div><div id="scores"></div></section>

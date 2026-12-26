@@ -10,7 +10,11 @@ if(/^#login=[A-Za-z0-9_-]{32,120}$/.test(location.hash)){
 function notice(s){$('alert').hidden=!s;$('alert').textContent=s}
 async function request(path,data){
  const r=await fetch('/api/'+path,{method:data?'POST':'GET',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:data?JSON.stringify(data):undefined})
- if(!r.ok)throw Error(r.status===401?'Проверьте ключ доступа':r.status===409?await r.text():'Запрос не выполнен. Повторите попытку.')
+ if(!r.ok){
+  const error=Error(r.status===401?'Проверьте ключ доступа':r.status===409?await r.text():'Запрос не выполнен. Повторите попытку.')
+  error.status=r.status
+  throw error
+ }
  return r.json()
 }
 function action(id,fn){$(id).onclick=async()=>{let b=$(id);if(b.disabled)return;b.disabled=true;notice('');try{await fn()}catch(e){notice(e.message)}finally{b.disabled=false;if(lastFlow&&["scan","runFlow","pauseFlow","trainNow"].includes(id))renderFlow(lastFlow);if(id==='apply')showSources();if(id==='release')b.disabled=!tag}}}
@@ -294,6 +298,8 @@ async function reloadCatalog(message){
  await load(message)
 }
 function clearMedia(){
+ cancelVote(false)
+ resetGesture()
  generation++
  $('viewer').querySelectorAll('video').forEach(v=>v.pause())
  $('viewer').replaceChildren()
@@ -302,11 +308,98 @@ function clearMedia(){
  $('large').replaceChildren()
  urls.forEach(x=>URL.revokeObjectURL(x));urls=[]
 }
+function playSlide(slide){
+ const video=slide?.querySelector('video')
+ if(!video||slide.hidden||$('round').hidden)return
+ if(document.hidden){video.dataset.resume='1';return}
+ delete video.dataset.resume
+ video.muted=true
+ video.play().catch(()=>{}) // The paused overlay remains available if autoplay is blocked.
+}
+function mountPlayer(video,label){
+ const player=document.createElement('div')
+ player.className='player'
+ const icon=path=>'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="'+path+'"/></svg>'
+ const play=icon('M6 4L19 12L6 20Z')
+ const pause=icon('M8 5V19M16 5V19')
+ const speaker='M3 9H7L12 5V19L7 15H3Z'
+ const sound=icon(speaker+' M16 8Q20 12 16 16M19 5Q26 12 19 19')
+ const silent=icon(speaker+' M16 10L21 15M21 10L16 15')
+ player.innerHTML=`<button class="screen"><span>${play}</span></button>
+ <div class="playbar">
+  <button class="togglePlay"></button>
+  <output aria-live="off"></output>
+  <input aria-label="Позиция видео" type="range" min="0" value="0" step="0.05" disabled>
+  <button class="sound"></button>
+  <button class="wide" aria-label="На весь экран" title="На весь экран">${icon('M3 9V4H9M15 4H21V9M21 15V20H15M9 20H3V15')}</button>
+ </div>`
+ const screen=player.firstChild
+ const [toggle,audio,wide]=player.querySelectorAll('.playbar button')
+ const range=player.querySelector('input'),clock=player.querySelector('output')
+ const stamp=s=>Math.floor(s/60)+':'+String(Math.floor(s%60)).padStart(2,'0')
+ function syncTime(){
+  const length=Number.isFinite(video.duration)?video.duration:0
+  range.disabled=!length
+  range.max=length
+  range.value=video.currentTime
+  clock.textContent=stamp(video.currentTime)+' / '+stamp(length)
+  range.setAttribute('aria-valuetext',clock.textContent)
+ }
+ function syncPlay(){
+  toggle.innerHTML=video.paused?play:pause
+  toggle.title=video.paused?'Воспроизвести':'Пауза'
+  for(const b of [screen,toggle])b.setAttribute('aria-label',toggle.title)
+  screen.querySelector('span').hidden=!video.paused
+ }
+ function syncAudio(){
+  audio.innerHTML=video.muted?silent:sound
+  audio.title=video.muted?'Включить звук':'Выключить звук'
+  audio.setAttribute('aria-label',audio.title)
+ }
+ video.controls=false
+ video.loop=true
+ video.muted=true
+ screen.prepend(video)
+ bindSwipe(screen)
+ screen.onclick=toggle.onclick=()=>{
+  if(video.paused)video.play().catch(syncPlay)
+  else video.pause()
+ }
+ audio.onclick=()=>{video.muted=!video.muted}
+ range.oninput=()=>{video.currentTime=Number(range.value)}
+ wide.hidden=!document.fullscreenEnabled&&!video.webkitEnterFullscreen
+ wide.onclick=async()=>{
+  try{
+   if(document.fullscreenElement)await document.exitFullscreen()
+   else if(document.fullscreenEnabled)await player.requestFullscreen()
+   else video.webkitEnterFullscreen()
+  }catch{notice('Браузер не разрешил полноэкранный просмотр.')}
+ }
+ player.onfullscreenchange=()=>{
+  wide.title=document.fullscreenElement?'Выйти из полноэкранного режима':'На весь экран'
+  wide.setAttribute('aria-label',wide.title)
+ }
+ video.onloadedmetadata=()=>{
+  if(video.videoWidth>video.videoHeight){
+   player.style.setProperty('--frameHeight',100*video.videoHeight/video.videoWidth+'cqw')
+  }
+ }
+ video.onplay=video.onpause=syncPlay
+ video.onvolumechange=syncAudio
+ video.ontimeupdate=video.ondurationchange=syncTime
+ syncPlay();syncAudio();syncTime()
+ label.replaceWith(player)
+ playSlide(player.parentElement)
+}
 async function media(item,container,{thumb,zoom=false}={}){
  const gen=generation
+ container.dataset.ready='loading'
+ voteControls()
  const label=document.createElement('small');label.textContent='Загрузка…';container.append(label)
  function failed(){
   if(gen!==generation||!container.isConnected)return
+  container.dataset.ready='failed'
+  voteControls()
   label.textContent='Не удалось открыть файл. '
   const retry=document.createElement('button')
   retry.textContent='Повторить'
@@ -329,16 +422,26 @@ async function media(item,container,{thumb,zoom=false}={}){
   element.setAttribute('aria-label','Вложение '+item.pos)
   if(video){element.controls=true;element.playsInline=true;element.preload='metadata'}
   element.onerror=()=>{element.replaceWith(label);failed()}
+  if(zoom){
+   element.draggable=false
+   element.addEventListener(video?'loadedmetadata':'load',()=>{
+    if(gen!==generation||!container.isConnected)return
+    container.dataset.ready='true'
+    voteControls()
+   },{once:true})
+  }
   element.src=url
   if(thumb){
    const mini=element.cloneNode()
    if(video){mini.controls=false;mini.muted=true;mini.preload='auto'}
    thumb.replaceChildren(mini)
   }
-  if(zoom&&!video){
+  if(zoom&&video)mountPlayer(element,label)
+  else if(zoom){
    const b=document.createElement('button');b.className='expand';b.append(element)
    b.setAttribute('aria-label','Увеличить фото')
-   b.onclick=()=>{$('large').replaceChildren(element.cloneNode());$('zoom').showModal()}
+   bindSwipe(b)
+   b.onclick=()=>{cancelVote();$('large').replaceChildren(element.cloneNode());$('zoom').showModal()}
    label.replaceWith(b)
   }else label.replaceWith(element)
  }catch{failed()}
@@ -355,7 +458,7 @@ function round(){
  $('roundCount').textContent='Проверено постов · '+state.reviewed+' из '+state.round_limit
  $('roundBar').max=state.round_limit
  $('roundBar').value=state.reviewed
- $('grid').hidden=!p;$('emptyRound').hidden=!!p;$('closeRound').disabled=!state.reviewed
+ $('grid').hidden=!p;$('emptyRound').hidden=!!p;$('closeRound').disabled=saving||!state.reviewed
  if(!p){
   draft=null
   $('emptyRound').textContent=full?'Все посты проверены. Нажмите «Завершить раунд», чтобы сравнить модели и перейти к следующему раунду.':state.total&&!state.panel.length?'Ждём прогнозы всех моделей для этого раунда.':'Нет новых работ для сверки.'
@@ -387,8 +490,12 @@ function showFrame(index){
  const {votes,groups,undo}=draft
  const count=votes.length
  if(index<0||index>=count)return
- if(index!==draft.index)$('viewer').children[draft.index].querySelector('video')?.pause()
+ cancelVote(false)
+ resetGesture()
+ const changed=index!==draft.index
+ if(changed)currentSlide().querySelector('video')?.pause()
  draft.index=index
+ voteControls()
  const kind=state.current.items[index].kind
  $('position').textContent=({photo:'Фото',video:'Видео',animation:'GIF'}[kind]||'Вложение')+' '+(index+1)+' из '+count
  $('previous').disabled=index===0
@@ -411,10 +518,84 @@ function showFrame(index){
   frame.dataset.mark=v
   frame.lastChild.textContent=(i+1)+' · '+(groups[i]==='-'?'—':groups[i])
  }
+ if(changed)playSlide(currentSlide())
 }
-for(const b of choices)b.onclick=()=>{
- draft.votes[draft.index]=Number(b.dataset.vote)
- showFrame(draft.index)
+let pendingVote=null,gesture=null,saving=false,loading=0
+$('fast').checked=sessionStorage.getItem('fastReview')!=='off'
+const currentSlide=()=>$('viewer').children[draft.index]
+function voteControls(){
+ if(!draft||$('round').hidden)return
+ const fast=$('fast').checked
+ const slide=currentSlide()
+ const ready=slide?.dataset.ready==='true'
+ const sent=draft.sent||draft.conflict
+ const waiting=!!pendingVote
+ for(const b of choices){
+  const skipError=slide?.dataset.ready==='failed'&&b.dataset.vote==='0'
+  b.disabled=(!ready&&!skipError)||waiting||sent||!!loading||saving
+ }
+ $('series').disabled=$('allDifferent').disabled=!!sent
+ $('cancelVote').hidden=!waiting
+ $('voteKeys').hidden=waiting
+ $('fast').disabled=waiting||sent
+ $('save').hidden=fast&&!draft.failed&&!sent
+ $('save').textContent=draft.conflict?'Обновить сверку':sent?'Загрузить следующий пост':'Сохранить и продолжить'
+ $('closeRound').disabled=waiting||saving||!!loading||!state.reviewed
+ const surface=slide?.querySelector('.expand,.screen')
+ const hint=draft.conflict?'Сверка изменилась. Обновите пост перед продолжением.':
+  sent?'Оценки сохранены. Загрузите следующий пост.':
+  saving?'Сохраняем оценки…':
+  waiting?'Сохраняем через секунду. Esc — отменить.':
+  draft.failed?'Не удалось сохранить. Проверьте оценки и повторите.':
+  slide?.dataset.ready==='failed'?'Повторите загрузку или пропустите вложение.':
+  !fast?(surface&&draft.votes.length>1?'Свайп листает кадры. ':'')+'Сохраните оценки вручную.':
+  (surface?'Свайп влево — нет, вправо — да. ':'')+
+   (draft.votes.length===1?'Оценка сохранится автоматически.':'Последняя оценка сохранит весь альбом.')
+ if($('voteHint').textContent!==hint)$('voteHint').textContent=hint
+}
+function cancelVote(redraw=true){
+ if(!pendingVote)return
+ clearTimeout(pendingVote.timer)
+ draft.votes[pendingVote.index]=pendingVote.was
+ pendingVote=null
+ if(redraw)showFrame(draft.index)
+}
+$('cancelVote').onclick=()=>cancelVote()
+document.addEventListener('visibilitychange',()=>{
+ if(!draft||$('round').hidden)return
+ const v=currentSlide()?.querySelector('video')
+ if(document.hidden){
+  resetGesture()
+  cancelVote()
+  if(v&&!v.paused){v.dataset.resume='1';v.pause()}
+ }else if(v?.dataset.resume){delete v.dataset.resume;playSlide(currentSlide())}
+})
+$('fast').onchange=()=>{
+ sessionStorage.setItem('fastReview',$('fast').checked?'on':'off')
+ voteControls()
+}
+function rate(value){
+ const b=choices.find(b=>Number(b.dataset.vote)===value)
+ if(!draft||b.disabled||$('grid').inert||$('round').hidden||$('zoom').open||document.hidden)return
+ const {index,votes}=draft
+ const was=votes[index]
+ votes[index]=value
+ if(!$('fast').checked||draft.failed){showFrame(index);return}
+ const next=votes.indexOf(null,index+1)
+ if(votes.includes(null)){showFrame(next<0?votes.indexOf(null):next);return}
+ showFrame(index)
+ pendingVote={index,was,timer:setTimeout(()=>{
+  if(document.hidden||location.hash!=='#round'){cancelVote();return}
+  pendingVote=null
+  saveReview()
+ },1000)}
+ voteControls()
+}
+let lastPress=-Infinity
+for(const b of choices)b.onclick=e=>{
+ if($('fast').checked&&e.detail>1&&e.timeStamp-lastPress<240)return
+ lastPress=e.timeStamp
+ rate(Number(b.dataset.vote))
 }
 $('series').onchange=e=>{
  draft.groups[draft.index]=e.target.value
@@ -429,45 +610,97 @@ $('allDifferent').onclick=()=>{
 $('previous').onclick=()=>showFrame(draft.index-1)
 $('next').onclick=()=>showFrame(draft.index+1)
 document.addEventListener('keydown',e=>{
- if(!draft||$('grid').inert||$('round').hidden||$('zoom').open||e.altKey||e.ctrlKey||e.metaKey||
-    e.target.closest('select,input,textarea,video,dialog'))return
+ if(!draft||document.fullscreenElement||$('grid').inert||$('round').hidden||$('zoom').open||e.altKey||e.ctrlKey||e.metaKey||e.shiftKey)return
+ if(e.key==='Escape'&&pendingVote){cancelVote();return}
+ if(e.repeat&&(e.key==='Enter'||e.key===' ')&&e.target.closest('#grid button'))e.preventDefault()
+ if(e.target.closest('select,input,textarea,video,dialog,[contenteditable]'))return
  if(e.key==='ArrowRight'||e.key==='ArrowLeft'){
   e.preventDefault()
   showFrame(draft.index+(e.key==='ArrowRight'?1:-1))
+ }else if(['1','2','3'].includes(e.key)&&!e.repeat){
+  e.preventDefault()
+  rate(Number(e.key)-2)
  }
 })
-let startTouch
-$('viewer').addEventListener('touchstart',e=>{
- startTouch=e.touches.length===1&&!e.target.closest('video')?e.touches[0]:null
-},{passive:true})
-$('viewer').addEventListener('touchend',e=>{
- if(!startTouch||!draft||$('grid').inert)return
- const dx=e.changedTouches[0].clientX-startTouch.clientX
- const dy=e.changedTouches[0].clientY-startTouch.clientY
- startTouch=null
- if(Math.abs(dx)>=48&&Math.abs(dx)>Math.abs(dy)){
-  if(e.cancelable)e.preventDefault()
-  showFrame(draft.index+(dx<0?1:-1))
+function resetGesture(){
+ gesture=null
+ delete $('viewer').dataset.swipe
+}
+function bindSwipe(button){
+ let dragged=false
+ button.addEventListener('pointerdown',e=>{
+  if(document.fullscreenElement||!e.isPrimary||e.button!==0||pendingVote){resetGesture();return}
+  dragged=false
+  gesture={button,id:e.pointerId,x:e.clientX,y:e.clientY}
+  button.setPointerCapture(e.pointerId)
+ })
+ function direction(e){
+  if(gesture?.button!==button||gesture.id!==e.pointerId)return 0
+  const dx=e.clientX-gesture.x,dy=e.clientY-gesture.y
+  if(Math.hypot(dx,dy)>10)dragged=true
+  return Math.abs(dx)>=64&&Math.abs(dx)>Math.abs(dy)*1.5?Math.sign(dx):0
  }
-})
-action('save',async()=>{
+ button.onpointermove=e=>{
+  const d=direction(e)
+  if(d&&$('fast').checked)$('viewer').dataset.swipe=d>0?'Да':'Нет'
+  else delete $('viewer').dataset.swipe
+ }
+ button.onpointerup=e=>{
+  const d=direction(e)
+  resetGesture()
+  if(!d)return
+  if($('fast').checked)rate(d)
+  else showFrame(draft.index-d)
+ }
+ button.onlostpointercapture=button.onpointercancel=resetGesture
+ button.addEventListener('click',e=>{
+  if(dragged&&e.detail){e.preventDefault();e.stopImmediatePropagation()}
+ },true)
+}
+document.addEventListener('pointerdown',e=>{
+ if(!e.isPrimary)resetGesture()
+},true)
+async function saveReview(){
+ if(!draft||saving||loading||pendingVote)return
  const {votes,groups}=draft
  const missing=votes.indexOf(null)
  if(missing!==-1){
   showFrame(missing)
   choices[0].focus()
-  throw Error('Отметьте вложение '+(missing+1)+' или выберите «Пропустить».')
+  notice('Отметьте вложение '+(missing+1)+' или выберите «Пропустить».')
+  return
  }
+ saving=true
  $('grid').inert=true
- $('closeRound').disabled=true
+ $('reload').disabled=true
+ notice('')
+ voteControls()
  try{
-  await request('review',{id:state.current.id,revision:state.current.revision,round:state.round,votes,groups})
-  await load('Сверка сохранена. Публикаций нет.')
+  if(!draft.sent&&!draft.conflict){
+   await request('review',{id:state.current.id,revision:state.current.revision,round:state.round,votes,groups})
+   draft.sent=true
+  }
+  const fresh=await request('state?scope=round')
+  Object.assign(state,fresh)
+  draft=null
+  invalidate()
+  if(!$('round').hidden){clearMedia();round()}
+  $('status').textContent='Сверка обновлена. Публикаций нет.'
+ }catch(err){
+  if(draft){
+   draft.failed=true
+   if(!draft.sent&&err.status===409)draft.conflict=true
+  }
+  notice(err.message)
  }finally{
+  saving=false
   $('grid').inert=false
+  $('reload').disabled=false
   $('closeRound').disabled=!state.reviewed
+  voteControls()
  }
-})
+}
+$('save').onclick=saveReview
 action('closeRound',async()=>{if(confirm('Завершить раунд по сохранённым оценкам?')){await request('close',{round:state.round});await load('Раунд завершён')}})
 function metrics(kind=''){
  $('filters').replaceChildren()
@@ -659,15 +892,20 @@ function view(){
  document.querySelectorAll('.flowTabs a').forEach(a=>a.hash==='#'+name?a.setAttribute('aria-current','page'):a.removeAttribute('aria-current'))
  refreshFlow()
  clearMedia();invalidate();if(name==='round')round();notice('');$('status').textContent='';scrollTo(0,0)
- if(name==='round'&&state.current&&$('save').getBoundingClientRect().bottom>innerHeight){
+ if(name==='round'&&state.current&&$('grid').getBoundingClientRect().bottom>innerHeight){
   const top=$('roundCount').parentElement
-  const box=$('save').getBoundingClientRect().bottom-top.getBoundingClientRect().top
+  const box=$('grid').getBoundingClientRect().bottom-top.getBoundingClientRect().top
   if(box+16<=innerHeight)top.scrollIntoView({block:'start'})
   else $('grid').scrollIntoView({block:'start'})
  }
 }
 async function load(msg=''){
- state=await request('state');sessionStorage.setItem('owner',key);$('key').value='';$('login').hidden=true;$('shell').hidden=false
+ if(saving||loading)return
+ cancelVote()
+ loading++
+ voteControls()
+ try{state=await request('state')}finally{loading--;voteControls()}
+ sessionStorage.setItem('owner',key);$('key').value='';$('login').hidden=true;$('shell').hidden=false
  initSources();stream();metrics();view();$('status').textContent=msg
 }
 $('login').onsubmit=e=>{e.preventDefault();key=$('key').value.trim();load().catch(e=>notice(e.message))}

@@ -114,9 +114,11 @@ async def test_review_rotates_after_save_only(tmp_path):
     s.db.close()
     async with TestClient(TestServer(make_app(tmp_path, CFG)), headers=HEADERS) as c:
         for expected in ["0", "4", "1", "5", "2"]:
-            for _ in range(2):
-                p = (await (await c.get("/api/state")).json())["current"]
-                assert p["id"] == expected
+            full = await (await c.get("/api/state")).json()
+            quick = await (await c.get("/api/state?scope=round")).json()
+            fields = ("round", "panel", "reviewed", "round_limit", "current", "total")
+            assert quick == {k: full[k] for k in fields}
+            assert quick["current"]["id"] == expected
             vote = {"id": expected, "revision": 0, "round": 1, "votes": [1], "groups": ["-"]}
             assert (await c.post("/api/review", json=vote)).status == 200
 

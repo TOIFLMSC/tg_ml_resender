@@ -67,6 +67,8 @@ assert.equal(await page.locator('#roundBar').evaluate(e=>e.max),50)
 const vote=value=>click('#grid [data-vote="'+value+'"]')
 const frame=n=>click('#frames button:nth-child('+n+')')
 const series=x=>page.selectOption('#series',x)
+assert(await page.isChecked('#fast'))
+await click('#fast')
 const saved=[]
 await page.route('**/api/review',async route=>{
  saved.push(route.request().postDataJSON())
@@ -172,15 +174,136 @@ for(const [type,dx] of [['touchStart',180],['touchMove',90],['touchEnd',0]]){
 await page.waitForSelector('#viewer video:visible')
 await client.send('Emulation.setTouchEmulationEnabled',{enabled:false})
 assert.match(await text('#position'),/GIF 2/)
-await page.locator('#viewer video:visible').evaluate(async v=>{v.muted=true;v.loop=true;await v.play()})
+const playing=()=>page.waitForFunction(()=>{
+ const v=document.querySelector('#viewer > div:not([hidden]) video')
+ return v?.muted&&v.loop&&!v.paused&&v.currentTime>0
+})
+await playing()
+await click('#viewer .togglePlay:visible')
+assert(await page.locator('#viewer video:visible').evaluate(v=>v.paused))
+await click('#viewer .sound:visible')
+assert(await page.locator('#viewer video:visible').evaluate(v=>!v.muted))
+await click('#viewer .screen:visible')
+await page.waitForFunction(()=>!document.querySelector('#viewer video').paused)
 await vote(0);await click('#next')
 assert(await page.locator('#viewer video').first().evaluate(v=>v.paused))
+await page.waitForSelector('#viewer button:has-text("Повторить")')
+assert(await page.locator('#grid [data-vote="1"]').isDisabled())
+assert(await page.locator('#grid [data-vote="-1"]').isDisabled())
+await vote(0)
 await click('#viewer button:has-text("Повторить")')
 await page.waitForFunction(()=>document.querySelector('#viewer > div:not([hidden]) video')?.readyState>=1)
+await playing()
+await click('#fast')
+for(const width of [320,375,768,1280,1920]){
+ await page.setViewportSize({width,height:width===375?812:900})
+ assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),width+' player')
+ if(process.env.SHOTS){
+  for(const colorScheme of ['light','dark']){
+   await page.emulateMedia({colorScheme})
+   await page.screenshot({path:path.join(process.env.SHOTS,'player'+width+(colorScheme==='dark'?'-dark':'')+'.png'),fullPage:true})
+  }
+  await page.emulateMedia({colorScheme:'light'})
+ }
+}
+await page.setViewportSize({width:1280,height:900})
+await click('#fast')
 await vote(-1);await click('#next');await vote(1)
 await click('#save');await page.waitForFunction(()=>state.current?.id==='fixture')
 assert.deepEqual(saved[2].votes,[1,0,-1,1])
 assert.deepEqual(saved[2].groups,['A','A','-','?'])
+// Quick mode. Use isolated inputs and intercept all writes until the fixture's final round.
+await click('#fast')
+await page.waitForSelector('#grid [data-vote="1"]:enabled')
+const drag=async(dx,dy=0)=>{
+ const box=await page.locator('#viewer').boundingBox()
+ const x=box.x+box.width/2,y=box.y+box.height/2
+ await page.mouse.move(x,y)
+ await page.mouse.down()
+ await page.mouse.move(x+dx,y+dy,{steps:6})
+ await page.mouse.up()
+}
+await drag(10,90)
+assert.match(await text('#position'),/1 из 4/)
+assert(await page.locator('#zoom').isHidden())
+await client.send('Emulation.setTouchEmulationEnabled',{enabled:true})
+const photoBox=await page.locator('#viewer').boundingBox()
+for(const [type,dx] of [['touchStart',80],['touchMove',190],['touchEnd',0]]){
+ await client.send('Input.dispatchTouchEvent',{type,touchPoints:dx?[{x:photoBox.x+dx,y:photoBox.y+90}]:[]})
+}
+await client.send('Emulation.setTouchEmulationEnabled',{enabled:false})
+assert.match(await text('#position'),/2 из 4/)
+assert(await page.locator('#zoom').isHidden())
+await page.keyboard.press('ArrowRight')
+await page.keyboard.down('1');await page.keyboard.down('1');await page.keyboard.up('1')
+assert.match(await text('#position'),/4 из 4/)
+await page.locator('#grid [data-vote="0"]').dblclick()
+assert.match(await text('#position'),/2 из 4/)
+assert(await page.locator('#cancelVote').isHidden())
+await series('C')
+await vote(1)
+await page.waitForSelector('#cancelVote:visible')
+await page.keyboard.press('Escape')
+assert(await page.locator('#cancelVote').isHidden())
+assert.equal(await page.locator('#grid [aria-pressed=true]').count(),0)
+assert.equal(saved.length,3)
+await page.keyboard.press('3')
+await page.waitForSelector('#cancelVote:visible')
+await click('#cancelVote')
+await vote(-1)
+await page.waitForFunction(()=>document.querySelector('#frames button')?.dataset.mark==='null')
+assert.deepEqual(saved[3].votes,[1,-1,-1,0])
+assert.deepEqual(saved[3].groups,['A','C','-','?'])
+await page.evaluate(()=>{
+ const p=state.current
+ p.id='quick-video';p.items=[{...p.items[0],key:'test-video',mime:'video/mp4',kind:'video'}]
+ p.groups=['?'];view()
+})
+await playing()
+if(process.env.SHOTS)await page.screenshot({path:path.join(process.env.SHOTS,'soloVideo.png'),fullPage:true})
+await click('#viewer .togglePlay')
+await page.locator('#viewer input').press('End')
+await page.waitForFunction(()=>document.querySelector('#viewer video').currentTime>0.8)
+assert.equal(saved.length,4)
+await click('#viewer .wide')
+await page.waitForFunction(()=>document.fullscreenElement)
+await click('#viewer .wide')
+await page.waitForFunction(()=>!document.fullscreenElement)
+await page.route('**/api/state?scope=round',route=>route.fulfill({status:503}),{times:1})
+await drag(-120)
+await page.waitForSelector('#cancelVote:visible')
+await page.keyboard.press('ArrowRight')
+await click('#cancelVote')
+assert(await page.locator('#grid [data-vote="-1"]').isEnabled(),'cancel after last arrow')
+await drag(-120)
+await page.waitForSelector('#save:visible')
+assert.match(await text('#save'),/Загрузить следующий/)
+assert.deepEqual(saved[4].votes,[-1])
+assert.deepEqual(saved[4].groups,['-'])
+await click('#save')
+await page.waitForFunction(()=>state.current?.id==='fixture')
+assert.equal(saved.length,5)
+await page.waitForSelector('#grid [data-vote="1"]:enabled')
+await click('#fast')
+await page.evaluate(()=>{
+ const p=state.current
+ p.id='blocked';p.items=[{...p.items[0],key:'test-video',kind:'video'}];p.groups=['-']
+ const play=HTMLMediaElement.prototype.play
+ HTMLMediaElement.prototype.play=function(){
+  HTMLMediaElement.prototype.play=play
+  return Promise.reject(new DOMException('Blocked','NotAllowedError'))
+ }
+ view()
+})
+await page.waitForSelector('#viewer .screen span:visible')
+await click('#viewer .screen')
+await playing()
+await page.route('**/api/review',route=>route.fulfill({status:409,body:'Сверка устарела'}),{times:1})
+await vote(1);await click('#save')
+await page.waitForFunction(()=>document.getElementById('save').textContent==='Обновить сверку')
+await click('#save')
+await page.waitForFunction(()=>state.current?.id==='fixture')
+assert.equal(saved.length,5)
 await page.unroute('**/api/review')
 await page.waitForSelector('.expand img:visible')
 await click('#viewer .expand:visible');await page.waitForSelector('#zoom:visible');await page.keyboard.press('Escape')
@@ -305,6 +428,6 @@ for(let section of ['collection','dataset']){
  }
 }
 assert.deepEqual(errors,[])
-console.log('Chrome OK: album, swipe, mixed media, retry, solo, pipeline, dataset, QR, archive, training, external sources, reload, layouts, review, scores, batch gate')
+console.log('Chrome OK: quick votes, touch, drag, cancel, autoplay, fallback, seek, fullscreen, album, swipe, mixed media, retry, solo, pipeline, dataset, QR, archive, training, external sources, reload, layouts, review, scores, batch gate')
 }finally{if(b)await b.close();service.kill()}
 })().catch(e=>{console.error(e);process.exitCode=1})
