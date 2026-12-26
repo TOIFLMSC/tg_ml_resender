@@ -359,6 +359,51 @@ const line=(a,b,c='')=>'<div class="line"><b>'+safe(a)+'</b><span>'+safe(b)+'</s
 const flowFields={target:'Ориентир, постов',maximum:'Максимум постов',batch:'Батч, ГБ',file:'Файл, ГБ',vps:'Буфер VPS, ГБ',pc:'Буфер ПК, ГБ',uploads:'Передач на ПК',attempts:'Попыток',fit_every:'Обучение каждые N оценок',compare_every:'Сравнение каждые N оценок',calibrate_every:'Калибровка каждые N оценок',audit_border:'Сверка около порога, %',audit_low:'Сверка ниже порога, %'}
 const scale=k=>['batch','file','vps','pc'].includes(k)?1e9:1
 function updateHTML(id,value){if($(id)._render!==value){$(id).innerHTML=value;$(id)._render=value}}
+const pluralFiles=n=>({one:'вложение',few:'вложения',many:'вложений'}[new Intl.PluralRules('ru').select(n)]||'вложений')
+const waitReasons={
+ ram:'Не хватает оперативной памяти',vram:'Не хватает видеопамяти',
+ cpu:'Заняты ядра CPU',gpu:'Занят GPU',busy:'Маршрут занят',capacity:'Достигнут лимит ресурсов',
+ telemetry:'Нет данных о нагрузке',priority:'В очереди есть более приоритетные задачи',
+ disabled:'Маршрут отключён',paused:'Вычисления приостановлены',game:'Игровой режим',
+ permission:'Нужен допуск',offline:'ML Hub недоступен'
+}
+function elapsed(seconds){
+ const m=Math.max(0,Math.floor(seconds/60))
+ return m>=60?Math.floor(m/60)+' ч '+m%60+' мин':m?m+' мин':'меньше минуты'
+}
+function renderWait(f,remaining){
+ const hub=f.pc?.hub||{},pending=hub.pending||[]
+ const live=f.online&&f.mode==='running'
+ const waits=live&&!hub.reason?Object.entries(f.pc?.waits||{}).filter(([,w])=>f.delayed||w.retry>f.as_of):[]
+ const stamp=f.as_of||Date.now()/1000
+ const delay=f.delayed||0
+ const status=!live?'':hub.reason||(waits.length?
+   [...new Set(waits.map(([,w])=>waitReasons[w.reason]||'Ожидание ML Hub'))].join(' · '):
+   pending.length?'Проверьте допуски в ML Hub':delay?'Ожидание повторной попытки':'')
+ const message=status+(live&&delay?' · отложено '+fmt(delay)+' '+pluralFiles(delay):'')
+ if($('waitStatus').textContent!==message)$('waitStatus').textContent=message
+ const ago=f.last_completed?'Последнее завершение · '+elapsed(stamp-f.last_completed)+' назад':
+   remaining?'Ещё нет готовых вложений':''
+ $('lastDone').textContent=ago
+ const box=$('waitInfo')
+ box.hidden=!live||!(pending.length||waits.length||delay)
+ if(box.hidden)return
+ const gib=n=>Number.isFinite(n)?(n/1024).toLocaleString('ru',{maximumFractionDigits:2})+' ГиБ':'нет данных'
+ const memory=(label,free,reserve)=>line(label,'Свободно '+gib(free),'Резерв '+gib(reserve))
+ let detail=pending.length?line('Доступно маршрутов '+hub.managed+' из '+hub.total,pending.join(', '),'Проверьте разрешения и паузы в ML Hub'):''
+ for(const [name,w] of waits){
+   const retry=Math.max(0,Math.ceil(w.retry-stamp))
+   const request=w.reason==='vram'?' · по манифесту '+gib(w.vram):w.reason==='ram'?' · по манифесту '+gib(w.ram):''
+   detail+=line(name,(waitReasons[w.reason]||'Ожидание ML Hub')+request,
+     'Ждёт '+elapsed(stamp-w.since)+(retry?' · повтор не раньше чем через '+retry+' с':' · в очереди на повтор'))
+ }
+ const reasons=waits.map(([,w])=>w.reason)
+ if(reasons.includes('ram'))detail+=memory('RAM компьютера',hub.ram_free,hub.reserve)
+ if(reasons.includes('vram'))detail+=memory('Видеопамять',hub.vram_free,hub.vram_reserve)
+ if(reasons.some(k=>k==='ram'||k==='vram'))detail+='<p class="dim">ML Hub учитывает резерв и заявки других задач. Для модели доступна только часть свободной памяти.</p>'
+ if(delay)detail+='<p class="dim">Уже рассчитанные признаки сохранены. Остальные вложения могут обрабатываться вне очереди. Повтор автоматический.</p>'
+ updateHTML('waitRows',detail)
+}
 function renderFlow(f){
  const {pc,online,limits:l,rows}=f
  const count=(key,test=()=>true)=>rows.filter(test).reduce((a,x)=>a+x[key],0)
@@ -366,7 +411,8 @@ function renderFlow(f){
  const done=stages('completed'),waiting=stages('waiting')
  const channels=new Map(state.catalog.channels.map(x=>[x.id,x.name]))
  const paused=f.mode==='paused',busy=f.mode==='running'
- $('runState').textContent=paused?'Сбор приостановлен':busy?'Сбор включён':'Инвентаризация'
+ const runState=paused?'Сбор приостановлен':busy?'Сбор включён':'Инвентаризация'
+ if($('runState').textContent!==runState)$('runState').textContent=runState
  $('runReason').textContent=f.warning?'Буфер VPS заполнен на 80% или больше':!online?'ПК не подключён. Вычисления ждут подключения.':pc?.phase||'ПК подключён'
  if(online&&pc?.hub?.reason)$('runReason').textContent=pc.hub.reason
  $('scan').disabled=f.mode==='inventory'||busy
@@ -375,6 +421,7 @@ function renderFlow(f){
  $('pauseFlow').disabled=paused
  if(f.limited>Date.now()/1000)$('runReason').textContent='Telegram запросил паузу до '+new Date(f.limited*1000).toLocaleTimeString('ru')
  else if(busy&&!f.room)$('runReason').textContent='Ждём свободного места в буфере VPS'
+ renderWait(f,stages('waiting','downloaded','verified','extracted','retry'))
  $('trainNow').disabled=!busy||!online||!done
  $('flowProgress').max=Math.max(1,n);$('flowProgress').value=done
  $('flowInfo').textContent=n?fmt(f.inventory)+' постов · '+fmt(n)+' вложений · '+bytes(count('bytes'))+' по данным Telegram. '+(f.snapshot?'История просмотрена.':'Инвентаризация может быть неполной.'):'Инвентаризация считает публикации и размер вложений без загрузки оригиналов.'
@@ -396,7 +443,7 @@ function renderFlow(f){
  line('Уникальных файлов',fmt(f.unique),'Оценок · '+fmt(f.labels))+
  line('Фото · Видео · GIF',['photo','video','animation'].map(k=>fmt(count('n',r=>r.kind===k))).join(' · ')))
  updateHTML('byChannel',f.sources.map(r=>line(channels.get(r.source)||r.source,(r.history?'Обучение':'Новые посты')+' · '+r.posts+' постов',r.files+' вложений · '+bytes(r.bytes))).join('')||'<p class="dim">Сначала запустите инвентаризацию.</p>')
- updateHTML('coverage',pc?line('ML Hub',pc.hub?.reason||'Допуск подтверждён',pc.recipes.length+' конфигураций')+Object.entries(pc.models).map(([k,v])=>line(k,fmt(v)+' векторов','Сохранены на ПК')).join(''):'Нет данных от ПК')
+ updateHTML('coverage',pc?line('ML Hub',!online?'ПК не подключён':pc.hub?.reason||(pc.hub?.total?'Доступно маршрутов '+pc.hub.managed+' из '+pc.hub.total:'Нет данных о допусках'),pc.recipes.length+' конфигураций')+Object.entries(pc.models).map(([k,v])=>line(k,fmt(v)+' векторов','Сохранены на ПК')).join(''):'Нет данных от ПК')
  updateHTML('fitInfo',pc?pc.versions.map(v=>line(v.version,v.history+' постов',v.labels+' оценок')).join(''):'')
  const report=f.measurement||{}
  updateHTML('recommend',Object.entries(report.summary||{}).map(([name,r])=>line(name,'Совпало '+r.hits+' из '+r.positive+' положительных оценок',report.thresholds?.[name]!==undefined?'Рекомендуемый порог F2 · '+report.thresholds[name]:'Отобрано · '+r.selected)).join('')||'<p class="dim">Сравнение после '+l.compare_every+' решений, рекомендация порога после '+l.calibrate_every+'. Учитываются слепые оценки из завершённых раундов.</p>')

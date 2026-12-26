@@ -9,7 +9,7 @@ import shutil
 import sqlite3
 import subprocess
 import time
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from contextlib import closing
 from pathlib import Path
 
@@ -148,6 +148,46 @@ def schedule(names, profiles):
         yield pair
 
 
+def wait_code(exc):
+    if isinstance(exc, InterruptedError):
+        return "paused"
+    code = str(exc)
+    if code in {
+        "ram",
+        "vram",
+        "cpu",
+        "gpu",
+        "busy",
+        "capacity",
+        "telemetry",
+        "priority",
+        "disabled",
+        "paused",
+        "game",
+    }:
+        return code
+    return {
+        "Нет допуска": "permission",
+        "Маршрут изменился": "permission",
+        "ML Hub unavailable": "offline",
+        "Admission withdrawn": "paused",
+    }.get(code, "unknown")
+
+
+def record_wait(waits, name, reason):
+    from .worker import PROFILES
+
+    stamp = now()
+    previous = waits.get(name, {})
+    waits[name] = {
+        "reason": reason,
+        "since": previous["since"] if previous.get("reason") == reason else stamp,
+        "retry": stamp + 60,
+        "ram": PROFILES[name]["resources"]["ram_mib"],
+        "vram": PROFILES[name]["resources"]["vram_mib"],
+    }
+
+
 def encode(root, cfg, name, items):
     # One PID per grant. Return only bounded vectors and opaque errors.
     from types import SimpleNamespace
@@ -172,17 +212,18 @@ def encode(root, cfg, name, items):
                 if not a.size or not np.isfinite(a).all():
                     raise ValueError("Invalid vector")
                 vectors[keys[i]] = a.tobytes()
-    except (InterruptedError, Deferred):
-        return vectors, errors, True
+    except (InterruptedError, Deferred) as exc:
+        return vectors, errors, wait_code(exc)
     except Exception as exc:  # noqa: BLE001 - failed grant must reach ML Hub before isolation
         if len(vectors) < len(items):
             errors[list(items)[len(vectors)]] = type(exc).__name__
     return vectors, errors, False
 
 
-def run_encoders(rep, jobs, report):
+def run_encoders(rep, jobs, report, waits=None):
     from .worker import PROFILES
 
+    waits = {} if waits is None else waits
     requests = {}
     for j in jobs:
         for name in required(rep.cfg, j["item"]):
@@ -191,36 +232,50 @@ def run_encoders(rep, jobs, report):
             ).fetchone():
                 requests.setdefault(name, {})[j["key"]] = j["item"]
     errors = {}
-    for pair in schedule(requests, PROFILES):
+    eligible = [n for n in requests if waits.get(n, {}).get("retry", 0) <= now()]
+    for pair in schedule(eligible, PROFILES):
         if not report(" · ".join(pair)):
             break
         with ProcessPoolExecutor(max_workers=len(pair)) as pool:
             tasks = {
                 name: pool.submit(
-                    encode, str(rep.root), rep.cfg, name, dict(list(requests[name].items())[:8])
+                    encode,
+                    str(rep.root),
+                    rep.cfg,
+                    name,
+                    dict(list(requests[name].items())[:8]),
                 )
                 for name in pair
             }
-            while wait(tasks.values(), timeout=25).not_done:
-                report(" · ".join(pair))
-            pair_deferred = False
-            for name, t in tasks.items():
-                try:
-                    vectors, failed, deferred = t.result()
-                except Exception as exc:  # noqa: BLE001 - failed encoder process
-                    errors[next(iter(requests[name]))] = name + " " + type(exc).__name__
-                    continue
-                with rep.db:
-                    rep.db.executemany(
-                        "INSERT OR REPLACE INTO features VALUES(?,?,?)",
-                        [(k, name, v) for k, v in vectors.items()],
-                    )
-                errors.update({k: name + " " + err for k, err in failed.items()})
-                pair_deferred |= deferred
-            # Both jobs have finished. Persist successful work before yielding the pair.
-            if pair_deferred:
-                report("Ожидание ML Hub")
-                return errors
+            pending = {task: name for name, task in tasks.items()}
+            connection_error = None
+            while pending:
+                done, _ = wait(pending, timeout=25, return_when=FIRST_COMPLETED)
+                for t in done:
+                    name = pending.pop(t)
+                    try:
+                        vectors, failed, deferred = t.result()
+                    except Exception as exc:  # noqa: BLE001 - failed encoder process
+                        errors[next(iter(requests[name]))] = name + " " + type(exc).__name__
+                        continue
+                    with rep.db:
+                        rep.db.executemany(
+                            "INSERT OR REPLACE INTO features VALUES(?,?,?)",
+                            [(k, name, v) for k, v in vectors.items()],
+                        )
+                    errors.update({k: name + " " + err for k, err in failed.items()})
+                    if deferred:
+                        record_wait(waits, name, "unknown" if deferred is True else deferred)
+                    else:
+                        waits.pop(name, None)
+                if not done and connection_error is None:
+                    try:
+                        report(" · ".join(pair))
+                    except (OSError, ValueError, EOFError) as exc:
+                        # Drain both granted processes and commit their results before reconnecting.
+                        connection_error = exc
+            if connection_error:
+                raise connection_error
     return errors
 
 
@@ -235,6 +290,8 @@ class Pipeline:
         """)
         self.limits = LIMITS
         self.phase = "Ожидание"
+        self.waits = {}
+        self.gate = None
         self.last_backup = max(
             (
                 int(p.stat().st_mtime)
@@ -276,10 +333,22 @@ class Pipeline:
             old.unlink()
         self.last_backup = now()
 
-    def poll(self, phase):
+    def report(self, phase):
+        if self.gate:
+            self.hub = self.gate.status()
+        result = self.poll(phase)
+        return result["mode"] == "running" and not getattr(self, "hub", {}).get("reason")
+
+    def poll(self, phase, fit_room=None):
         self.phase = phase
         status = {
             "phase": phase,
+            "waits": {
+                k: v
+                for k, v in self.waits.items()
+                if v["retry"] > now()
+                or any(k in recipe["encoders"] for recipe in self.rep.cfg["recipes"])
+            },
             "hub": getattr(self, "hub", {}),
             "used": self.usage(),
             "free": shutil.disk_usage(self.root).free,
@@ -303,7 +372,8 @@ class Pipeline:
             )
         ]
         self.receipt_cursor = pairs[-1][0] if len(pairs) == 500 else 0
-        result = self.api("poll", status=status, receipts=pairs)
+        result = self.api("poll", status=status, receipts=pairs, fit_room=fit_room)
+        self.rep.pipeline_mode = result["mode"]
         self.limits = result["limits"]
         for i, k in result["done"] + result.get("cancelled", []):
             row = self.db.execute(
@@ -323,8 +393,8 @@ class Pipeline:
                 self.db.execute("DELETE FROM receipts WHERE id=?", (i,))
         return result
 
-    def transfer(self):
-        result = self.poll("Синхронизация")
+    def transfer(self, fit_room=None):
+        result = self.poll("Синхронизация", fit_room)
         if result["mode"] != "running":
             return False
         lim = self.limits
@@ -346,7 +416,10 @@ class Pipeline:
             if len(selected) >= 8:
                 break
         if not selected:
-            if result["jobs"]:
+            if result["jobs"] and fit_room is None:
+                # Apply the actual disk budget before the server page and batch limits.
+                return self.transfer(fit_room=max(0, room))
+            if fit_room is not None:
                 self.poll("Недостаточно места на ПК")
             return False
         accepted = []
@@ -355,7 +428,8 @@ class Pipeline:
             tasks = [(j, pool.submit(receive, self.rep, j, lim)) for j in selected]
             for j, t in tasks:
                 while wait([t], timeout=25).not_done:
-                    if self.api("pulse")["mode"] != "running":
+                    self.rep.pipeline_mode = self.api("pulse")["mode"]
+                    if self.rep.pipeline_mode != "running":
                         for _, task in tasks:
                             task.cancel()
                         return False
@@ -371,7 +445,9 @@ class Pipeline:
                     continue
                 with self.db:
                     self.db.execute(
-                        "INSERT OR REPLACE INTO receipts VALUES(?,?,?,?,0)",
+                        """INSERT INTO receipts VALUES(?,?,?,?,0) ON CONFLICT(id) DO UPDATE SET
+                        key=excluded.key, post=excluded.post, history=excluded.history,
+                        ready=CASE WHEN receipts.key=excluded.key THEN receipts.ready ELSE 0 END""",
                         (j["id"], j["key"], j["post"], j["history"]),
                     )
                 self.ack(j, "verified")
@@ -382,7 +458,7 @@ class Pipeline:
         if getattr(self, "hub", {}).get("reason"):
             self.poll(self.hub["reason"])
             return False
-        errors = run_encoders(self.rep, accepted, lambda msg: self.poll(msg)["mode"] == "running")
+        errors = run_encoders(self.rep, accepted, self.report, self.waits)
         complete = []
         for j in accepted:
             k = j["key"]
@@ -390,12 +466,16 @@ class Pipeline:
                 self.ack(j, "error", error=errors[k])
                 continue
             names = required(self.rep.cfg, j["item"])
-            if not names or any(
-                not self.db.execute(
+            missing = [
+                n
+                for n in names
+                if not self.db.execute(
                     "SELECT 1 FROM features WHERE key=? AND encoder=?", (k, n)
                 ).fetchone()
-                for n in names
-            ):
+            ]
+            if not names or missing:
+                if any(n in self.waits for n in missing):
+                    self.ack(j, "deferred")
                 continue
             try:
                 pic = None if j["history"] else preview(self.root / k, j["item"]["kind"])
@@ -410,6 +490,8 @@ class Pipeline:
                     self.db.execute("UPDATE receipts SET ready=1 WHERE id=?", (j["id"],))
                 self.ack(j, "extracted", preview=pic)
             self.poll("Признаки сохранены")
+        elif self.waits:
+            self.poll("Ожидание ML Hub")
         return bool(complete)
 
     def cleanup(self):

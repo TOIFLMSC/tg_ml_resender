@@ -1,7 +1,7 @@
 {
  "schema_version": 1,
  "project_id": "tg-ml-resender",
- "revision": 2,
+ "revision": 3,
  "models": [
   {
    "family_id": "clip-b32",
@@ -91,7 +91,7 @@
    "resources": {
     "cpu_threads": 4,
     "max_parallel": 1,
-    "ram_mib": 8192,
+    "ram_mib": 2048,
     "vram_mib": 0
    },
    "capabilities": [
@@ -144,7 +144,7 @@
    "resources": {
     "cpu_threads": 4,
     "max_parallel": 1,
-    "ram_mib": 8192,
+    "ram_mib": 2048,
     "vram_mib": 0
    },
    "capabilities": [
@@ -197,7 +197,7 @@
    "resources": {
     "cpu_threads": 2,
     "max_parallel": 1,
-    "ram_mib": 8192,
+    "ram_mib": 4096,
     "vram_mib": 6144
    },
    "capabilities": [
@@ -303,7 +303,7 @@
    "resources": {
     "cpu_threads": 4,
     "max_parallel": 1,
-    "ram_mib": 8192,
+    "ram_mib": 4096,
     "vram_mib": 0
    },
    "capabilities": [
@@ -356,7 +356,7 @@
    "resources": {
     "cpu_threads": 2,
     "max_parallel": 1,
-    "ram_mib": 12288,
+    "ram_mib": 6144,
     "vram_mib": 10240
    },
    "capabilities": [
@@ -409,7 +409,7 @@
    "resources": {
     "cpu_threads": 2,
     "max_parallel": 1,
-    "ram_mib": 12288,
+    "ram_mib": 6144,
     "vram_mib": 10240
    },
    "capabilities": [

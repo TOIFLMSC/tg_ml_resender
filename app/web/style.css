@@ -78,3 +78,9 @@ input[type=date]:invalid{border-color:#a72e1e}
 #fields label{font-size:14px}
 #fields input{border:1px solid #87938d;border-radius:6px;padding:8px;display:block;width:100%;margin-top:6px}
 @media(max-width:600px){.flowTabs{font-size:14px;gap:12px}.ops{gap:8px;font-size:14px}}
+
+#progressNote{display:flex;gap:4px 20px;align-items:baseline;flex-wrap:wrap;font-size:15px;line-height:1.5;color:var(--dim)}
+#waitStatus{color:#85440d;overflow-wrap:anywhere}
+#waitInfo{margin:10px 0 16px}
+#waitInfo summary{cursor:pointer;color:var(--accent);font-weight:600;width:fit-content}
+#waitRows .dim{margin:8px 0;font-size:14px}

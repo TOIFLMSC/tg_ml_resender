@@ -147,7 +147,13 @@ class Replica:
         return list(posts.values())
 
 
+class CoolingDown(Exception):
+    """This profile has already been deferred in the current retry window."""
+
+
 class Gate:
+    waits = None
+
     def __init__(self, hub):
         sys.path.insert(0, str(Path(hub).resolve()))
         from mlhub.sdk import Client
@@ -162,24 +168,50 @@ class Gate:
         except Deferred:
             return {"reason": "ML Hub недоступен", "managed": 0}
         rows = {r["id"]: r for r in snapshot["profiles"] if r["project"] == PROJECT}
-        ready = sum(
-            rows.get(p["profile_id"], {}).get("control") in ("managed", "adapter")
-            and rows[p["profile_id"]]["policy"] == "enabled"
-            for p in PROFILES.values()
-        )
+        pending = [
+            name
+            for name, p in PROFILES.items()
+            if rows.get(p["profile_id"], {}).get("control") not in ("managed", "adapter")
+            or rows[p["profile_id"]]["policy"] != "enabled"
+        ]
+        ready = len(PROFILES) - len(pending)
         reason = ""
-        if ready < len(PROFILES):
-            reason = f"ML Hub ожидает допуска · {ready} из {len(PROFILES)}"
-        if snapshot["mode"].get("desired_mode") != "normal":
-            reason = "ML Hub · вычисления приостановлены"
-        return {"reason": reason, "managed": ready, "total": len(PROFILES)}
+        mode = snapshot["mode"]
+        if not ready:
+            reason = "Нет разрешённых маршрутов ML Hub"
+        if mode.get("desired_mode") != "normal" or mode.get("phase") in (
+            "unknown",
+            "draining",
+            "paused",
+        ):
+            reason = (
+                "ML Hub · игровой режим"
+                if mode.get("desired_mode") == "game"
+                else "ML Hub · вычисления приостановлены"
+            )
+        host, capacity = snapshot.get("host") or {}, snapshot.get("capacity") or {}
+        return {
+            "reason": reason,
+            "managed": ready,
+            "total": len(PROFILES),
+            "pending": pending,
+            "ram_free": host.get("ram_free"),
+            "reserve": capacity.get("reserve_mib"),
+            "vram_free": host.get("vram_free"),
+            "vram_reserve": capacity.get("vram_reserve_mib"),
+        }
 
     @contextmanager
     def job(self, key, n):
+        if self.waits is not None and self.waits.get(key, {}).get("retry", 0) > time.time():
+            raise CoolingDown(key)
+        self.last_profile = key
         p = PROFILES[key]
         with self.client.job(
             p["profile_id"], p["operation"], p["version"], count=n, wait=False
         ) as attempt:
+            if self.waits is not None:
+                self.waits.pop(key, None)
             start = time.monotonic()
 
             def check(done):
@@ -488,9 +520,18 @@ def main():
     cfg = json.loads(Path(args.config).read_text(encoding="utf-8-sig"))
     gate = Gate(cfg["hub"])
     rep = Replica(cfg["archive"], cfg)
-    from .transport import Pipeline
+    from mlhub.sdk import Deferred
+
+    from .transport import Pipeline, record_wait, wait_code
 
     pipeline = Pipeline(rep)
+    pipeline.gate = gate
+    gate.waits = pipeline.waits
+
+    def delayed(exc):
+        record_wait(pipeline.waits, gate.last_profile, wait_code(exc))
+        pipeline.poll("Ожидание ML Hub")
+
     while True:
         busy = False
         try:
@@ -513,18 +554,23 @@ def main():
                 continue
             if rep.evaluation:
                 work = rep.evaluation
-                with gate.job("eval", max(1, len(work["scores"]))) as check:
-                    summary, thresholds = evaluate(work, check)
-                pipeline.api(
-                    "measurement",
-                    count=work["count"],
-                    epoch=rep.epoch,
-                    summary=summary,
-                    thresholds=thresholds,
-                )
+                try:
+                    with gate.job("eval", max(1, len(work["scores"]))) as check:
+                        summary, thresholds = evaluate(work, check)
+                    pipeline.api(
+                        "measurement",
+                        count=work["count"],
+                        epoch=rep.epoch,
+                        summary=summary,
+                        thresholds=thresholds,
+                    )
+                except CoolingDown:
+                    pass
+                except (Deferred, InterruptedError) as exc:
+                    delayed(exc)
             pipeline.cleanup()
             busy = pipeline.transfer()
-            if rep.pipeline_mode != "running":
+            if rep.pipeline_mode != "running" or pipeline.hub["reason"]:
                 if args.once:
                     return
                 time.sleep(1)
@@ -538,6 +584,10 @@ def main():
                     version = cycle(rep, gate, recipe, extract)
                     if version:
                         ready.append(version)
+                except CoolingDown:
+                    continue
+                except (Deferred, InterruptedError) as exc:
+                    delayed(exc)
                 except Exception as e:
                     if args.once or not rep.synced:
                         raise

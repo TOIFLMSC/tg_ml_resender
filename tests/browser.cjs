@@ -103,10 +103,43 @@ assert.equal(await page.locator('#limitForm [name$="_mbps"]').count(),0)
 await page.fill('[name="target"]','3')
 await click('#limitForm button')
 await page.waitForFunction(()=>!document.getElementById('limitsBox').open)
+await page.route('**/api/pipeline',async route=>{
+ const response=await route.fetch(), f=await response.json()
+ f.inventory=9;f.unique=9;f.snapshot=true
+ f.rows=[{history:1,stage:'completed',kind:'photo',n:1,bytes:1e6},{history:1,stage:'verified',kind:'video',n:8,bytes:5e8}]
+ f.online=true;f.mode='running';f.delayed=8;f.last_completed=f.as_of-4230
+ f.pc={phase:'clip-cpu',used:0,free:1e11,recipes:[],versions:[],models:{},hub:{
+   managed:14,total:14,pending:[],ram_free:0,reserve:16384
+ },waits:{'motion-gpu':{reason:'ram',ram:6144,retry:f.as_of+30,since:f.as_of-127}}}
+ await route.fulfill({response,json:f})
+})
+await page.evaluate(()=>readFlow())
+await page.waitForSelector('#waitInfo:visible')
+assert.match(await text('#steps'),/1 из 9/)
+assert.match(await text('#waitStatus'),/оперативной памяти.*8 вложений/)
+assert.match(await text('#lastDone'),/1 ч 10 мин/)
+await page.focus('#waitInfo summary')
+await page.keyboard.press('Enter')
+assert.match(await text('#waitRows'),/motion-gpu.*6 ГиБ/s)
+assert.match(await text('#waitRows'),/Свободно 0 ГиБ/)
+await page.evaluate(()=>readFlow())
+assert(await page.locator('#waitInfo').evaluate(el=>el.open))
+await page.evaluate(()=>{
+ const f=lastFlow
+ renderFlow({...f,online:false})
+ if(!document.querySelector('#waitInfo').hidden||document.querySelector('#waitStatus').textContent)throw Error('stale wait')
+ renderFlow({...f,mode:'paused'})
+ if(!document.querySelector('#waitInfo').hidden)throw Error('paused')
+ renderFlow({...f,pc:{...f.pc,hub:{reason:'Игровой режим'},waits:{}}})
+ if(!document.querySelector('#waitStatus').textContent.includes('Игровой'))throw Error('game')
+ renderFlow({...f,pc:{...f.pc,hub:{managed:8,total:14,pending:['clip-cpu']},waits:{}}})
+ if(!document.querySelector('#waitRows').textContent.includes('8 из 14'))throw Error('permissions')
+ renderFlow(f)
+})
 for(let section of ['collection','dataset']){
  if(section==='dataset')await click('#collection a[href="#dataset"]')
  await page.waitForSelector('#'+section+':visible')
- for(const width of [320,375,1280]){
+ for(const width of [320,375,768,1280,1920]){
   await page.setViewportSize({width,height:900})
   assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),section+' '+width)
   if(process.env.SHOTS)await page.screenshot({path:path.join(process.env.SHOTS,section+width+'.png'),fullPage:true})

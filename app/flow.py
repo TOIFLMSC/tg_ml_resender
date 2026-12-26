@@ -253,14 +253,25 @@ class Flow:
         for r in rows:
             self.drop(r["key"])
 
-    def jobs(self):
+    def jobs(self, room=None):
         if self.mode != "running":
             return []
         rows = self.db.execute(
             """SELECT * FROM parts WHERE stage IN ('verified','downloaded','retry') AND key IS NOT NULL
         AND COALESCE(issue,'') NOT LIKE 'fetch:%' AND retry<=? AND (?=0 OR hold=1 AND stage!='verified')
-            ORDER BY history DESC,CASE stage WHEN 'verified' THEN 0 ELSE 1 END,id LIMIT 150""",
-            (now(), int(bool(self.s.get("pc_status", {}).get("hub", {}).get("reason")))),
+            AND (? IS NULL OR stage='verified' OR size<=?)
+            ORDER BY CASE WHEN stage='verified' AND retry=0 THEN 0
+                          WHEN id=(SELECT id FROM parts WHERE stage='verified' AND retry>0
+                                   AND retry<=? ORDER BY retry,id LIMIT 1) THEN 1 ELSE 2 END,
+                     CASE WHEN stage='verified' AND retry>0 THEN retry ELSE at END,
+                     history DESC, id LIMIT 150""",
+            (
+                now(),
+                int(bool(self.s.get("pc_status", {}).get("hub", {}).get("reason"))),
+                room,
+                room,
+                now(),
+            ),
         )
         jobs = []
         for r in rows:
@@ -295,10 +306,14 @@ class Flow:
                     "UPDATE parts SET stage='waiting',hold=0,retry=0,at=? WHERE id=?",
                     (now(), r["id"]),
                 )
+        elif op == "deferred" and stage == "verified":
+            # Keep the verified receipt and local original. No transfer retry or failed attempt.
+            with self.db:
+                self.db.execute("UPDATE parts SET retry=? WHERE id=?", (now() + 60, r["id"]))
         elif op == "verified" and stage in ("downloaded", "retry", "verified"):
             with self.db:
                 self.db.execute(
-                    "UPDATE parts SET stage='verified',issue=NULL,hold=?,at=? WHERE id=?",
+                    "UPDATE parts SET stage='verified',issue=NULL,retry=0,hold=?,at=? WHERE id=?",
                     (int(not r["history"]), now(), r["id"]),
                 )
             if r["history"]:
@@ -337,7 +352,10 @@ class Flow:
                 else:
                     self.decision(r["post"])
         elif op == "completed" and stage in ("completed", "extracted"):
+            if stage == "completed":
+                return
             with self.db:
+                self.s.put("last_completed", now())
                 self.db.execute(
                     "UPDATE parts SET stage='completed',at=? WHERE id=?", (now(), r["id"])
                 )
@@ -396,6 +414,12 @@ class Flow:
             "worker": self.s.get("worker", 0),
             "online": now() - self.s.get("worker", 0) < 120,
             "pc": self.s.get("pc_status"),
+            "as_of": now(),
+            "last_completed": self.s.get("last_completed")
+            or self.db.execute("SELECT max(at) FROM parts WHERE stage='completed'").fetchone()[0],
+            "delayed": self.db.execute(
+                "SELECT count(*) FROM parts WHERE stage='verified' AND retry>0"
+            ).fetchone()[0],
             "issues": issues,
             "rows": totals,
             "used": used,
@@ -508,7 +532,7 @@ class Flow:
                 done.append(pair)
         return {
             "mode": self.mode,
-            "jobs": self.jobs(),
+            "jobs": self.jobs(data.get("fit_room")),
             "limits": self.limits,
             "done": done,
             "cancelled": cancelled,

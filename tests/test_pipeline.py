@@ -455,3 +455,180 @@ def test_deferred_partner_keeps_successful_result(tmp_path, monkeypatch):
         assert rep.db.execute("SELECT count(*) FROM features").fetchone()[0] == 2
     finally:
         rep.db.close()
+
+
+def test_blocked_tail_is_fair_and_durable(tmp_path, monkeypatch):
+    clock = [100000]
+    monkeypatch.setattr("app.flow.now", lambda: clock[0])
+    s = source(tmp_path)
+    try:
+        with s.db:
+            for i in range(152):
+                s.flow.register(
+                    str(i),
+                    "-1",
+                    1,
+                    True,
+                    {"stamp": 123, "caption": "", "entities": []},
+                    [{"origin": [i], "pos": 1, "fingerprint": "f", "kind": "photo", "bytes": 10}],
+                )
+        for i in range(152):
+            job = put(s, str(i).encode())
+            s.flow.ack(dict(job, op="verified"))
+            s.flow.ack(dict(job, op="deferred"))
+        fresh = put(s, b"fresh")
+        assert [x["id"] for x in s.flow.jobs()] == [fresh["id"]]
+        assert s.flow.status()["delayed"] == 152
+        assert not s.flow.status()["issues"]
+        clock[0] += 120
+        jobs = s.flow.jobs()
+        assert jobs[0]["stage"] == "verified"
+        assert not jobs[0]["hold"]
+        assert jobs[1]["id"] == fresh["id"]
+        assert s.flow.jobs(room=0)[0]["stage"] == "verified"
+        assert not s.db.execute("SELECT sum(tries) FROM parts").fetchone()[0]
+        s.flow.control("paused", {})
+        assert not s.flow.jobs()
+    finally:
+        s.db.close()
+
+
+def test_wait_for_video_does_not_prevent_photo(tmp_path, monkeypatch):
+    r = Replica(tmp_path, {"recipes": [{"encoders": ["audio-gpu", "clip-cpu", "siglip-gpu"]}]})
+    calls = []
+
+    def stub(root, cfg, name, items):
+        calls.append(name)
+        if name == "audio-gpu":
+            return {}, {}, "ram"
+        return dict.fromkeys(items, b"vector"), {}, False
+
+    monkeypatch.setattr(transport, "ProcessPoolExecutor", transport.ThreadPoolExecutor)
+    monkeypatch.setattr(transport, "encode", stub)
+    jobs = [{"key": kind, "item": {"kind": kind}} for kind in ("video", "photo")]
+    try:
+        waits = {}
+        assert transport.run_encoders(r, jobs, lambda _: True, waits) == {}
+        assert waits["audio-gpu"]["reason"] == "ram"
+        assert r.db.execute("SELECT count(*) FROM features").fetchone()[0] == 4
+        transport.run_encoders(r, jobs, lambda _: True, waits)
+        assert len(calls) == 3
+        waits["audio-gpu"]["retry"] = 0
+        transport.run_encoders(r, jobs, lambda _: False, waits)
+        assert len(calls) == 3
+        transport.run_encoders(r, jobs, lambda _: True, waits)
+        assert calls.count("audio-gpu") == 2
+    finally:
+        r.db.close()
+
+
+def test_partial_batch_recovers_on_both_hosts(tmp_path, monkeypatch):
+    s = source(tmp_path / "vps")
+    raw = generate()
+    job = put(s, raw)
+    cfg = {"recipes": [{"id": "test", "encoders": ["clip-cpu", "siglip-gpu"]}]}
+    calls = []
+    clock = [200000]
+    monkeypatch.setattr("app.flow.now", lambda: clock[0])
+    monkeypatch.setattr(transport, "now", lambda: clock[0])
+
+    def stub(root, cfg, name, items):
+        calls.append(name)
+        if name == "siglip-gpu" and calls.count(name) == 1:
+            return {}, {}, "ram"
+        return dict.fromkeys(items, b"feature"), {}, False
+
+    monkeypatch.setattr(transport, "ProcessPoolExecutor", transport.ThreadPoolExecutor)
+    monkeypatch.setattr(transport, "encode", stub)
+
+    class Stream(io.BytesIO):
+        status = 206
+        headers: ClassVar = {"Content-Range": f"bytes 0-{len(raw) - 1}/{len(raw)}"}
+
+    path = tmp_path / "pc" / job["key"]
+
+    def start():
+        rep = Replica(tmp_path / "pc", cfg)
+        p = transport.Pipeline(rep)
+        p.api = lambda op, **data: s.flow.transfer(dict(data, op=op))
+        return p
+
+    p = start()
+    p.rep.fetch = lambda path, span: Stream(raw)
+    assert not p.transfer()
+    assert path.exists() and not (s.media / job["key"]).exists()
+    assert s.flow.status()["delayed"] == 1
+    assert p.db.execute("SELECT ready FROM receipts").fetchone()[0] == 0
+    p.db.close()
+    s.db.close()
+    s = Store(tmp_path / "vps")
+    s.flow.recover()
+    p = start()
+    try:
+        assert not p.transfer()
+        clock[0] += 61
+        assert p.transfer()
+        assert not path.exists()
+        assert calls.count("clip-cpu") == 1 and calls.count("siglip-gpu") == 2
+        assert s.flow.status()["last_completed"] == clock[0]
+        assert s.flow.status()["delayed"] == 0
+        assert not p.db.execute("SELECT 1 FROM receipts").fetchone()
+        s.flow.control("paused", {})
+        assert not p.transfer()
+        assert p.rep.pipeline_mode == "paused"
+    finally:
+        p.db.close()
+        s.db.close()
+
+
+def test_small_photo_can_pass_full_pc_batch(tmp_path):
+    s = source(tmp_path)
+    try:
+        with s.db:
+            for i in range(160):
+                s.flow.register(
+                    str(i),
+                    "-1",
+                    1,
+                    True,
+                    {"stamp": 1, "caption": "", "entities": []},
+                    [
+                        {
+                            "origin": [i],
+                            "pos": 1,
+                            "fingerprint": "f",
+                            "kind": "video",
+                            "bytes": 600_000_000,
+                        }
+                    ],
+                )
+            s.db.execute(
+                "UPDATE parts SET stage='downloaded',key=?,hold=1,size=600000000", ("a" * 64,)
+            )
+            s.db.execute("UPDATE parts SET size=1000000,key=? WHERE post='159'", ("b" * 64,))
+        assert not any(x["post"] == "159" for x in s.flow.jobs())
+        assert [x["post"] for x in s.flow.jobs(room=100_000_000)] == ["159"]
+    finally:
+        s.db.close()
+
+
+def test_wait_codes_do_not_leak_private_details():
+    assert transport.wait_code(Exception("ram")) == "ram"
+    assert transport.wait_code(Exception("private data")) == "unknown"
+    assert transport.wait_code(InterruptedError()) == "paused"
+
+
+def test_resource_calibration():
+    assert {
+        k: p["resources"]["ram_mib"]
+        for k, p in PROFILES.items()
+        if k.startswith(("clip", "dino", "motion", "siglip", "audio"))
+    } == {
+        "clip-cpu": 2048,
+        "dino-cpu": 2048,
+        "dino-gpu": 4096,
+        "motion-cpu": 4096,
+        "motion-gpu": 6144,
+        "audio-gpu": 6144,
+        "siglip-gpu": 8192,
+    }
