@@ -203,6 +203,7 @@ def run_encoders(rep, jobs, report):
             }
             while wait(tasks.values(), timeout=25).not_done:
                 report(" · ".join(pair))
+            pair_deferred = False
             for name, t in tasks.items():
                 try:
                     vectors, failed, deferred = t.result()
@@ -215,9 +216,11 @@ def run_encoders(rep, jobs, report):
                         [(k, name, v) for k, v in vectors.items()],
                     )
                 errors.update({k: name + " " + err for k, err in failed.items()})
-                if deferred:
-                    report("Ожидание ML Hub")
-                    return errors
+                pair_deferred |= deferred
+            # Both jobs have finished. Persist successful work before yielding the pair.
+            if pair_deferred:
+                report("Ожидание ML Hub")
+                return errors
     return errors
 
 

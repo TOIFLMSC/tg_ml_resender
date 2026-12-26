@@ -431,3 +431,27 @@ async def test_resumed_http_transfer(tmp_path):
 
         await asyncio.to_thread(run)
         assert not (tmp_path / "server" / "media" / job["key"]).exists()
+
+
+def test_deferred_partner_keeps_successful_result(tmp_path, monkeypatch):
+    rep = Replica(tmp_path, {"recipes": [{"encoders": ["dino-cpu", "siglip-gpu"]}]})
+    calls = []
+    key = "f" * 64
+
+    def stub(root, cfg, name, items):
+        calls.append(name)
+        if name == "dino-cpu" and calls.count(name) == 1:
+            return {}, {}, True
+        return {key: b"vector"}, {}, False
+
+    monkeypatch.setattr(transport, "ProcessPoolExecutor", transport.ThreadPoolExecutor)
+    monkeypatch.setattr(transport, "encode", stub)
+    job = {"key": key, "item": {"kind": "photo"}}
+    try:
+        for _ in range(2):
+            assert transport.run_encoders(rep, [job], lambda _: True) == {}
+        assert calls.count("dino-cpu") == 2
+        assert calls.count("siglip-gpu") == 1
+        assert rep.db.execute("SELECT count(*) FROM features").fetchone()[0] == 2
+    finally:
+        rep.db.close()
