@@ -1,0 +1,808 @@
+{
+ "schema_version": 1,
+ "project_id": "tg-ml-resender",
+ "revision": 1,
+ "models": [
+  {
+   "family_id": "clip-b32",
+   "title": "clip-b32",
+   "versions": [
+    "583fd1110a514667812fee7d684952aaf82a99b959760c8d7dca7e0ab9839299"
+   ]
+  },
+  {
+   "family_id": "figures-dino",
+   "title": "figures-dino",
+   "versions": [
+    "3afdc8bc63b50558d6e5770f5b799bb82455c2311183a2de43803f343a29d917",
+    "dino-small-fp32-v1"
+   ]
+  },
+  {
+   "family_id": "siglip2-base",
+   "title": "siglip2-base",
+   "versions": [
+    "siglip2-base-224-v1"
+   ]
+  },
+  {
+   "family_id": "r2plus1d-18",
+   "title": "r2plus1d-18",
+   "versions": [
+    "kinetics400-v1"
+   ]
+  },
+  {
+   "family_id": "swin3d-t",
+   "title": "swin3d-t",
+   "versions": [
+    "kinetics400-v1"
+   ]
+  },
+  {
+   "family_id": "clap-htsat",
+   "title": "clap-htsat",
+   "versions": [
+    "clap-unfused-v1"
+   ]
+  },
+  {
+   "family_id": "media-series",
+   "title": "media-series",
+   "versions": [
+    "pairs-v1"
+   ]
+  },
+  {
+   "family_id": "media-preference",
+   "title": "media-preference",
+   "versions": [
+    "preference-v1"
+   ]
+  }
+ ],
+ "profiles": [
+  {
+   "profile_id": "tg-ml-resender.clip-cpu",
+   "family_id": "clip-b32",
+   "operation": "embed",
+   "version": "583fd1110a514667812fee7d684952aaf82a99b959760c8d7dca7e0ab9839299",
+   "route": {
+    "execution": "host",
+    "host_ref": "owned-pc",
+    "device": "cpu",
+    "billing": "none"
+   },
+   "inputs": {
+    "categories": [
+     "media"
+    ],
+    "egress": "none",
+    "owner": "tg-ml-resender"
+   },
+   "triggers": [
+    "manual",
+    "background"
+   ],
+   "schedule_owner": "tg-ml-resender",
+   "entrypoints": [
+    "worker"
+   ],
+   "resources": {
+    "cpu_threads": 4,
+    "max_parallel": 1,
+    "ram_mib": 8192,
+    "vram_mib": 0
+   },
+   "capabilities": [
+    "observe",
+    "drain",
+    "unload"
+   ],
+   "stop_policy": {
+    "boundary": "batch",
+    "without_checkpoint": "defer",
+    "game_scope": "host"
+   },
+   "queue_policy": {
+    "background": "latest_changed"
+   },
+   "metrics": [
+    "calls",
+    "items",
+    "compute_ms"
+   ],
+   "decision_ref": "README.md",
+   "integration_ref": "tg-ml-resender.clip-cpu"
+  },
+  {
+   "profile_id": "tg-ml-resender.dino-cpu",
+   "family_id": "figures-dino",
+   "operation": "embed",
+   "version": "3afdc8bc63b50558d6e5770f5b799bb82455c2311183a2de43803f343a29d917",
+   "route": {
+    "execution": "host",
+    "host_ref": "owned-pc",
+    "device": "cpu",
+    "billing": "none"
+   },
+   "inputs": {
+    "categories": [
+     "media"
+    ],
+    "egress": "none",
+    "owner": "tg-ml-resender"
+   },
+   "triggers": [
+    "manual",
+    "background"
+   ],
+   "schedule_owner": "tg-ml-resender",
+   "entrypoints": [
+    "worker"
+   ],
+   "resources": {
+    "cpu_threads": 4,
+    "max_parallel": 1,
+    "ram_mib": 8192,
+    "vram_mib": 0
+   },
+   "capabilities": [
+    "observe",
+    "drain",
+    "unload"
+   ],
+   "stop_policy": {
+    "boundary": "batch",
+    "without_checkpoint": "defer",
+    "game_scope": "host"
+   },
+   "queue_policy": {
+    "background": "latest_changed"
+   },
+   "metrics": [
+    "calls",
+    "items",
+    "compute_ms"
+   ],
+   "decision_ref": "README.md",
+   "integration_ref": "tg-ml-resender.dino-cpu"
+  },
+  {
+   "profile_id": "tg-ml-resender.dino-gpu",
+   "family_id": "figures-dino",
+   "operation": "embed",
+   "version": "dino-small-fp32-v1",
+   "route": {
+    "execution": "host",
+    "host_ref": "owned-pc",
+    "device": "gpu",
+    "billing": "none"
+   },
+   "inputs": {
+    "categories": [
+     "media"
+    ],
+    "egress": "none",
+    "owner": "tg-ml-resender"
+   },
+   "triggers": [
+    "manual",
+    "background"
+   ],
+   "schedule_owner": "tg-ml-resender",
+   "entrypoints": [
+    "worker"
+   ],
+   "resources": {
+    "cpu_threads": 4,
+    "max_parallel": 1,
+    "ram_mib": 8192,
+    "vram_mib": 6144
+   },
+   "capabilities": [
+    "observe",
+    "drain",
+    "unload"
+   ],
+   "stop_policy": {
+    "boundary": "batch",
+    "without_checkpoint": "defer",
+    "game_scope": "host"
+   },
+   "queue_policy": {
+    "background": "latest_changed"
+   },
+   "metrics": [
+    "calls",
+    "items",
+    "compute_ms"
+   ],
+   "decision_ref": "README.md",
+   "integration_ref": "tg-ml-resender.dino-gpu"
+  },
+  {
+   "profile_id": "tg-ml-resender.siglip-gpu",
+   "family_id": "siglip2-base",
+   "operation": "embed",
+   "version": "siglip2-base-224-v1",
+   "route": {
+    "execution": "host",
+    "host_ref": "owned-pc",
+    "device": "gpu",
+    "billing": "none"
+   },
+   "inputs": {
+    "categories": [
+     "media"
+    ],
+    "egress": "none",
+    "owner": "tg-ml-resender"
+   },
+   "triggers": [
+    "manual",
+    "background"
+   ],
+   "schedule_owner": "tg-ml-resender",
+   "entrypoints": [
+    "worker"
+   ],
+   "resources": {
+    "cpu_threads": 4,
+    "max_parallel": 1,
+    "ram_mib": 8192,
+    "vram_mib": 6144
+   },
+   "capabilities": [
+    "observe",
+    "drain",
+    "unload"
+   ],
+   "stop_policy": {
+    "boundary": "batch",
+    "without_checkpoint": "defer",
+    "game_scope": "host"
+   },
+   "queue_policy": {
+    "background": "latest_changed"
+   },
+   "metrics": [
+    "calls",
+    "items",
+    "compute_ms"
+   ],
+   "decision_ref": "README.md",
+   "integration_ref": "tg-ml-resender.siglip-gpu"
+  },
+  {
+   "profile_id": "tg-ml-resender.motion-cpu",
+   "family_id": "r2plus1d-18",
+   "operation": "embed",
+   "version": "kinetics400-v1",
+   "route": {
+    "execution": "host",
+    "host_ref": "owned-pc",
+    "device": "cpu",
+    "billing": "none"
+   },
+   "inputs": {
+    "categories": [
+     "media"
+    ],
+    "egress": "none",
+    "owner": "tg-ml-resender"
+   },
+   "triggers": [
+    "manual",
+    "background"
+   ],
+   "schedule_owner": "tg-ml-resender",
+   "entrypoints": [
+    "worker"
+   ],
+   "resources": {
+    "cpu_threads": 4,
+    "max_parallel": 1,
+    "ram_mib": 8192,
+    "vram_mib": 0
+   },
+   "capabilities": [
+    "observe",
+    "drain",
+    "unload"
+   ],
+   "stop_policy": {
+    "boundary": "batch",
+    "without_checkpoint": "defer",
+    "game_scope": "host"
+   },
+   "queue_policy": {
+    "background": "latest_changed"
+   },
+   "metrics": [
+    "calls",
+    "items",
+    "compute_ms"
+   ],
+   "decision_ref": "README.md",
+   "integration_ref": "tg-ml-resender.motion-cpu"
+  },
+  {
+   "profile_id": "tg-ml-resender.motion-gpu",
+   "family_id": "swin3d-t",
+   "operation": "embed",
+   "version": "kinetics400-v1",
+   "route": {
+    "execution": "host",
+    "host_ref": "owned-pc",
+    "device": "gpu",
+    "billing": "none"
+   },
+   "inputs": {
+    "categories": [
+     "media"
+    ],
+    "egress": "none",
+    "owner": "tg-ml-resender"
+   },
+   "triggers": [
+    "manual",
+    "background"
+   ],
+   "schedule_owner": "tg-ml-resender",
+   "entrypoints": [
+    "worker"
+   ],
+   "resources": {
+    "cpu_threads": 4,
+    "max_parallel": 1,
+    "ram_mib": 12288,
+    "vram_mib": 10240
+   },
+   "capabilities": [
+    "observe",
+    "drain",
+    "unload"
+   ],
+   "stop_policy": {
+    "boundary": "batch",
+    "without_checkpoint": "defer",
+    "game_scope": "host"
+   },
+   "queue_policy": {
+    "background": "latest_changed"
+   },
+   "metrics": [
+    "calls",
+    "items",
+    "compute_ms"
+   ],
+   "decision_ref": "README.md",
+   "integration_ref": "tg-ml-resender.motion-gpu"
+  },
+  {
+   "profile_id": "tg-ml-resender.audio-gpu",
+   "family_id": "clap-htsat",
+   "operation": "embed",
+   "version": "clap-unfused-v1",
+   "route": {
+    "execution": "host",
+    "host_ref": "owned-pc",
+    "device": "gpu",
+    "billing": "none"
+   },
+   "inputs": {
+    "categories": [
+     "media"
+    ],
+    "egress": "none",
+    "owner": "tg-ml-resender"
+   },
+   "triggers": [
+    "manual",
+    "background"
+   ],
+   "schedule_owner": "tg-ml-resender",
+   "entrypoints": [
+    "worker"
+   ],
+   "resources": {
+    "cpu_threads": 4,
+    "max_parallel": 1,
+    "ram_mib": 12288,
+    "vram_mib": 10240
+   },
+   "capabilities": [
+    "observe",
+    "drain",
+    "unload"
+   ],
+   "stop_policy": {
+    "boundary": "batch",
+    "without_checkpoint": "defer",
+    "game_scope": "host"
+   },
+   "queue_policy": {
+    "background": "latest_changed"
+   },
+   "metrics": [
+    "calls",
+    "items",
+    "compute_ms"
+   ],
+   "decision_ref": "README.md",
+   "integration_ref": "tg-ml-resender.audio-gpu"
+  },
+  {
+   "profile_id": "tg-ml-resender.series-fit",
+   "family_id": "media-series",
+   "operation": "train",
+   "version": "pairs-v1",
+   "route": {
+    "execution": "host",
+    "host_ref": "owned-pc",
+    "device": "cpu",
+    "billing": "none"
+   },
+   "inputs": {
+    "categories": [
+     "features"
+    ],
+    "egress": "none",
+    "owner": "tg-ml-resender"
+   },
+   "triggers": [
+    "manual",
+    "background"
+   ],
+   "schedule_owner": "tg-ml-resender",
+   "entrypoints": [
+    "worker"
+   ],
+   "resources": {
+    "cpu_threads": 4,
+    "max_parallel": 1,
+    "ram_mib": 8192,
+    "vram_mib": 0
+   },
+   "capabilities": [
+    "observe",
+    "drain",
+    "unload"
+   ],
+   "stop_policy": {
+    "boundary": "batch",
+    "without_checkpoint": "defer",
+    "game_scope": "host"
+   },
+   "queue_policy": {
+    "background": "latest_changed"
+   },
+   "metrics": [
+    "calls",
+    "items",
+    "compute_ms"
+   ],
+   "decision_ref": "README.md",
+   "integration_ref": "tg-ml-resender.series-fit"
+  },
+  {
+   "profile_id": "tg-ml-resender.series-rank",
+   "family_id": "media-series",
+   "operation": "rank",
+   "version": "pairs-v1",
+   "route": {
+    "execution": "host",
+    "host_ref": "owned-pc",
+    "device": "cpu",
+    "billing": "none"
+   },
+   "inputs": {
+    "categories": [
+     "features"
+    ],
+    "egress": "none",
+    "owner": "tg-ml-resender"
+   },
+   "triggers": [
+    "manual",
+    "background"
+   ],
+   "schedule_owner": "tg-ml-resender",
+   "entrypoints": [
+    "worker"
+   ],
+   "resources": {
+    "cpu_threads": 4,
+    "max_parallel": 1,
+    "ram_mib": 8192,
+    "vram_mib": 0
+   },
+   "capabilities": [
+    "observe",
+    "drain",
+    "unload"
+   ],
+   "stop_policy": {
+    "boundary": "batch",
+    "without_checkpoint": "defer",
+    "game_scope": "host"
+   },
+   "queue_policy": {
+    "background": "latest_changed"
+   },
+   "metrics": [
+    "calls",
+    "items",
+    "compute_ms"
+   ],
+   "decision_ref": "README.md",
+   "integration_ref": "tg-ml-resender.series-rank"
+  },
+  {
+   "profile_id": "tg-ml-resender.fit-cpu",
+   "family_id": "media-preference",
+   "operation": "train",
+   "version": "preference-v1",
+   "route": {
+    "execution": "host",
+    "host_ref": "owned-pc",
+    "device": "cpu",
+    "billing": "none"
+   },
+   "inputs": {
+    "categories": [
+     "features"
+    ],
+    "egress": "none",
+    "owner": "tg-ml-resender"
+   },
+   "triggers": [
+    "manual",
+    "background"
+   ],
+   "schedule_owner": "tg-ml-resender",
+   "entrypoints": [
+    "worker"
+   ],
+   "resources": {
+    "cpu_threads": 4,
+    "max_parallel": 1,
+    "ram_mib": 8192,
+    "vram_mib": 0
+   },
+   "capabilities": [
+    "observe",
+    "drain",
+    "unload"
+   ],
+   "stop_policy": {
+    "boundary": "batch",
+    "without_checkpoint": "defer",
+    "game_scope": "host"
+   },
+   "queue_policy": {
+    "background": "latest_changed"
+   },
+   "metrics": [
+    "calls",
+    "items",
+    "compute_ms"
+   ],
+   "decision_ref": "README.md",
+   "integration_ref": "tg-ml-resender.fit-cpu"
+  },
+  {
+   "profile_id": "tg-ml-resender.fit-gpu",
+   "family_id": "media-preference",
+   "operation": "train",
+   "version": "preference-v1",
+   "route": {
+    "execution": "host",
+    "host_ref": "owned-pc",
+    "device": "gpu",
+    "billing": "none"
+   },
+   "inputs": {
+    "categories": [
+     "features"
+    ],
+    "egress": "none",
+    "owner": "tg-ml-resender"
+   },
+   "triggers": [
+    "manual",
+    "background"
+   ],
+   "schedule_owner": "tg-ml-resender",
+   "entrypoints": [
+    "worker"
+   ],
+   "resources": {
+    "cpu_threads": 4,
+    "max_parallel": 1,
+    "ram_mib": 8192,
+    "vram_mib": 6144
+   },
+   "capabilities": [
+    "observe",
+    "drain",
+    "unload"
+   ],
+   "stop_policy": {
+    "boundary": "batch",
+    "without_checkpoint": "defer",
+    "game_scope": "host"
+   },
+   "queue_policy": {
+    "background": "latest_changed"
+   },
+   "metrics": [
+    "calls",
+    "items",
+    "compute_ms"
+   ],
+   "decision_ref": "README.md",
+   "integration_ref": "tg-ml-resender.fit-gpu"
+  },
+  {
+   "profile_id": "tg-ml-resender.rank-cpu",
+   "family_id": "media-preference",
+   "operation": "rank",
+   "version": "preference-v1",
+   "route": {
+    "execution": "host",
+    "host_ref": "owned-pc",
+    "device": "cpu",
+    "billing": "none"
+   },
+   "inputs": {
+    "categories": [
+     "features"
+    ],
+    "egress": "none",
+    "owner": "tg-ml-resender"
+   },
+   "triggers": [
+    "manual",
+    "background"
+   ],
+   "schedule_owner": "tg-ml-resender",
+   "entrypoints": [
+    "worker"
+   ],
+   "resources": {
+    "cpu_threads": 4,
+    "max_parallel": 1,
+    "ram_mib": 8192,
+    "vram_mib": 0
+   },
+   "capabilities": [
+    "observe",
+    "drain",
+    "unload"
+   ],
+   "stop_policy": {
+    "boundary": "batch",
+    "without_checkpoint": "defer",
+    "game_scope": "host"
+   },
+   "queue_policy": {
+    "background": "latest_changed"
+   },
+   "metrics": [
+    "calls",
+    "items",
+    "compute_ms"
+   ],
+   "decision_ref": "README.md",
+   "integration_ref": "tg-ml-resender.rank-cpu"
+  },
+  {
+   "profile_id": "tg-ml-resender.rank-gpu",
+   "family_id": "media-preference",
+   "operation": "rank",
+   "version": "preference-v1",
+   "route": {
+    "execution": "host",
+    "host_ref": "owned-pc",
+    "device": "gpu",
+    "billing": "none"
+   },
+   "inputs": {
+    "categories": [
+     "features"
+    ],
+    "egress": "none",
+    "owner": "tg-ml-resender"
+   },
+   "triggers": [
+    "manual",
+    "background"
+   ],
+   "schedule_owner": "tg-ml-resender",
+   "entrypoints": [
+    "worker"
+   ],
+   "resources": {
+    "cpu_threads": 4,
+    "max_parallel": 1,
+    "ram_mib": 8192,
+    "vram_mib": 6144
+   },
+   "capabilities": [
+    "observe",
+    "drain",
+    "unload"
+   ],
+   "stop_policy": {
+    "boundary": "batch",
+    "without_checkpoint": "defer",
+    "game_scope": "host"
+   },
+   "queue_policy": {
+    "background": "latest_changed"
+   },
+   "metrics": [
+    "calls",
+    "items",
+    "compute_ms"
+   ],
+   "decision_ref": "README.md",
+   "integration_ref": "tg-ml-resender.rank-gpu"
+  },
+  {
+   "profile_id": "tg-ml-resender.eval",
+   "family_id": "media-preference",
+   "operation": "evaluate",
+   "version": "preference-v1",
+   "route": {
+    "execution": "host",
+    "host_ref": "owned-pc",
+    "device": "cpu",
+    "billing": "none"
+   },
+   "inputs": {
+    "categories": [
+     "features"
+    ],
+    "egress": "none",
+    "owner": "tg-ml-resender"
+   },
+   "triggers": [
+    "manual",
+    "background"
+   ],
+   "schedule_owner": "tg-ml-resender",
+   "entrypoints": [
+    "worker"
+   ],
+   "resources": {
+    "cpu_threads": 4,
+    "max_parallel": 1,
+    "ram_mib": 8192,
+    "vram_mib": 0
+   },
+   "capabilities": [
+    "observe",
+    "drain",
+    "unload"
+   ],
+   "stop_policy": {
+    "boundary": "batch",
+    "without_checkpoint": "defer",
+    "game_scope": "host"
+   },
+   "queue_policy": {
+    "background": "latest_changed"
+   },
+   "metrics": [
+    "calls",
+    "items",
+    "compute_ms"
+   ],
+   "decision_ref": "README.md",
+   "integration_ref": "tg-ml-resender.eval"
+  }
+ ]
+}

@@ -1,0 +1,46 @@
+const { chromium }=require('playwright'),cp=require('node:child_process'),path=require('node:path'),fs=require('node:fs'),assert=require('node:assert/strict')
+const root=path.resolve(__dirname,'..')
+const python=process.env.PYTHON || (process.platform==='win32'?path.join(root,'.venv','Scripts','python.exe'):'python3')
+const dir=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'resender-browser-'))
+const service=cp.spawn(python,['-m','tests.ui_server',dir],{cwd:root,windowsHide:true,stdio:['ignore','pipe','inherit']})
+;(async()=>{
+let b
+try{
+const port=await new Promise((resolve,reject)=>{service.stdout.once('data',s=>resolve(Number(s.toString().trim())));service.on('exit',()=>reject(Error('server exit')))})
+b=await chromium.launch({channel:process.env.BROWSER||'chrome'})
+const page=await b.newPage()
+page.setDefaultTimeout(5000)
+let errors=[];page.on('pageerror',e=>errors.push(String(e)))
+const click=s=>page.locator(s).click(),text=s=>page.locator(s).innerText()
+const nav=async id=>{await click('nav a[href="#'+id+'"]');await page.waitForSelector('#'+id+':visible')}
+await page.goto('http://127.0.0.1:'+port)
+await page.fill('#key','U'.repeat(36));await click('#login button')
+await page.waitForSelector('.tile')
+await click('[data-check="1"]');await click('[data-check="2"]')
+assert.match(await text('#selectedCount'),/4$/)
+await click('[data-peer="2"]')
+for (let i of [1,2])assert(await page.locator('[data-check="'+i+'"]').evaluate(e=>e.indeterminate))
+await page.fill('#query','@studio');await page.locator('.tile').press('Space')
+await click('#apply');await page.waitForSelector('#note:not(:empty)')
+await page.reload();await page.waitForSelector('.tile')
+assert.match(await text('#selectedCount'),/4$/)
+for (let width of [320,375,768,1280,1920]){
+ await page.setViewportSize({width,height:900})
+ for(let id of ['sources','round','quality','batch','review','stream']){
+ await nav(id)
+ assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),width+' '+id)
+ if(process.env.SHOTS&&['sources','round'].includes(id)&&[375,1280].includes(width))await page.screenshot({path:path.join(process.env.SHOTS,id+width+'.png')})
+ }}
+await nav('round')
+await page.waitForSelector('.expand img')
+await click('#grid > div:first-child .expand');await page.keyboard.press('Escape')
+for(let i=0;i<4;i++)await page.locator('#grid .votes').nth(i).locator('button').nth(i===1?1:0).click()
+await click('#save');await page.waitForSelector('#save',{state:'hidden'})
+page.on('dialog',d=>d.accept());await click('#closeRound');await page.waitForFunction(()=>document.querySelector('#roundInfo').textContent.includes('Раунд 2'))
+await nav('quality');assert.match(await text('#scores'),/fixture-cpu/)
+await nav('batch');await click('#previewBtn');await page.waitForSelector('.entry')
+assert.match(await text('#preview'),/1, 3, 4/);assert(await page.locator('#release').isDisabled())
+assert.deepEqual(errors,[])
+console.log('Chrome OK: sources, reload, 30 layouts, review, round, scores, batch gate')
+}finally{if(b)await b.close();service.kill()}
+})().catch(e=>{console.error(e);process.exitCode=1})

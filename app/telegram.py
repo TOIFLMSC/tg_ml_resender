@@ -1,0 +1,511 @@
+"""Telegram boundary: read-only account and separate owner-gated bot."""
+
+import asyncio
+import hashlib
+import json
+import shutil
+import time
+from datetime import UTC, datetime
+from itertools import groupby
+
+from aiogram import Bot
+from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
+from aiogram.types import (
+    FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputMediaPhoto,
+    InputMediaVideo,
+)
+from telethon import TelegramClient, functions, utils
+from telethon.errors import FloodWaitError, RPCError
+
+from app.models.config_models import CleanerConfig
+from app.models.domain import TextEntity
+from app.services.text_cleaner import TextCleaner
+from app.store import dump
+from app.utils.entities import domain_entities_to_aiogram, utf16_len
+
+
+def channels(dialogs, filters, blocked):
+    folders = []
+    rows = []
+    for f in filters:
+        if not hasattr(f, "include_peers"):
+            continue
+        folders.append({"id": str(f.id), "title": getattr(f.title, "text", str(f.title))})
+    for d in dialogs:
+        if (
+            not getattr(d.entity, "broadcast", False)
+            or d.id in blocked
+            or getattr(d.entity, "noforwards", False)
+        ):
+            continue
+        ids = []
+        for f in filters:
+            if not hasattr(f, "include_peers"):
+                continue
+            include = {utils.get_peer_id(i) for i in f.include_peers + f.pinned_peers}
+            ignore = {utils.get_peer_id(i) for i in getattr(f, "exclude_peers", [])}
+            implicit = getattr(f, "broadcasts", False) and not (
+                getattr(f, "exclude_read", False)
+                and not d.unread_count
+                and not getattr(d.dialog, "unread_mark", False)
+                or getattr(f, "exclude_archived", False)
+                and d.archived
+                or getattr(f, "exclude_muted", False)
+                and getattr(d.dialog.notify_settings, "mute_until", None)
+                and d.dialog.notify_settings.mute_until > datetime.now(UTC)
+            )
+            if d.id in include or (implicit and d.id not in ignore):
+                ids.append(str(f.id))
+        rows.append(
+            {"id": str(d.id), "name": d.name, "user": d.entity.username or "", "folders": ids}
+        )
+    return {"folders": folders, "channels": rows}
+
+
+def kind(m):
+    if m.photo:
+        return "photo"
+    if m.gif:
+        return "animation"
+    if m.video:
+        return "video"
+
+
+def entities(m):
+    result = []
+    for e in m.entities or []:
+        name = type(e).__name__.removeprefix("MessageEntity")
+        t = {"TextUrl": "text_link", "Strike": "strikethrough", "MentionName": "text_mention"}.get(
+            name, name.lower()
+        )
+        if t in (
+            "url",
+            "text_link",
+            "text_mention",
+            "mention",
+            "bold",
+            "italic",
+            "code",
+            "pre",
+            "underline",
+            "strikethrough",
+            "spoiler",
+            "blockquote",
+        ):
+            result.append(
+                {"type": t, "offset": e.offset, "length": e.length, "url": getattr(e, "url", None)}
+            )
+    return result
+
+
+def digest(path):
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+class MediaSkipped(ValueError):
+    pass
+
+
+def fingerprint(part):
+    return hashlib.sha256(
+        dump(
+            [
+                [
+                    m.id,
+                    m.grouped_id,
+                    getattr(m.photo or m.document, "id", None),
+                    str(m.edit_date),
+                    m.message,
+                    entities(m),
+                ]
+                for m in part
+            ]
+        ).encode()
+    ).hexdigest()
+
+
+class Reader:
+    def __init__(self, store, cfg):
+        self.s = store
+        self.cfg = cfg
+        self.client = TelegramClient(
+            cfg["session"],
+            int(cfg["api_id"]),
+            cfg["api_hash"],
+            receive_updates=False,
+            flood_sleep_threshold=0,
+        )
+        self.allowed = set()
+
+    async def refresh(self):
+        me = await self.client.get_me()
+        if not me or me.id != self.cfg["owner"]:
+            raise ValueError("Session mismatch")
+        dialogs = await self.client.get_dialogs()
+        filters = (await self.client(functions.messages.GetDialogFiltersRequest())).filters
+        data = channels(dialogs, filters, {self.cfg["target"], self.cfg["review"]})
+        self.allowed = {r["id"] for r in data["channels"]}
+        with self.s.db:
+            self.s.put("catalog", data)
+            self.s.put("catalog_time", int(time.time()))
+
+    async def collect(self, source, history):
+        s = self.s
+        if history:
+            if s.get("history_done"):
+                return
+            since = self.cfg["history_since"]
+            if not s.get("history_end"):
+                with s.db:
+                    s.put("history_end", int(time.time()))
+        else:
+            since = s.get("sources", {}).get(source)
+            if not since or source not in self.allowed:
+                return
+        cursor = s.get("cursor:" + source)
+        options = (
+            {"min_id": cursor, "reverse": True}
+            if cursor
+            else {"offset_date": datetime.fromtimestamp(since - 1, UTC), "reverse": True}
+        )
+        batch = await self.client.get_messages(int(source), limit=110, **options)
+        if not batch:
+            if history:
+                with s.db:
+                    s.put("history_done", True)
+            return
+        for _, group in groupby(batch, lambda m: m.grouped_id or -m.id):
+            part = list(group)
+            if part[-1].grouped_id and (
+                len(batch) == 110
+                and part[-1] == batch[-1]
+                or time.time() - part[-1].date.timestamp() < 12
+            ):
+                break
+            if (
+                part[0].date.timestamp() >= since
+                and (not history or part[-1].date.timestamp() <= s.get("history_end"))
+                and not any(getattr(m, "noforwards", False) for m in part)
+            ):
+                try:
+                    await self.ingest(source, part, history)
+                except MediaSkipped as exc:
+                    with s.db:
+                        s.event(f"{source}:{part[0].id}", "skip", str(exc))
+            if not history and s.get("sources", {}).get(source) != since:
+                return
+            with s.db:
+                s.put("cursor:" + source, part[-1].id)
+        if (
+            history
+            and (len(batch) < 110 or batch[-1].date.timestamp() > s.get("history_end"))
+            and s.get("cursor:" + source) == batch[-1].id
+        ):
+            with s.db:
+                s.put("history_done", True)
+
+    async def ingest(self, source, part, history):
+        s = self.s
+        items = []
+        if len(part) > 10:
+            raise MediaSkipped("Album too large")
+        for m in part:
+            if not kind(m) and len(part) > 1:
+                raise MediaSkipped("Unsupported album item")
+            if kind(m) and (m.file.size or 0) > self.cfg.get("max_bytes", 200_000_000):
+                raise MediaSkipped("Item exceeds quota")
+        for i, m in enumerate(part):
+            k = kind(m)
+            if not k:
+                return
+            size = m.file.size or 0
+            if shutil.disk_usage(s.media).free < size + self.cfg.get(
+                "reserve_bytes", 8_000_000_000
+            ):
+                raise OSError("Disk reserve")
+            tmp = s.media / "incoming.part"
+            try:
+                if not await m.download_media(file=str(tmp)):
+                    raise OSError("Download")
+                if tmp.stat().st_size == 0:
+                    raise OSError("Empty file")
+                key = await asyncio.to_thread(digest, tmp)
+                tmp.replace(s.media / key)
+                if not any(x["key"] == key for x in items):
+                    items.append(
+                        {
+                            "key": key,
+                            "kind": k,
+                            "pos": i + 1,
+                            "origin": [a.id for a in part],
+                            "fingerprint": fingerprint(part),
+                            "bytes": (s.media / key).stat().st_size,
+                            "mime": m.file.mime_type or "application/octet-stream",
+                        }
+                    )
+            finally:
+                tmp.unlink(missing_ok=True)
+        if not history and source not in s.get("sources", {}):
+            return
+        caption = next((m for m in part if m.message), part[0])
+        s.add(
+            f"{source}:{part[0].id}",
+            source,
+            int(part[0].date.timestamp()),
+            history,
+            items,
+            caption.message or "",
+            entities(caption),
+        )
+
+    async def verify(self, post):
+        source = int(post["source"])
+        first = post["items"][0]
+        channel = await self.client.get_entity(source)
+        if getattr(channel, "noforwards", False) or getattr(channel, "left", False):
+            return False
+        part = await self.client.get_messages(source, ids=first["origin"])
+        return bool(
+            part
+            and all(m and not getattr(m, "noforwards", False) for m in part)
+            and fingerprint(part) == first["fingerprint"]
+        )
+
+    async def run(self):
+        try:
+            while True:
+                try:
+                    if not self.client.is_connected():
+                        await self.client.connect()
+                    if not self.allowed or time.time() - self.s.get("catalog_time", 0) > 600:
+                        await self.refresh()
+                    if self.cfg.get("processing_enabled"):
+                        sources = [
+                            (str(self.cfg["target"]), True),
+                            *((src, False) for src in self.s.get("sources", {})),
+                        ]
+                        for src, history in sources:
+                            try:
+                                await self.collect(src, history)
+                            except FloodWaitError:
+                                raise
+                            except (RPCError, ValueError, OSError) as exc:
+                                with self.s.db:
+                                    self.s.put("issue:" + src, type(exc).__name__)
+                            else:
+                                with self.s.db:
+                                    self.s.put("issue:" + src, None)
+                    with self.s.db:
+                        self.s.put("reader", "online")
+                except (RPCError, OSError, ValueError) as e:
+                    with self.s.db:
+                        self.s.put("reader", type(e).__name__)
+                    await asyncio.sleep(getattr(e, "seconds", 20))
+                await asyncio.sleep(10)
+        finally:
+            await self.client.disconnect()
+
+
+def keyboard(oid):
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text=t, callback_data=f"{k}:{oid}")
+                for t, k in [("👍 В канал", "yes"), ("👎 Отклонить", "no")]
+            ]
+        ]
+    )
+
+
+def format_post(post, items, footer, only):
+    cleaner = TextCleaner(CleanerConfig())
+    raw = "" if only or len(items) != len(post["items"]) else post["caption"]
+    clean = cleaner.clean(raw, [TextEntity(**e) for e in post["entities"]])
+    result = cleaner.with_footer(clean, footer)
+    return result.text, domain_entities_to_aiogram(result.entities)
+
+
+class Publisher:
+    def __init__(self, s, cfg, bot=None, reader=None):
+        self.reader = reader
+        self.route = [cfg.get(k) for k in ("owner", "review", "target")]
+        self.s = s
+        self.cfg = cfg
+        self.bot = bot or Bot(cfg["token"])
+
+    async def callback(self, q):
+        msg = q.message
+        if (
+            self.route != self.s.route
+            or not msg
+            or q.from_user.id != self.cfg["owner"]
+            or msg.chat.id != self.cfg["review"]
+            or not self.cfg.get("delivery_enabled")
+        ):
+            await q.answer("Недоступно")
+            return
+        action, _, oid = (q.data or "").partition(":")
+        yes = action == "yes"
+        ok = action in ("yes", "no") and self.s.vote(oid, msg.message_id, yes)
+        await q.answer(
+            ("В очереди" if yes else "Отклонено") if ok else "Уже обработано или недоступно"
+        )
+        if ok:
+            await msg.edit_reply_markup(reply_markup=None)
+
+    async def poll(self):
+        offset = self.s.get("offset")
+        while True:
+            try:
+                for u in await self.bot.get_updates(
+                    offset=offset, timeout=20, allowed_updates=["callback_query"]
+                ):
+                    if u.callback_query:
+                        try:
+                            await self.callback(u.callback_query)
+                        except (TelegramAPIError, OSError, ValueError) as e:
+                            with self.s.db:
+                                self.s.put("callback_error", type(e).__name__)
+                    offset = u.update_id + 1
+                    with self.s.db:
+                        self.s.put("offset", offset)
+            except (TelegramAPIError, OSError, ValueError) as e:
+                with self.s.db:
+                    self.s.put("poll_error", type(e).__name__)
+                await asyncio.sleep(10)
+
+    async def send(self, row):
+        final = row["state"] == "publishing"
+        if final and row["vote"] != 1:
+            raise ValueError("Missing owner vote")
+        cfg = self.cfg
+        oid = row["id"]
+        post = self.s.post(row["post"])
+        if post["source"] not in self.s.get("sources", {}):
+            raise ValueError("Inactive")
+        chat = cfg["target" if final else "review"]
+        items = json.loads(row["items"])
+        payload = json.loads(row["payload"])
+        if payload.get("route") != self.route or not cfg.get("delivery_enabled"):
+            raise ValueError("Route changed")
+        if not self.reader or not await self.reader.verify(post):
+            self.s.invalidate(row["post"])
+            raise ValueError("Original changed")
+        log = json.loads(row["log"])
+        if "caption" not in payload:
+            text, ent = format_post(post, items, cfg["footer"], payload["footer_only"])
+            payload.update(
+                caption=text, entities=[e.model_dump(exclude_none=True) for e in ent or []]
+            )
+            with self.s.db:
+                self.s.db.execute("UPDATE offers SET payload=? WHERE id=?", (dump(payload), oid))
+        text = payload["caption"]
+        ent = payload["entities"]
+        if utf16_len(text) > 4096:
+            raise ValueError("Caption too long")
+        overflow = utf16_len(text) > 1024
+        mark = None if final else keyboard(oid)
+
+        def archive(step, msgs):
+            log[step] = [m.message_id for m in msgs]
+            with self.s.db:
+                self.s.db.execute("UPDATE offers SET log=? WHERE id=?", (dump(log), oid))
+
+        for item in items:
+            size = item["bytes"]
+            if size > (10 if item["kind"] == "photo" else 50) * 1024 * 1024:
+                raise ValueError("Telegram file limit")
+        parts = []
+        for k, seq in groupby(items, lambda x: x["kind"] == "animation"):
+            group = list(seq)
+            parts.extend([[x] for x in group] if k else [group])
+        single = len(items) == 1 and not overflow
+        last = None
+        for i, group in enumerate(parts):
+            self.s.post(row["post"])
+            if self.s.get("mode", "closed") == "closed" or payload["epoch"] != self.s.get(
+                "epoch", 0
+            ):
+                raise ValueError("Paused")
+
+            def media(x):
+                suffix = {
+                    "photo": ".jpg",
+                    "video": ".mp4",
+                    "animation": ".gif" if x.get("mime") == "image/gif" else ".mp4",
+                }[x["kind"]]
+                return FSInputFile(self.s.media / x["key"], filename="media" + suffix)
+
+            attrs = {"caption": text, "caption_entities": ent} if i == 0 and not overflow else {}
+            if len(group) == 1:
+                item = group[0]
+                method = getattr(self.bot, "send_" + item["kind"])
+                last = await method(
+                    chat, media(item), reply_markup=mark if single else None, **attrs
+                )
+                msgs = [last]
+            else:
+                objs = [
+                    (InputMediaPhoto if x["kind"] == "photo" else InputMediaVideo)(
+                        media=media(x), **(attrs if j == 0 else {})
+                    )
+                    for j, x in enumerate(group)
+                ]
+                msgs = await self.bot.send_media_group(chat, media=objs)
+                last = msgs[-1]
+            archive(row["state"] + str(i), msgs)
+        if overflow or (not final and not single):
+            last = await self.bot.send_message(
+                chat,
+                text if overflow else f"Вложений · {len(items)}",
+                entities=ent if overflow else None,
+                reply_markup=mark,
+            )
+            archive(row["state"] + "text", [last])
+        with self.s.db:
+            self.s.db.execute(
+                "UPDATE offers SET state=?,control=COALESCE(control,?),updated=?,error=NULL WHERE id=? AND state=?",
+                (
+                    "sent" if final else "pending",
+                    last.message_id,
+                    int(time.time()),
+                    oid,
+                    row["state"],
+                ),
+            )
+
+    async def run(self):
+        task = asyncio.create_task(self.poll())
+        try:
+            while True:
+                row = self.s.claim()
+                if not row:
+                    await asyncio.sleep(1)
+                    continue
+                try:
+                    await self.send(row)
+                except Exception as e:  # noqa: BLE001 - never replay an ambiguous external write
+                    retry = isinstance(e, TelegramRetryAfter) and not any(
+                        x.startswith(row["state"])
+                        for x in json.loads(
+                            self.s.db.execute(
+                                "SELECT log FROM offers WHERE id=?", (row["id"],)
+                            ).fetchone()[0]
+                        )
+                    )
+                    state = ("approved" if row["vote"] == 1 else "queued") if retry else "uncertain"
+                    with self.s.db:
+                        self.s.db.execute(
+                            "UPDATE offers SET state=?,error=? WHERE id=?",
+                            (state, type(e).__name__, row["id"]),
+                        )
+                    if retry:
+                        await asyncio.sleep(e.retry_after)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await self.bot.session.close()

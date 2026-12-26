@@ -1,0 +1,6 @@
+{
+ "url":"http://127.0.0.1:18789","worker_key":null,
+ "hub":"../ML Hub","archive":".local/archive",
+ "weights":{"clip-cpu":".local/clip.onnx","dino-cpu":".local/dino.onnx"},
+ "recipes":[{"id":"clip-cpu","encoders":["clip-cpu"],"device":"cpu"},{"id":"dino-cpu","encoders":["dino-cpu"],"device":"cpu"}]
+}

@@ -1,0 +1,333 @@
+"""Loopback service for owner UI, worker transfer and the Telegram bot."""
+
+import asyncio
+import json
+import os
+import re
+import secrets
+import time
+from pathlib import Path
+
+from aiohttp import web
+
+from .store import Conflict, Store
+from .telegram import Publisher, Reader
+
+STATIC = Path(__file__).with_name("web")
+VERSION = re.compile(r"[a-zA-Z0-9._-]{1,85}")
+KEY = re.compile("[a-f0-9]{64}")
+
+
+def read_config():
+    path = Path(os.environ.get("RESENDER_CONFIG", ".local/config.json"))
+    cfg = json.loads(path.read_text(encoding="utf-8-sig"))
+    if (
+        not all(isinstance(cfg.get(k), str) and len(cfg[k]) >= 32 for k in ("ui_key", "worker_key"))
+        or cfg["ui_key"] == cfg["worker_key"]
+    ):
+        raise ValueError("Two different private access keys required")
+    return cfg
+
+
+def validate(cfg):
+    if cfg.get("delivery_enabled") and Path("/run/systemd/system").exists():
+        import subprocess
+
+        check = subprocess.run(
+            check=False,
+            args=["systemctl", "is-active", "tg_messages_resender.service"],
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+        if check.stdout.strip() not in ("inactive", "failed", "unknown"):
+            raise ValueError("Check legacy publisher before enabling delivery")
+    if (cfg.get("session") or cfg.get("delivery_enabled")) and (
+        not all(type(cfg.get(k)) is int and cfg[k] for k in ("owner", "target", "review"))
+        or cfg["target"] == cfg["review"]
+    ):
+        raise ValueError("Configure owner and two distinct channel IDs")
+    if cfg.get("delivery_enabled") and not (
+        cfg.get("session")
+        and cfg.get("processing_enabled")
+        and cfg.get("token")
+        and cfg.get("footer")
+    ):
+        raise ValueError("Missing delivery configuration")
+
+
+def make_app(root, cfg):
+    validate(cfg)
+    db = Store(root, [cfg.get(k) for k in ("owner", "review", "target")])
+    sql = db.db
+
+    @web.middleware
+    async def auth(req, handler):
+        if req.path.startswith("/api/"):
+            worker = req.path.startswith("/api/worker/")
+            secret = cfg["worker_key" if worker else "ui_key"]
+            if not secrets.compare_digest(
+                req.headers.get("Authorization", "").encode(), ("Bearer " + secret).encode()
+            ):
+                raise web.HTTPUnauthorized()
+            if req.method == "POST" and req.content_type != "application/json":
+                raise web.HTTPUnsupportedMediaType()
+        try:
+            resp = await handler(req)
+        except (ValueError, KeyError, TypeError, IndexError) as e:
+            raise web.HTTPConflict(
+                text=str(e) if isinstance(e, Conflict) else "Проверьте данные запроса"
+            ) from e
+        resp.headers.update(
+            {
+                "Cache-Control": "no-store",
+                "Referrer-Policy": "no-referrer",
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; img-src 'self' blob:; media-src 'self' blob:",
+            }
+        )
+        return resp
+
+    app = web.Application(middlewares=[auth], client_max_size=4 * 1024**2)
+
+    async def static(req):
+        return web.FileResponse(STATIC / req.match_info.get("name", "index.html"))
+
+    async def health(req):
+        sql.execute("SELECT 1")
+        return web.json_response(
+            {"status": "ok", "revision": os.environ.get("PULL_CD_REVISION", "local")}
+        )
+
+    async def media(req):
+        key = req.match_info["key"]
+        if not KEY.fullmatch(key) or not (db.media / key).is_file():
+            raise web.HTTPNotFound()
+        return web.FileResponse(db.media / key)
+
+    async def state(req):
+        models = [
+            r[0] for r in sql.execute("SELECT DISTINCT version FROM predictions ORDER BY version")
+        ]
+        catalog = db.get("catalog", {"channels": [], "folders": []})
+        post = sql.execute("""SELECT id FROM posts WHERE history=0 AND invalid=0 AND review IS NULL
+            AND NOT EXISTS(SELECT 1 FROM offers WHERE post=posts.id) ORDER BY stamp,id LIMIT 1""").fetchone()
+        current = None
+        if post:
+            p = db.post(post[0])
+            pred = sql.execute(
+                "SELECT series FROM predictions WHERE post=? ORDER BY version=? DESC LIMIT 1",
+                (p["id"], db.get("model")),
+            ).fetchone()
+            current = {
+                "id": p["id"],
+                "revision": p["revision"],
+                "items": p["items"],
+                "groups": json.loads(pred[0]) if pred else ["?"] * len(p["items"]),
+            }
+        return web.json_response(
+            {
+                "catalog": catalog,
+                "sources": list(db.get("sources", {})),
+                "rev": db.get("rev", 0),
+                "reader": db.get("reader", "offline"),
+                "history_since": cfg.get("history_since"),
+                "history_done": db.get("history_done", False),
+                "skipped": sql.execute("SELECT count(*) FROM events WHERE kind='skip'").fetchone()[
+                    0
+                ],
+                "issues": [
+                    db.get("issue:" + k)
+                    for k in [str(cfg.get("target")), *db.get("sources", {})]
+                    if db.get("issue:" + k)
+                ],
+                "history": sql.execute("SELECT count(*) FROM posts WHERE history=1").fetchone()[0],
+                "total": sql.execute(
+                    "SELECT count(*) FROM posts WHERE history=0 AND invalid=0"
+                ).fetchone()[0],
+                "reviewed": sql.execute(
+                    "SELECT count(*) FROM posts WHERE round=?", (db.get("round", 1),)
+                ).fetchone()[0],
+                "worker": db.get("worker"),
+                "mode": db.get("mode", "closed"),
+                "round": db.get("round", 1),
+                "current": current,
+                "versions": models,
+                "model": db.get("model"),
+                "footer_only": db.get("footer_only", False),
+                "threshold": db.get("threshold", 70),
+                "can_send": bool(cfg.get("delivery_enabled")),
+                "metrics": db.metrics(),
+                "account": bool(cfg.get("session")),
+                "offers": [
+                    dict(x)
+                    for x in sql.execute(
+                        "SELECT id,state,updated,error,vote FROM offers ORDER BY updated DESC LIMIT 100"
+                    )
+                ],
+            }
+        )
+
+    async def action(req):
+        name = req.match_info["name"]
+        data = await req.json()
+        if not isinstance(data, dict):
+            raise TypeError()
+        if name == "sources":
+            allowed = {x["id"] for x in db.get("catalog", {}).get("channels", [])} - {
+                str(cfg.get(k)) for k in ["target", "review"]
+            }
+            db.sources(data["ids"], data["rev"], allowed)
+        elif name == "refresh":
+            with sql:
+                db.put("catalog_time", 0)
+        elif name == "review":
+            if data["round"] != db.get("round", 1):
+                raise Conflict("Раунд закрыт")
+            db.review(data["id"], data["revision"], data["votes"], data["groups"])
+        elif name == "close":
+            n = db.get("round", 1)
+            if (
+                data["round"] != n
+                or not sql.execute("SELECT 1 FROM posts WHERE round=?", (n,)).fetchone()
+            ):
+                raise Conflict("Нет решений")
+            with sql:
+                db.put("round", n + 1)
+        elif name == "settings":
+            model = data.get("model")
+            mode = data["mode"]
+            threshold = data["threshold"]
+            if (
+                mode not in ["closed", "review", "auto"]
+                or type(threshold) is not int
+                or not 0 <= threshold <= 100
+            ):
+                raise ValueError()
+            if (
+                model
+                and not sql.execute(
+                    "SELECT 1 FROM predictions WHERE version=?", (model,)
+                ).fetchone()
+            ):
+                raise ValueError()
+            if mode != "closed" and (
+                not cfg.get("delivery_enabled") or not model or db.get("round", 1) < 2
+            ):
+                raise Conflict("Сначала завершите сверку и подключите бот")
+            if mode == "auto" and model not in db.metrics():
+                raise Conflict("Нет независимой сверки этой версии")
+            with sql:
+                if mode == "auto" and (mode != db.get("mode") or model != db.get("model")):
+                    db.put("auto_since", int(time.time()))
+                for k, v in [
+                    ("mode", mode),
+                    ("model", model),
+                    ("threshold", threshold),
+                    ("footer_only", bool(data.get("footer_only"))),
+                ]:
+                    db.put(k, v)
+        elif name in ("preview", "release"):
+            args = (db.get("model"), data["threshold"])
+            if not args[0]:
+                raise Conflict("Сначала выберите модель в разделе «Поток»")
+            recheck = data.get("recheck") is True
+            if name == "preview":
+                return web.json_response(db.batch(*args, recheck))
+            if not cfg.get("delivery_enabled"):
+                raise Conflict("Отправка отключена")
+            return web.json_response({"count": db.release(*args, data["tag"], recheck)})
+        else:
+            raise web.HTTPNotFound()
+        return web.json_response({"ok": True})
+
+    async def sync(req):
+        data = await req.json()
+        if not isinstance(data, dict):
+            raise TypeError()
+        with sql:
+            db.put("worker", int(time.time()))
+            for pred in (
+                data.get("predictions", [])
+                if data.get("epoch") == db.get("epoch", 0)
+                and data.get("round") == db.get("round", 1)
+                else []
+            ):
+                if not VERSION.fullmatch(pred["version"]):
+                    raise ValueError()
+                db.predict(pred["post"], pred["version"], pred["scores"], pred["groups"])
+        if cfg.get("delivery_enabled") and db.get("mode") == "auto":
+            opts = (db.get("model"), db.get("threshold", 70))
+            batch = db.batch(*opts, auto=True)
+            if batch["rows"]:
+                db.release(*opts, batch["tag"], auto=True)
+        offset = int(data.get("after", 0))
+        posts = []
+        for row in sql.execute(
+            "SELECT rowid,id,invalid FROM posts WHERE rowid>? ORDER BY rowid LIMIT 100", (offset,)
+        ).fetchall():
+            posts.append(
+                {
+                    **(
+                        db.post(row["id"])
+                        if not row["invalid"]
+                        else {"id": row["id"], "invalid": 1}
+                    ),
+                    "seq": row["rowid"],
+                }
+            )
+        events = [
+            dict(x)
+            for x in sql.execute(
+                "SELECT * FROM events WHERE id>? ORDER BY id LIMIT 300",
+                (int(data.get("event", 0)),),
+            )
+        ]
+        return web.json_response(
+            {
+                "posts": posts,
+                "events": events,
+                "round": db.get("round", 1),
+                "model": db.get("model"),
+                "epoch": db.get("epoch", 0),
+                "history_done": db.get("history_done", False),
+                "invalid": [x[0] for x in sql.execute("SELECT id FROM posts WHERE invalid=1")],
+            }
+        )
+
+    async def manage(app):
+        tasks = []
+        reader = None
+        if cfg.get("session"):
+            reader = Reader(db, cfg)
+            tasks.append(asyncio.create_task(reader.run()))
+        if cfg.get("delivery_enabled"):
+            tasks.append(asyncio.create_task(Publisher(db, cfg, reader=reader).run()))
+        try:
+            yield
+        finally:
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            sql.close()
+
+    app.cleanup_ctx.append(manage)
+    app.router.add_get("/healthz", health)
+    app.router.add_get("/", static)
+    app.router.add_get("/{name:style.css|app.js}", static)
+    app.router.add_get("/api/state", state)
+    app.router.add_get("/api/media/{key}", media)
+    app.router.add_get("/api/worker/media/{key}", media)
+    app.router.add_post("/api/worker/sync", sync)
+    app.router.add_post("/api/{name}", action)
+    return app
+
+
+if __name__ == "__main__":
+    cfg = read_config()
+    web.run_app(
+        make_app(os.environ.get("PULL_CD_DATA", ".local/server"), cfg),
+        host="127.0.0.1",
+        port=cfg.get("port", 18789),
+        access_log=None,
+    )

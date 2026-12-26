@@ -1,0 +1,330 @@
+"""SQLite state transitions. Only a verified Telegram callback can queue a final send."""
+
+import hashlib
+import json
+import secrets
+import sqlite3
+import time
+from pathlib import Path
+
+
+class Conflict(ValueError):
+    pass
+
+
+def dump(x):
+    return json.dumps(x, ensure_ascii=False, sort_keys=True, allow_nan=False)
+
+
+class Store:
+    def __init__(self, root, route=None):
+        self.route = route
+        self.root = Path(root)
+        self.root.mkdir(exist_ok=True, parents=True)
+        self.media = self.root / "media"
+        self.media.mkdir(exist_ok=True)
+        self.db = sqlite3.connect(self.root / "app.sqlite3")
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript("""
+        PRAGMA foreign_keys=ON;
+        PRAGMA busy_timeout=5000;
+        CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS posts(
+            id TEXT PRIMARY KEY, source TEXT NOT NULL, stamp INTEGER NOT NULL,
+            history INTEGER NOT NULL, caption TEXT, entities TEXT, items TEXT NOT NULL,
+            revision INTEGER DEFAULT 0, review TEXT, round INTEGER, created INTEGER NOT NULL,
+            invalid INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS predictions(
+            post TEXT REFERENCES posts(id), version TEXT, scores TEXT, series TEXT,
+            created INTEGER, blind INTEGER, PRIMARY KEY(post,version));
+        CREATE TABLE IF NOT EXISTS offers(
+            id TEXT PRIMARY KEY,post TEXT UNIQUE REFERENCES posts(id), items TEXT NOT NULL,
+            state TEXT NOT NULL, control INTEGER, vote INTEGER, updated INTEGER,
+            payload TEXT NOT NULL, log TEXT DEFAULT '{}', error TEXT);
+        CREATE TABLE IF NOT EXISTS events(
+            id INTEGER PRIMARY KEY, post TEXT, kind TEXT, data TEXT, stamp INTEGER);
+        CREATE INDEX IF NOT EXISTS posts_order ON posts(history,stamp);
+        PRAGMA user_version=1;
+        """)
+        with self.db:
+            self.db.execute(
+                "UPDATE offers SET state='uncertain',error='Interrupted' WHERE state IN ('sending','publishing')"
+            )
+
+    def get(self, k, default=None):
+        row = self.db.execute("SELECT value FROM settings WHERE key=?", (k,)).fetchone()
+        return json.loads(row[0]) if row else default
+
+    def put(self, k, v):
+        self.db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", (k, dump(v)))
+
+    def event(self, p, kind, data):
+        self.db.execute(
+            "INSERT INTO events(post,kind,data,stamp) VALUES(?,?,?,?)",
+            (p, kind, dump(data), int(time.time())),
+        )
+
+    def reset_learning(self):
+        self.put("epoch", self.get("epoch", 0) + 1)
+        self.put("model", None)
+        self.put("mode", "closed")
+        self.db.execute("DELETE FROM predictions")
+        self.db.execute(
+            "UPDATE offers SET state='revoked' WHERE state IN ('queued','pending','approved')"
+        )
+
+    def invalidate(self, p):
+        with self.db:
+            self.db.execute("UPDATE posts SET invalid=1 WHERE id=?", (p,))
+            self.reset_learning()
+
+    def sources(self, ids, expected, allowed):
+        if not isinstance(ids, list) or not all(isinstance(i, str) and i in allowed for i in ids):
+            raise Conflict("Источник недоступен")
+        with self.db:
+            old = self.get("sources", {})
+            new = {i: old.get(i, int(time.time())) for i in sorted(set(ids))}
+            if old == new:
+                return
+            if expected != self.get("rev", 0):
+                raise Conflict("Список изменился. Обновите страницу.")
+            self.put("sources", new)
+            self.put("rev", expected + 1)
+            for i in old.keys() - new.keys():
+                self.db.execute("UPDATE posts SET invalid=1 WHERE source=? AND history=0", (i,))
+                self.db.execute(
+                    "UPDATE offers SET state='revoked' WHERE state IN ('queued','pending','approved') AND post IN (SELECT id FROM posts WHERE invalid=1)"
+                )
+                self.put("cursor:" + i, None)
+            if old.keys() - new.keys():
+                self.reset_learning()
+            self.event(None, "sources", list(new))
+
+    def add(self, p, source, stamp, history, items, caption="", entities=None):
+        if not items or len(items) > 10 or len({i["key"] for i in items}) != len(items):
+            raise Conflict("Некорректный состав")
+        with self.db:
+            old = self.db.execute(
+                "SELECT items,caption,entities FROM posts WHERE id=?", (p,)
+            ).fetchone()
+            if old:
+                if tuple(old) != (dump(items), caption, dump(entities or [])):
+                    self.invalidate(p)
+                    self.db.execute(
+                        "UPDATE offers SET state='revoked' WHERE post=? AND state IN ('queued','pending','approved')",
+                        (p,),
+                    )
+                return False
+            self.db.execute(
+                "INSERT INTO posts(id,source,stamp,history,caption,entities,items,created) VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    p,
+                    source,
+                    stamp,
+                    int(history),
+                    caption,
+                    dump(entities or []),
+                    dump(items),
+                    int(time.time()),
+                ),
+            )
+            return True
+
+    def post(self, p):
+        row = self.db.execute("SELECT * FROM posts WHERE id=? AND invalid=0", (p,)).fetchone()
+        if row is None:
+            raise Conflict("Пост недоступен или изменился")
+        return {**row, **{k: json.loads(row[k]) for k in ["items", "entities", "review"] if row[k]}}
+
+    def review(self, p, revision, votes, groups):
+        with self.db:
+            r = self.post(p)
+            if (
+                r["history"]
+                or r["revision"] != revision
+                or r["review"]
+                or self.db.execute("SELECT 1 FROM offers WHERE post=?", (p,)).fetchone()
+            ):
+                raise Conflict("Сверка устарела")
+            n = len(r["items"])
+            if not (
+                isinstance(votes, list)
+                and isinstance(groups, list)
+                and len(votes) == len(groups) == n
+                and all(type(x) is int and x in [-1, 0, 1] for x in votes)
+                and all(x in ["?", "-", *list("ABCDEFGHIJ")] for x in groups)
+            ):
+                raise Conflict("Проверьте все вложения")
+            data = {"votes": votes, "groups": groups}
+            self.db.execute(
+                "UPDATE posts SET review=?,revision=revision+1,round=? WHERE id=?",
+                (dump(data), self.get("round", 1), p),
+            )
+            self.event(p, "review", {**data, "round": self.get("round", 1)})
+
+    def predict(self, p, version, scores, groups):
+        with self.db:
+            r = self.post(p)
+            if (
+                len(scores) != len(r["items"])
+                or len(scores) != len(groups)
+                or not all(isinstance(x, (int, float)) and 0 <= x <= 1 for x in scores)
+            ):
+                raise Conflict("Некорректные оценки")
+            if any(g not in ["?", "-", *list("ABCDEFGHIJ")] for g in groups):
+                raise Conflict("Серии")
+            seen = self.db.execute(
+                """
+                SELECT 1 FROM posts p, json_each(p.items) i
+                WHERE p.invalid=0 AND p.id<>?
+                AND (history OR review IS NOT NULL OR EXISTS (SELECT 1 FROM offers WHERE post=p.id))
+                AND json_extract(i.value,'$.key') IN
+                (SELECT json_extract(value,'$.key') FROM json_each(?)) LIMIT 1
+            """,
+                (p, dump(r["items"])),
+            ).fetchone()
+            offered = self.db.execute("SELECT 1 FROM offers WHERE post=?", (p,)).fetchone()
+            self.db.execute(
+                "INSERT OR IGNORE INTO predictions VALUES(?,?,?,?,?,?)",
+                (
+                    p,
+                    version,
+                    dump(scores),
+                    dump(groups),
+                    int(time.time()),
+                    int(not r["review"] and not seen and not offered),
+                ),
+            )
+
+    def metrics(self):
+        results = {}
+        used = set()
+        current = self.get("round", 1)
+        for r in self.db.execute(
+            """SELECT version,scores,items,review FROM predictions JOIN posts ON post=id
+            WHERE blind=1 AND invalid=0 AND round<? AND review IS NOT NULL ORDER BY round,post""",
+            (current,),
+        ):
+            for s, it, v in zip(
+                json.loads(r["scores"]), json.loads(r["items"]), json.loads(r["review"])["votes"]
+            ):
+                pair = (r["version"], it["key"])
+                if v and pair not in used:
+                    used.add(pair)
+                    results.setdefault(r["version"], []).append((s, v, it["kind"]))
+        return results
+
+    def preview(self, version, threshold, recheck=False, auto=False):
+        if not isinstance(threshold, int) or not 0 <= threshold <= 100:
+            raise Conflict("Порог 0–100")
+        rows = []
+        seen = set()
+        for r in self.db.execute(
+            "SELECT items FROM posts WHERE history=1 UNION ALL SELECT items FROM offers"
+        ):
+            seen.update(i["key"] for i in json.loads(r[0]))
+        for row in self.db.execute(
+            """SELECT p.id,scores FROM posts p JOIN predictions m ON m.post=p.id
+          LEFT JOIN offers o ON o.post=p.id WHERE p.history=0 AND p.invalid=0 AND o.id IS NULL AND m.version=?
+          ORDER BY p.stamp,p.id""",
+            (version,),
+        ):
+            r = self.post(row[0])
+            if r["source"] not in self.get("sources", {}):
+                continue
+            if not auto and (not r["review"] or r["round"] >= self.get("round", 1)):
+                continue
+            if auto and (r["created"] <= self.get("auto_since", 0) or r["review"]):
+                continue
+            votes = r["review"]["votes"] if r["review"] else [0] * len(r["items"])
+            items = [
+                i
+                for i, s, v in zip(r["items"], json.loads(row["scores"]), votes)
+                if s * 100 >= threshold and (v != -1 or recheck) and i["key"] not in seen
+            ]
+            if items:
+                rows.append({"post": r["id"], "revision": r["revision"], "items": items})
+                seen.update(i["key"] for i in items)
+        return rows
+
+    def batch(self, version, threshold, recheck=False, auto=False):
+        rows = self.preview(version, threshold, recheck, auto)
+        tag = hashlib.sha256(
+            dump(
+                [
+                    version,
+                    threshold,
+                    recheck,
+                    rows,
+                    self.get("rev", 0),
+                    self.get("footer_only", False),
+                ]
+            ).encode()
+        ).hexdigest()
+        return {"rows": rows, "tag": tag}
+
+    def release(self, version, threshold, tag, recheck=False, auto=False):
+        with self.db:
+            batch = self.batch(version, threshold, recheck, auto)
+            if tag != batch["tag"]:
+                raise Conflict("Состав изменился. Обновите отбор.")
+            if self.get("mode", "closed") not in ("review", "auto"):
+                raise Conflict("Выдача закрыта")
+            if version != self.get("model") or not version:
+                raise Conflict("Выберите рабочую модель")
+            for row in batch["rows"]:
+                p = row["post"]
+                self.db.execute(
+                    "INSERT INTO offers(id,post,items,state,payload,updated) VALUES(?,?,?,'queued',?,?)",
+                    (
+                        secrets.token_hex(10),
+                        p,
+                        dump(row["items"]),
+                        dump(
+                            {
+                                "route": self.route,
+                                "epoch": self.get("epoch", 0),
+                                "version": version,
+                                "threshold": threshold,
+                                "footer_only": self.get("footer_only", False),
+                            }
+                        ),
+                        int(time.time()),
+                    ),
+                )
+                self.event(p, "offer", row)
+            return len(batch["rows"])
+
+    def vote(self, oid, control, positive):
+        with self.db:
+            existing = self.db.execute("SELECT payload FROM offers WHERE id=?", (oid,)).fetchone()
+            if not existing or json.loads(existing[0]).get("route") != self.route:
+                return False
+            vote = 1 if positive else -1
+            row = self.db.execute(
+                """UPDATE offers SET vote=?,state=?,updated=? WHERE id=? AND control=? AND state='pending'
+            AND post IN(SELECT id FROM posts WHERE invalid=0 AND history=0) RETURNING post,items""",
+                (vote, "approved" if positive else "rejected", int(time.time()), oid, control),
+            ).fetchone()
+            if row:
+                self.event(
+                    row[0],
+                    "telegram",
+                    {"vote": vote, "keys": [i["key"] for i in json.loads(row[1])]},
+                )
+            return bool(row)
+
+    def claim(self):
+        with self.db:
+            if self.get("mode", "closed") == "closed":
+                return None
+            states = ["approved", "queued"]
+            for state in states:
+                row = self.db.execute(
+                    """UPDATE offers SET state=? WHERE id=(SELECT o.id FROM offers o JOIN posts p ON p.id=o.post
+                WHERE state=? AND invalid=0 AND history=0 AND (state='queued' OR vote=1) ORDER BY updated LIMIT 1)
+                RETURNING *""",
+                    ("publishing" if state == "approved" else "sending", state),
+                ).fetchone()
+                if row:
+                    return dict(row)

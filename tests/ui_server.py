@@ -1,0 +1,59 @@
+import asyncio
+import hashlib
+import io
+import sys
+
+from aiohttp import web
+from PIL import Image
+
+from app.server import make_app
+from app.store import Store
+
+from .test_flow import CFG
+
+
+async def start():
+    path = sys.argv[1]
+    s = Store(path)
+    with s.db:
+        s.put(
+            "catalog",
+            {
+                "folders": [{"id": "a", "title": "Фото"}, {"id": "b", "title": "Портреты"}],
+                "channels": [
+                    {"id": str(i), "name": name, "user": user, "folders": f}
+                    for i, (name, user, f) in enumerate(
+                        [
+                            ("Дневной свет", "daylight", ["a"]),
+                            ("Журнал", "journal", ["a"]),
+                            ("Студия", "studio", ["a", "b"]),
+                            ("Длинное название канала для проверки", "sample", ["b"]),
+                        ]
+                    )
+                ],
+            },
+        )
+        s.put("model", "fixture-cpu")
+    data = []
+    for i, color in enumerate(["#445650", "#c05c41", "#717da0", "#996630"]):
+        b = io.BytesIO()
+        Image.new("RGB", (80, 80), color).save(b, "JPEG")
+        raw = b.getvalue()
+        key = hashlib.sha256(raw).hexdigest()
+        (s.media / key).write_bytes(raw)
+        data.append(
+            {"key": key, "kind": "photo", "pos": i + 1, "bytes": len(raw), "mime": "image/jpeg"}
+        )
+    s.add("fixture", "0", 123, False, data)
+    s.predict("fixture", "fixture-cpu", [0.9, 0.5, 0.88, 0.77], ["A", "A", "-", "?"])
+    s.db.close()
+    runner = web.AppRunner(make_app(path, CFG))
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    print(runner.addresses[0][1], flush=True)
+    await asyncio.Event().wait()
+
+
+if __name__ == "__main__":
+    asyncio.run(start())

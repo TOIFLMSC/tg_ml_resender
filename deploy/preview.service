@@ -1,0 +1,31 @@
+[Unit]
+Description=TG ML Resender isolated preview
+After=network-online.target
+
+[Service]
+User=tg-ml-preview
+Group=tg-ml-preview
+StateDirectory=tg-ml-preview
+StateDirectoryMode=0700
+UMask=0077
+WorkingDirectory=/opt/tg-ml-preview/current
+LoadCredential=app-config:/etc/tg-ml-preview/config.json
+Environment=RESENDER_CONFIG=%d/app-config
+Environment=PULL_CD_DATA=/var/lib/tg-ml-preview
+EnvironmentFile=/etc/tg-ml-preview/revision
+ExecStart=/opt/tg-ml-preview/current/runtime/bin/python -B -m app.server
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+MemoryMax=768M
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,32 @@
+<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agent Hub · TG ML Resender</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head><body>
+<div id="alert" role="alert" hidden></div>
+<form id="login"><h1>Agent Hub</h1><p class="intro">Закрытая панель TG ML Resender</p><label for="key">Ключ владельца</label><input id="key" required type="password" autocomplete="current-password"><button class="primary full">Войти</button></form>
+<div hidden id="shell"><header><div><div class="brand"><span class="mark"></span>Agent Hub</div><nav aria-label="Разделы"><a href="#sources">Источники</a><a href="#round">Сверка</a><a href="#quality">Модели</a><a href="#batch">Отбор</a><a href="#review">Telegram</a><a href="#stream">Поток</a></nav><button id="logout" class="plain">Выйти</button></div></header>
+<main><div id="status" role="status"></div>
+<section id="sources" hidden>
+<div class="row source-title"><h1>Каналы Telegram</h1><button class="plain" id="chosen" aria-pressed="false">Выбранные · 0</button></div>
+<p class="intro">Откройте папку по названию или отметьте её целиком. Сохранение подключит только выбранные каналы.</p>
+<div class="row"><small id="reader"></small><button class="plain" id="refresh">Обновить список</button></div><div id="folders" role="group" aria-label="Папки Telegram"></div>
+<div class="tools"><input type="search" placeholder="Название или @username" aria-label="Поиск каналов" autocomplete="off" id="query"><span class="dim" id="found" role="status"></span></div>
+<div id="catalog" aria-label="Список каналов" role="group"></div>
+<div class="commit"><div><b id="selectedCount" role="status"></b><small id="msg"></small></div><div class="cmd"><button id="undo">Отменить</button><button class="primary" id="apply">Сохранить выбор</button></div></div>
+<div class="info" id="note" role="status"></div>
+</section>
+<section id="round" hidden><div class="row"><h1>Сверка</h1><button id="closeRound">Завершить раунд</button></div><p class="intro" id="roundInfo"></p>
+<div id="grid" class="gallery"></div><div class="commit"><small>Оценки помогают обучению. В Telegram ничего не уйдёт.</small><button id="save" class="primary">Сохранить и продолжить</button></div></section>
+<section id="quality" hidden><h1>Сравнение моделей</h1><p class="intro">Прогнозы до вашего ответа на завершённых раундах. Покрытие зависит от полноты разметки.</p><div class="controls" id="filters"></div><div id="scores"></div></section>
+<section id="batch" hidden><h1>Повторный отбор</h1><p class="intro">Один исходный пост даёт один комплект. Отобранные работы остаются в исходном порядке.</p>
+<div class="line"><label for="threshold">Порог · <span id="thr"></span> из 100</label><input id="threshold" type="range" min="0" max="100"><label><input id="recheck" type="checkbox"> Пересмотреть отказы</label></div>
+<div class="row mt"><button id="previewBtn">Рассчитать состав</button><span id="count"></span></div><div id="preview"></div><div class="commit"><small>Только в канал проверки. Для публикации потребуется лайк.</small><button class="primary" id="release" disabled>Отправить на проверку</button></div></section>
+<section id="review" hidden><h1>Доставка в Telegram</h1><p class="intro">Голосование доступно только владельцу под постом в канале проверки.</p><div id="offers"></div></section>
+<section id="stream" hidden><h1>Поток</h1><p class="intro">Настройки проекта и связь с обработчиком на ПК</p>
+<div class="line"><b>Внешние каналы</b><div id="sourceState"></div><a class="btnlink" href="#sources">Выбрать каналы</a></div>
+<div class="line"><b>История</b><span id="history"></span><span id="total"></span></div>
+<div class="line"><b>Обработчик на ПК</b><span id="worker"></span><small>Вычисления через ML Hub</small></div>
+<div class="line"><label for="model">Рабочая версия</label><select id="model"></select><small>Новые версии подключаются вручную</small></div>
+<div class="line"><label for="mode">Выдача</label><select id="mode"><option value="closed">Только сверка</option><option value="review">Открывать партии вручную</option><option value="auto">Автоотбор в канал проверки</option></select><small id="connection"></small></div>
+<div class="line"><label for="autoThreshold">Порог автоотбора · <span id="autoValue"></span></label><input type="range" min="0" max="100" id="autoThreshold"><label><input type="checkbox" id="only"> Только подпись канала</label></div>
+<button class="primary mt" id="settings">Сохранить настройки</button></section>
+</main><footer>TG ML Resender · <button class="plain" id="reload">Обновить состояние</button></footer></div>
+<dialog id="zoom"><button id="close">Закрыть</button><div id="large"></div></dialog>
+</body></html>
