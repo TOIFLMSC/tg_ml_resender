@@ -1,11 +1,13 @@
 """Telegram boundary: read-only account and separate owner-gated bot."""
 
 import asyncio
+import base64
 import hashlib
 import json
 import shutil
 import time
 from datetime import UTC, datetime
+from functools import cached_property
 from itertools import groupby
 
 from aiogram import Bot
@@ -23,8 +25,68 @@ from telethon.errors import AuthKeyError, FloodWaitError, RPCError, Unauthorized
 from app.models.config_models import CleanerConfig
 from app.models.domain import TextEntity
 from app.services.text_cleaner import TextCleaner
-from app.store import dump
+from app.store import dump, history_start
 from app.utils.entities import domain_entities_to_aiogram, utf16_len
+
+
+class AvatarCache:
+    """Small channel portraits, isolated from candidate media and training."""
+
+    def __init__(self, root):
+        self.path = root / "avatars"
+        self.lock = asyncio.Lock()
+        self.entities = {}
+        self.retry_at = 0
+
+    def update(self, dialogs, allowed):
+        self.entities = {
+            (str(d.id), str(d.entity.photo.photo_id)): d.entity
+            for d in dialogs
+            if str(d.id) in allowed and getattr(getattr(d.entity, "photo", None), "photo_id", None)
+        }
+        keep = {f"{peer}_{photo}.jpg" for peer, photo in self.entities}
+        for path in self.path.glob("*.jpg"):
+            if path.name not in keep:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    continue
+
+    async def get(self, client, peer, photo):
+        if (peer, photo) not in self.entities:
+            return None
+        path = self.path / f"{peer}_{photo}.jpg"
+        if path.is_file():
+            return path
+        async with self.lock:
+            entity = self.entities.get((peer, photo))
+            if entity is None:
+                return None
+            if path.is_file():
+                return path
+            if time.monotonic() < self.retry_at:
+                return None
+            try:
+                async with asyncio.timeout(12):
+                    raw = await client.download_profile_photo(
+                        entity, file=bytes, download_big=False
+                    )
+                if (
+                    not raw
+                    or not raw.startswith(b"\xff\xd8\xff")
+                    or (peer, photo) not in self.entities
+                ):
+                    return None
+                self.path.mkdir(exist_ok=True)
+                tmp = path.with_suffix(".part")
+                tmp.write_bytes(raw)
+                tmp.replace(path)
+                return path
+            except FloodWaitError as exc:
+                self.retry_at = time.monotonic() + exc.seconds + 1
+            except (RPCError, OSError, ValueError):
+                return None
+        return None
 
 
 def channels(dialogs, filters, blocked):
@@ -59,9 +121,15 @@ def channels(dialogs, filters, blocked):
             )
             if d.id in include or (implicit and d.id not in ignore):
                 ids.append(str(f.id))
+        photo = getattr(d.entity, "photo", None)
+        thumb = getattr(photo, "stripped_thumb", None)
         rows.append(
             {
                 "id": str(d.id),
+                "photo": str(photo.photo_id) if getattr(photo, "photo_id", None) else None,
+                "thumb": base64.b64encode(utils.stripped_photo_to_jpg(thumb)).decode("ascii")
+                if thumb and len(thumb) > 3 and thumb[0] == 1
+                else None,
                 "name": d.name,
                 "user": d.entity.username or "",
                 "folders": ids,
@@ -152,6 +220,10 @@ class Reader:
         self.allowed = set()
         self.ready = False
 
+    @cached_property
+    def avatars(self):
+        return AvatarCache(self.s.root)
+
     async def wait_flood(self, exc):
         seconds = max(1, exc.seconds) + 1
         with self.s.db:
@@ -195,6 +267,7 @@ class Reader:
             list({d.id: d for d in dialogs}.values()), filters, {self.cfg.get("review")}
         )
         self.allowed = {r["id"] for r in data["channels"]}
+        self.avatars.update(dialogs, self.allowed)
         with self.s.db:
             self.s.put("catalog", data)
             self.s.put("catalog_time", int(time.time()))
@@ -210,7 +283,8 @@ class Reader:
             if version is None or s.get(f"done:{version}:{source}"):
                 return
             cursor_key = f"archive:{version}:{source}"
-            since = self.cfg["history_since"]
+            day = s.get("training_dates", {}).get(source)
+            since = history_start(day) if day else self.cfg["history_since"]
             end_key = f"history_end:{version}:{source}"
             if not s.get(end_key):
                 with s.db:

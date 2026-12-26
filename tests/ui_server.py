@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import hashlib
 import io
 import sys
@@ -44,6 +45,11 @@ async def start():
         data.append(
             {"key": key, "kind": "photo", "pos": i + 1, "bytes": len(raw), "mime": "image/jpeg"}
         )
+    catalog = s.get("catalog")
+    catalog["channels"][0]["thumb"] = base64.b64encode(raw).decode("ascii")
+    catalog["channels"][0]["photo"] = "12345"
+    with s.db:
+        s.put("catalog", catalog)
     s.add("fixture", "0", 123, False, data)
     s.predict("fixture", "fixture-cpu", [0.9, 0.5, 0.88, 0.77], ["A", "A", "-", "?"])
     s.db.close()

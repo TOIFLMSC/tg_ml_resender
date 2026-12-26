@@ -7,6 +7,7 @@
 <div class="row source-title"><h1 id="pickTitle">Каналы Telegram</h1><button class="plain" id="chosen" aria-pressed="false">Выбранные · 0</button></div>
 <div class="scope" role="group" aria-label="Назначение каналов"><button id="externalTab">Новые посты</button><button id="trainingTab">Обучение</button></div>
 <p class="intro" id="pickInfo"></p>
+<div id="dateTools" hidden><label for="since">Начало истории для новых каналов</label><input type="date" id="since" required min="2013-01-01"><button id="applyDay" class="plain">Применить к выбранным</button></div>
 <div class="row"><small id="reader"></small><button class="primary" id="connect" hidden>Войти по QR-коду</button><button class="plain" id="refresh">Обновить список</button></div><div id="folders" role="group" aria-label="Папки Telegram"></div>
 <div class="tools"><input type="search" placeholder="Название или @username" aria-label="Поиск каналов" autocomplete="off" id="query"><span class="dim" id="found" role="status"></span></div>
 <div id="catalog" aria-label="Список каналов" role="group"></div>

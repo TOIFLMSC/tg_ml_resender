@@ -5,7 +5,21 @@ import json
 import secrets
 import sqlite3
 import time
+from datetime import date, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
+
+MOSCOW = ZoneInfo("Europe/Moscow")
+
+
+def history_start(day):
+    try:
+        chosen = date.fromisoformat(day)
+        if day != chosen.isoformat() or chosen > datetime.now(MOSCOW).date() or chosen.year < 2013:
+            raise ValueError()
+    except (TypeError, ValueError) as exc:
+        raise Conflict("Укажите дату с 2013 года по сегодня по Москве") from exc
+    return int(datetime.combine(chosen, datetime.min.time(), MOSCOW).timestamp())
 
 
 class Conflict(ValueError):
@@ -89,17 +103,41 @@ class Store:
             self.db.execute("UPDATE posts SET invalid=1 WHERE id=?", (p,))
             self.reset_learning()
 
-    def training(self, ids, expected, allowed):
+    def training(self, ids, expected, allowed, dates=None, default_since=None):
         if not isinstance(ids, list) or not all(isinstance(i, str) and i in allowed for i in ids):
             raise Conflict("Источник обучения недоступен")
         with self.db:
             old = self.get("training", {})
             if expected != self.get("training_rev", 0):
                 raise Conflict("Список обучения изменился. Обновите страницу.")
-            new = {i: old.get(i, expected + 1) for i in sorted(set(ids))}
+            previous = self.get("training_dates", {})
+            default_day = (
+                datetime.fromtimestamp(default_since, MOSCOW).date().isoformat()
+                if default_since
+                else None
+            )
+            if dates is None:
+                dates = {
+                    i: previous.get(i, default_day) for i in ids if i in previous or default_day
+                }
+            elif not isinstance(dates, dict) or set(dates) != set(ids):
+                raise Conflict("Задайте дату начала для каждого канала")
+            starts = {i: history_start(day) for i, day in dates.items()}
+            changed = {
+                i
+                for i in ids
+                if i in old
+                and starts.get(i)
+                != (history_start(previous[i]) if i in previous else default_since)
+            }
+            new = {
+                i: expected + 1 if i in changed else old.get(i, expected + 1)
+                for i in sorted(set(ids))
+            }
+            self.put("training_dates", dates)
             if old == new:
                 return
-            for source in old.keys() - new.keys():
+            for source in (old.keys() - new.keys()) | changed:
                 self.db.execute(
                     "UPDATE posts SET invalid=1 WHERE history=1 AND source=?", (source,)
                 )

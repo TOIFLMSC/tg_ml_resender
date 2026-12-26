@@ -17,7 +17,91 @@ function action(id,fn){$(id).onclick=async()=>{let b=$(id);if(b.disabled)return;
 const inFolder=(n,i)=>n===folderNames.length-2?catalog[i][4]:n===0|| (n===folderNames.length?selected.has(i):n===folderNames.length-1?!catalog[i][2].length:catalog[i][2].includes(n))
 const members=n=>catalog.map((r,i)=>i).filter(i=>inFolder(n,i))
 function buildFolders(){ $("folders").innerHTML=folderNames.map((name,n)=>`<div class="folder">${n?'<label><input type="checkbox" aria-label="Все каналы папки «'+safe(name)+'»" data-check="'+n+'"></label>':''}<button data-folder="${n}">${safe(name)}<span></span></button></div>`).join('') }
+const days=new Map()
+const savedDay=i=>state.training_dates?.[catalog[i][3]]||state.default_day||state.today
+const dayFor=i=>days.get(i)??(committed.has(i)?savedDay(i):$('since').value)
+function updateCommit(){
+ const dirty=selected.size!==committed.size||[...selected].some(i=>!committed.has(i)||training&&dayFor(i)!==savedDay(i))
+ const invalid=training&&[...selected].some(i=>!dayFor(i)||dayFor(i)<"2013-01-01"||dayFor(i)>state.today)
+ $('selectedCount').textContent='Выбрано каналов · '+selected.size
+ $('msg').textContent=invalid?'Проверьте даты выбранных каналов':dirty?(selected.size?'Есть несохранённые изменения':(training?'Сохранение очистит выбор для обучения':'Сохранение остановит сбор со всех внешних каналов')):'Изменений нет'
+ $('undo').disabled=!dirty
+ $('apply').disabled=!dirty||invalid
+ $('applyDay').disabled=!selected.size||!$('since').validity.valid
+}
+$('since').oninput=updateCommit
+$('applyDay').onclick=()=>{
+ for(const i of selected)days.set(i,$('since').value)
+ $('note').textContent=''
+ showSources()
+}
+$('catalog').oninput=e=>{
+ const input=e.target.closest('input[data-day]')
+ if(!input)return
+ days.set(+input.dataset.day,input.value)
+ $('note').textContent=''
+ updateCommit()
+}
+const portraits=new Map()
+function discardOldIcons(){
+ const valid=new Set(state.catalog.channels.filter(c=>c.photo).map(c=>c.id+'/'+c.photo))
+ for(const [path,task] of portraits)if(!valid.has(path)){
+  portraits.delete(path)
+  task.then(url=>{if(url)URL.revokeObjectURL(url)})
+ }
+}
+const visible=new Set()
+let activeIcons=0
+function paintIcon(el,url){
+ const img=new Image()
+ img.alt=''
+ img.onload=()=>{if(el.isConnected)el.replaceChildren(img)}
+ img.src=url
+}
+async function fetchIcon(el){
+ const path=el.dataset.icon
+ if(!portraits.has(path)){
+  const task=fetch('/api/avatar/'+path,{headers:{Authorization:'Bearer '+key}})
+    .then(r=>r.ok?r.blob():null).then(blob=>blob?URL.createObjectURL(blob):null).catch(()=>null)
+  portraits.set(path,task)
+ }
+ const image=await portraits.get(path)
+ if(image)paintIcon(el,image)
+ else portraits.delete(path)
+}
+function drainIcons(){
+ while(activeIcons<3&&visible.size){
+  const el=visible.values().next().value
+  visible.delete(el)
+  if(!el.isConnected)continue
+  iconObserver.unobserve(el)
+  activeIcons++
+  fetchIcon(el).finally(()=>{activeIcons--;drainIcons()})
+ }
+}
+const iconObserver=new IntersectionObserver(entries=>{
+ for(const entry of entries){
+  if(entry.isIntersecting)visible.add(entry.target)
+  else visible.delete(entry.target)
+ }
+ drainIcons()
+},{rootMargin:'100px'})
+function icon(i){
+ const [name,,,,,photo,thumb]=catalog[i]
+ const initials=name.trim().split(/\s+/).slice(0,2).map(x=>Array.from(x)[0]).join('').toUpperCase()
+ const src=thumb?'<img alt="" src="data:image/jpeg;base64,'+safe(thumb)+'">':safe(initials)
+ const path=photo?' data-icon="'+safe(catalog[i][3]+'/'+photo)+'"':''
+ return '<span class="av" aria-hidden="true"'+path+'>'+src+'</span>'
+}
+function dayField(i){
+ if(!training||!selected.has(i))return ''
+ return '<label class="dayField">С<input type="date" required min="2013-01-01" max="'+state.today+'" data-day="'+i+'" aria-label="Начало обучения · '+safe(catalog[i][0])+'" value="'+safe(dayFor(i))+'"></label>'
+}
 function showSources(moveFocus){
+if(training){
+ for(const i of days.keys())if(!selected.has(i))days.delete(i)
+ for(const i of selected)if(!days.has(i))days.set(i,dayFor(i))
+}
 const q=$('query').value.trim().toLowerCase().replace(/^@/,'')
 $('folders').querySelectorAll('button').forEach((b,n)=>{
 let a=members(n),count=a.filter(i=>selected.has(i)).length
@@ -29,15 +113,18 @@ $('chosen').textContent='Выбранные · '+selected.size;$('chosen').setAt
 let ids=members(folder).filter(i=>(catalog[i][0]+' '+catalog[i][1]).toLowerCase().includes(q))
 $('found').textContent='Показано · '+ids.length
 $('catalog').innerHTML=ids.map(i=>{
-const [name,user]=catalog[i],initials=name.split(' ').slice(0,2).map(x=>x[0]).join('').toUpperCase()
-return `<button data-peer="${i}" class="tile" aria-pressed="${selected.has(i)}"><span class="av" aria-hidden="true">${safe(initials)}</span><strong>${safe(name)}</strong><small>${user?'@'+safe(user):'Частный канал'}</small><span class="tick" aria-hidden="true">✓</span></button>`
+const [name,user]=catalog[i]
+return `<div class="channel"><button data-peer="${i}" class="tile" aria-pressed="${selected.has(i)}">${icon(i)}<strong>${safe(name)}</strong><small>${user?'@'+safe(user):'Частный канал'}</small><span class="tick" aria-hidden="true">✓</span></button>${dayField(i)}</div>`
 }).join('')||'<div class="nofound"><p style="margin:auto">'+(q?'Совпадений нет':'Нет доступных каналов')+'</p><button class="plain" id="allSources">Показать все каналы</button></div>'
-const dirty=selected.size!==committed.size||[...selected].some(i=>!committed.has(i))
-$('selectedCount').textContent='Выбрано каналов · '+selected.size
-$('msg').textContent=dirty?(selected.size?'Есть несохранённые изменения':(training?'Сохранение очистит выбор для обучения':'Сохранение остановит сбор со всех внешних каналов')):'Изменений нет'
-$('undo').disabled=$('apply').disabled=!dirty
+iconObserver.disconnect()
+visible.clear()
+$('catalog').querySelectorAll('[data-icon]').forEach(el=>iconObserver.observe(el))
+updateCommit()
 $('sourceState').textContent=state.sources.length?'Подключено · '+state.sources.length:'Каналы не выбраны'
- $('trainingState').textContent=state.training.length?state.training.map(id=>state.catalog.channels.find(c=>c.id===id)?.name||id).join(', '):'Каналы не выбраны'
+ $('trainingState').textContent=state.training.length?state.training.map(id=>{
+  const day=state.training_dates[id]||state.default_day
+  return (state.catalog.channels.find(c=>c.id===id)?.name||id)+(day?' с '+day.split('-').reverse().join('.'):'')
+ }).join(', '):'Каналы не выбраны'
 
 if(moveFocus!==undefined){let next=$('catalog').querySelector('[data-peer="'+moveFocus+'"]')||$('catalog').querySelector('button');next?.focus({preventScroll:true})}
 }
@@ -48,31 +135,38 @@ $('folders').onclick=e=>{let b=e.target.closest('button');if(b){pickFolder(+b.da
 $('folders').onchange=e=>{let t=e.target;members(+t.dataset.check).forEach(i=>t.checked?selected.add(i):selected.delete(i));$('note').textContent='';showSources()}
 $('catalog').onclick=e=>{let b=e.target.closest('button');if(!b)return;if(b.id==='allSources'){pickFolder(0);$('query').focus();return}let i=+b.dataset.peer;selected.has(i)?selected.delete(i):selected.add(i);$('note').textContent='';showSources(i)}
 
-$('undo').onclick=()=>{selected=new Set(committed);pickFolder(0);$('query').focus()}
+$('undo').onclick=()=>{days.clear();$('since').value=state.default_day||state.today;selected=new Set(committed);pickFolder(0);$('query').focus()}
 action('apply',async()=>{
  let next=new Set(selected)
- if((training&&committed.size||[...committed].some(i=>!next.has(i)))&&!confirm('Изменить набор каналов? Выдача остановится, прогнозы будут пересчитаны, ожидающие предложения будут отозваны.'))return
- await request(training?'training':'sources',{ids:[...next].map(i=>catalog[i][3]),rev:training?state.training_rev:state.rev})
+ if((training&&committed.size||[...committed].some(i=>!next.has(i)))&&!confirm('Сохранить изменения? Выдача остановится, прогнозы будут пересчитаны, ожидающие предложения будут отозваны.'))return
+ const payload={ids:[...next].map(i=>catalog[i][3]),rev:training?state.training_rev:state.rev}
+ if(training)payload.dates=Object.fromEntries([...next].map(i=>[catalog[i][3],dayFor(i)]))
+ await request(training?'training':'sources',payload)
  await load('Список сохранён');$('note').textContent='Список сохранён';showSources()
 })
 action('refresh',async()=>{
- if(!$('apply').disabled&&!confirm('Обновление отменит несохранённый выбор. Продолжить?'))return
+ if(!$('undo').disabled&&!confirm('Обновление отменит несохранённый выбор. Продолжить?'))return
  await reloadCatalog('Запрос списка каналов завершён')
 })
 function initSources(){
+ discardOldIcons()
  training=location.hash==='#training'
  const chosen=training?state.training:state.sources
  $('note').textContent=''
  $('externalTab').setAttribute('aria-pressed',!training)
  $('trainingTab').setAttribute('aria-pressed',training)
  $('pickTitle').textContent=training?'Каналы для обучения':'Каналы Telegram'
- $('pickInfo').textContent=training?'Выберите один или несколько каналов. Медиа из их истории'+(state.history_since?' с '+new Date(state.history_since*1000).toLocaleDateString('ru',{timeZone:'Europe/Moscow'}):'')+' станут примерами того, что вам нравится. Если канал есть и в новых постах, в обучение попадёт только история до его подключения.':'Отметьте каналы или целые папки для поиска новых постов.'
+ $('pickInfo').textContent=training?'История начинается в 00:00 по Москве, включая выбранный день. Дату можно изменить под карточкой канала. Если канал есть в «Новых постах», история заканчивается перед его подключением.':'Сбор новых постов начинается с момента сохранения канала.'
+ days.clear()
+ $('dateTools').hidden=!training
+ $('since').max=state.today
+ $('since').value=state.default_day||state.today
  $('connect').hidden=state.account||!state.qr_enabled
  $('refresh').hidden=!state.account
  $('apply').textContent=training?'Сохранить для обучения':'Сохранить выбор'
  folderNames=['Все',...state.catalog.folders.map(f=>f.title),'Архив','Без папки']
  const folders=state.catalog.folders.map(f=>f.id)
- catalog=state.catalog.channels.filter(c=>training||!state.excluded.includes(c.id)).map(c=>[c.name||'Без названия',c.user,c.folders.map(id=>folders.indexOf(id)+1).filter(Boolean),c.id,!!c.archived])
+ catalog=state.catalog.channels.filter(c=>training||!state.excluded.includes(c.id)).map(c=>[c.name||'Без названия',c.user,c.folders.map(id=>folders.indexOf(id)+1).filter(Boolean),c.id,!!c.archived,c.photo,c.thumb])
  for(const id of chosen)if(!catalog.some(c=>c[3]===id))catalog.push(['Недоступен · '+id,'',[],id])
  committed=new Set(members(0).filter(i=>chosen.includes(catalog[i][3])));selected=new Set(committed)
  buildFolders();pickFolder(0)
@@ -241,7 +335,9 @@ action('release',async()=>{
 })
 const labels={queued:'В очереди',sending:'Отправляем на проверку',pending:'Ждёт решения',approved:'Одобрено',publishing:'Публикуем',sent:'Опубликовано',uncertain:'Проверить доставку вручную',revoked:'Снято с проверки',rejected:'Отклонено'}
 function stream(){
- $('history').textContent=state.history_since?'С '+new Date(state.history_since*1000).toLocaleDateString('ru',{timeZone:'Europe/Moscow'}):'Дата не настроена'
+ const starts=new Set(state.training.map(id=>state.training_dates[id]||state.default_day))
+ const first=[...starts][0]
+ $('history').textContent=starts.size>1?'Разные даты начала · МСК':first?'С '+first.split('-').reverse().join('.')+' · МСК':'Каналы не выбраны'
  $('total').textContent='Постов в истории · '+state.history+' / Новых · '+state.total+' / Пропущено · '+state.skipped+(state.issues.length?' / Ошибки · '+state.issues.join(', '):'')
  $('worker').textContent=state.worker?'Последняя связь · '+new Date(state.worker*1000).toLocaleString('ru'):'Нет связи'
  $('mode').value=state.mode;$('only').checked=state.footer_only
@@ -260,7 +356,7 @@ function view(){
  if(!state)return
  const id=location.hash.slice(1)
  if((id==='training')!==training){
-  if(!$('apply').disabled&&!confirm('Перейти без сохранения выбора?')){history.replaceState(null,'',training?'#training':'#sources');return}
+  if(!$('undo').disabled&&!confirm('Перейти без сохранения выбора?')){history.replaceState(null,'',training?'#training':'#sources');return}
   initSources()
  }
  const name=['sources','round','quality','batch','review','stream'].includes(id)?id:'sources'

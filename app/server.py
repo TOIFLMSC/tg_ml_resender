@@ -6,12 +6,13 @@ import os
 import re
 import secrets
 import time
+from datetime import datetime
 from pathlib import Path
 
 from aiohttp import web
 
 from .connection import TelegramConnection
-from .store import Conflict, Store
+from .store import MOSCOW, Conflict, Store
 from .telegram import Publisher
 
 STATIC = Path(__file__).with_name("web")
@@ -68,6 +69,22 @@ def make_app(root, cfg):
     db = Store(root, [cfg.get(k) for k in ("owner", "review", "target")])
     sql = db.db
     connection = TelegramConnection(db, cfg)
+    default_day = (
+        datetime.fromtimestamp(cfg["history_since"], MOSCOW).date().isoformat()
+        if cfg.get("history_since")
+        else None
+    )
+
+    async def avatar(req):
+        if not connection.ready:
+            raise web.HTTPNotFound()
+        reader = connection.reader
+        path = await reader.avatars.get(
+            reader.client, req.match_info["peer"], req.match_info["photo"]
+        )
+        if not path or not connection.ready or connection.reader is not reader:
+            raise web.HTTPNotFound()
+        return web.FileResponse(path)
 
     @web.middleware
     async def auth(req, handler):
@@ -145,6 +162,9 @@ def make_app(root, cfg):
                 "sources": list(db.get("sources", {})),
                 "training": list(db.get("training", {})),
                 "training_rev": db.get("training_rev", 0),
+                "training_dates": db.get("training_dates", {}),
+                "default_day": default_day,
+                "today": datetime.now(MOSCOW).date().isoformat(),
                 "excluded": [str(cfg.get(k)) for k in ("target", "review") if cfg.get(k)],
                 "qr_enabled": bool(cfg.get("qr_session")),
                 "catalog_time": db.get("catalog_time", 0),
@@ -203,7 +223,11 @@ def make_app(root, cfg):
             allowed = {x["id"] for x in db.get("catalog", {}).get("channels", [])} - {
                 str(cfg.get("review"))
             }
-            db.training(data["ids"], data["rev"], allowed)
+            if "dates" in data and not isinstance(data["dates"], dict):
+                raise Conflict("Проверьте даты обучения")
+            db.training(
+                data["ids"], data["rev"], allowed, data.get("dates"), cfg.get("history_since")
+            )
         elif name == "sources":
             allowed = {x["id"] for x in db.get("catalog", {}).get("channels", [])} - {
                 str(cfg.get(k)) for k in ["target", "review"]
@@ -360,6 +384,7 @@ def make_app(root, cfg):
     app.router.add_get("/", static)
     app.router.add_get("/{name:style.css|app.js}", static)
     app.router.add_get("/api/state", state)
+    app.router.add_get("/api/avatar/{peer}/{photo}", avatar)
     app.router.add_get("/api/media/{key}", media)
     app.router.add_get("/api/worker/media/{key}", media)
     app.router.add_post("/api/worker/sync", sync)
