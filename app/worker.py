@@ -48,7 +48,7 @@ class Replica:
         """)
         self.db.row_factory = sqlite3.Row
 
-    def fetch(self, path, data=None):
+    def fetch(self, path, data=None, span=None):
         url = self.cfg["url"]
         if urlsplit(url).hostname not in ["127.0.0.1", "localhost"]:
             raise ValueError("Use a loopback SSH tunnel")
@@ -58,6 +58,8 @@ class Replica:
             headers={"Content-Type": "application/json"},
         )
         req.add_unredirected_header("Authorization", "Bearer " + self.cfg["worker_key"])
+        if span:
+            req.add_header("Range", f"bytes={span[0]}-{span[1]}")
         return urllib.request.urlopen(req, timeout=90)
 
     def sync(self, predictions=(), ready=()):
@@ -91,6 +93,8 @@ class Replica:
                         key = it["key"]
                         if len(key) != 64 or any(c not in "0123456789abcdef" for c in key):
                             raise ValueError("Bad ID")
+                        if it.get("transfer"):
+                            continue
                         path = self.root / key
                         if path.exists() and file_hash(path) == key:
                             continue
@@ -115,10 +119,14 @@ class Replica:
         self.panel = res.get("panel", [])
         self.round = res["round"]
         self.model = res.get("model")
-        self.history_done = res.get("history_done", False)
+        self.history_done = res.get("history_settled", res.get("history_done", False))
         self.epoch = epoch
         if stale:
             raise Conflict("Dataset changed")
+        self.evaluation = res.get("evaluation")
+        self.pipeline_mode = res.get("pipeline", "paused")
+        self.request = res.get("train_request", 0)
+        self.limits = res.get("limits", {})
         self.synced = True
         return res
 
@@ -146,6 +154,26 @@ class Gate:
 
         self.client = Client(PROJECT, home=Path(hub) / ".local")
 
+    def status(self):
+        from mlhub.sdk import Deferred
+
+        try:
+            snapshot = self.client.api("snapshot")
+        except Deferred:
+            return {"reason": "ML Hub недоступен", "managed": 0}
+        rows = {r["id"]: r for r in snapshot["profiles"] if r["project"] == PROJECT}
+        ready = sum(
+            rows.get(p["profile_id"], {}).get("control") in ("managed", "adapter")
+            and rows[p["profile_id"]]["policy"] == "enabled"
+            for p in PROFILES.values()
+        )
+        reason = ""
+        if ready < len(PROFILES):
+            reason = f"ML Hub ожидает допуска · {ready} из {len(PROFILES)}"
+        if snapshot["mode"].get("desired_mode") != "normal":
+            reason = "ML Hub · вычисления приостановлены"
+        return {"reason": reason, "managed": ready, "total": len(PROFILES)}
+
     @contextmanager
     def job(self, key, n):
         p = PROFILES[key]
@@ -170,9 +198,13 @@ class Gate:
                     "calls": 1,
                     "items": n,
                 }
+            except InterruptedError:
+                attempt.suspended = True
             finally:
                 if attempt.stop.is_set():
                     attempt.suspended = True
+        if attempt.suspended:
+            raise InterruptedError("ML Hub paused this batch")
 
 
 def fit_head(x, y, w, device, check):
@@ -287,7 +319,7 @@ def cycle(rep, gate, recipe, extract):
     import numpy as np
 
     posts = rep.snapshot()
-    if not posts or not rep.history_done or not rep.synced:
+    if not posts or not rep.synced:
         return
     db = rep.db
     items = {i["key"]: i for p in posts for i in p["items"]}
@@ -300,7 +332,8 @@ def cycle(rep, gate, recipe, extract):
         missing = [
             k
             for k, i in items.items()
-            if k not in vec[name]
+            if not i.get("transfer")
+            and k not in vec[name]
             and (not name.startswith(("motion", "audio")) or i["kind"] != "photo")
         ]
         for start in range(0, len(missing), 8):
@@ -319,6 +352,18 @@ def cycle(rep, gate, recipe, extract):
                             "INSERT OR REPLACE INTO features VALUES(?,?,?)",
                             (key, name, v.tobytes()),
                         )
+
+    def complete(it):
+        return all(
+            it["key"] in vec[name]
+            for name in recipe["encoders"]
+            if it["kind"] != "photo" or not name.startswith(("motion", "audio"))
+        )
+
+    posts = [p for p in posts if all(complete(i) for i in p["items"])]
+    if not posts:
+        return
+    items = {i["key"]: i for p in posts for i in p["items"]}
     base = vec[recipe["encoders"][0]]
     features = {k: np.concatenate([d[k] for d in vec.values() if k in d]) for k in items}
     for k, v in features.items():
@@ -336,6 +381,25 @@ def cycle(rep, gate, recipe, extract):
         + "-"
         + hashlib.sha256(dump([recipe, rep.epoch, snapshot]).encode()).hexdigest()[:12]
     )
+    counted = sum(bool(p["history"]) for p in posts)
+    labels = sum(
+        bool(p.get("telegram")) + bool(p.get("review") and p["review"].get("round", 0) < rep.round)
+        for p in posts
+    )
+    finished = rep.history_done and counted == sum(bool(p["history"]) for p in rep.snapshot())
+    prev = db.execute("SELECT * FROM milestones WHERE recipe=?", (recipe["id"],)).fetchone()
+    every = rep.limits.get("fit_every", 25)
+    if (
+        prev
+        and counted - prev["history"] < 100
+        and labels - prev["labels"] < every
+        and not (finished and not prev["complete"])
+        and rep.request == prev["request"]
+        and db.execute("SELECT 1 FROM runs WHERE version=?", (prev["version"],)).fetchone()
+    ):
+        version = prev["version"]
+    elif not prev and not finished and counted < 100 and not rep.request:
+        return
     record = db.execute("SELECT weights FROM runs WHERE version=?", (version,)).fetchone()
     if not record:
         with gate.job("series-fit", 1):
@@ -350,6 +414,10 @@ def cycle(rep, gate, recipe, extract):
         weights = {"heads": heads, "threshold": threshold}
         with db:
             db.execute("INSERT INTO runs VALUES(?,?,?)", (version, dump(recipe), dump(weights)))
+            db.execute(
+                "INSERT OR REPLACE INTO milestones VALUES(?,?,?,?,?,?)",
+                (recipe["id"], counted, labels, rep.request, finished, version),
+            )
     for ver, raw in db.execute(
         "SELECT version,weights FROM runs WHERE recipe=? ORDER BY rowid DESC", (dump(recipe),)
     ).fetchall():
@@ -381,6 +449,35 @@ def cycle(rep, gate, recipe, extract):
     return version
 
 
+def now_for_backup(pipeline):
+    return time.time() - pipeline.last_backup > 3600
+
+
+def evaluate(work, check):
+    """Blind rounds only. Recommend an F2 cutoff, never change the owner's threshold."""
+    summary = {}
+    thresholds = {}
+    for i, (name, samples_) in enumerate(work["scores"].items()):
+        check(i)
+        labels = [(x * 100, y > 0) for x, y, _ in samples_ if y]
+        positives = sum(y for _, y in labels)
+
+        def counts(cut, labels=labels):
+            chosen = [v for x, v in labels if x >= cut]
+            return sum(chosen), len(chosen)
+
+        tp, n = counts(work["threshold"])
+        summary[name] = {"seen": len(labels), "hits": tp, "selected": n, "positive": positives}
+        if work["calibrate"] and positives and positives < len(labels):
+            # F2 = 5 TP / (4 positives + number selected).
+            candidates = []
+            for cut in range(101):
+                tp, n = counts(cut)
+                candidates.append((5 * tp / (4 * positives + n), cut))
+            thresholds[name] = max(candidates)[1]
+    return summary, thresholds
+
+
 def main():
     from .vision import extract
 
@@ -391,15 +488,52 @@ def main():
     cfg = json.loads(Path(args.config).read_text(encoding="utf-8-sig"))
     gate = Gate(cfg["hub"])
     rep = Replica(cfg["archive"], cfg)
+    from .transport import Pipeline
+
+    pipeline = Pipeline(rep)
     while True:
+        busy = False
         try:
             while True:
                 snap = rep.sync()
                 if len(snap["posts"]) < 100 and len(snap["events"]) < 300:
                     break
+            pipeline.hub = gate.status()
+            if rep.pipeline_mode != "running":
+                pipeline.poll("Ожидание запуска")
+                if args.once:
+                    return
+                time.sleep(10)
+                continue
+            if pipeline.hub["reason"]:
+                pipeline.transfer()
+                if args.once:
+                    return
+                time.sleep(15)
+                continue
+            if rep.evaluation:
+                work = rep.evaluation
+                with gate.job("eval", max(1, len(work["scores"]))) as check:
+                    summary, thresholds = evaluate(work, check)
+                pipeline.api(
+                    "measurement",
+                    count=work["count"],
+                    epoch=rep.epoch,
+                    summary=summary,
+                    thresholds=thresholds,
+                )
+            pipeline.cleanup()
+            busy = pipeline.transfer()
+            if rep.pipeline_mode != "running":
+                if args.once:
+                    return
+                time.sleep(1)
+                continue
             round_id = (rep.round, rep.epoch)
             ready = []
             for recipe in cfg["recipes"]:
+                if rep.pipeline_mode != "running":
+                    break
                 try:
                     version = cycle(rep, gate, recipe, extract)
                     if version:
@@ -408,6 +542,8 @@ def main():
                     if args.once or not rep.synced:
                         raise
                     print(recipe["id"], type(e).__name__, flush=True)
+            if ready and (busy or now_for_backup(pipeline)):
+                pipeline.backup()
             if (
                 ready
                 and len(ready) == len(cfg["recipes"])
@@ -421,7 +557,7 @@ def main():
             print("sync", type(e).__name__, flush=True)
         if args.once:
             return
-        time.sleep(30)
+        time.sleep(1 if busy else 15)
 
 
 if __name__ == "__main__":

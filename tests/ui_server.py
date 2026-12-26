@@ -35,6 +35,7 @@ async def start():
             },
         )
         s.put("model", "fixture-cpu")
+        s.put("panel", ["fixture-cpu"])
     data = []
     for i, color in enumerate(["#445650", "#c05c41", "#717da0", "#996630"]):
         b = io.BytesIO()
@@ -75,6 +76,7 @@ async def start():
                 **CFG,
                 "qr_session": path + "/fixture.session",
                 "api_id": 1,
+                "collection_allowed": True,
                 "api_hash": "fake",
                 "history_since": 1784149200,
             },

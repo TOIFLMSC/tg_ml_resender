@@ -22,6 +22,18 @@ def main():
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
+    control = ROOT / ".local"
+    if sys.platform == "win32":
+        import msvcrt
+
+        lock = (control / "worker.lock").open("a+b")
+        try:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            if not args.no_browser:
+                (control / "open.request").touch()
+                return
+            raise
     ssh = config("ssh.json")
     owner = config("config.json")
     port = int(owner["port"])
@@ -72,6 +84,12 @@ def main():
             with subprocess.Popen(worker, cwd=ROOT) as proc:
                 try:
                     while proc.poll() is None:
+                        if args.no_browser and (control / "worker.stop").exists():
+                            return
+                        request = control / "open.request"
+                        if request.exists():
+                            request.unlink()
+                            webbrowser.open(base + "/#login=" + owner["ui_key"])
                         if tunnel.poll() is not None:
                             raise ConnectionError("SSH tunnel closed")
                         time.sleep(0.5)

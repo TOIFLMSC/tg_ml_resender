@@ -1,0 +1,563 @@
+"""Durable Telegram inventory, transfer and retention. All mutations on the app loop."""
+
+import base64
+import json
+import re
+import shutil
+import time
+
+from .store import Conflict, dump
+
+GB = 10**9
+CHUNK = 8 * 1024**2
+LIMITS = {
+    "target": 5,
+    "maximum": 15,
+    "batch": 10 * GB,
+    "file": 2 * GB,
+    "vps": 10 * GB,
+    "pc": 50 * GB,
+    "server_reserve": 15 * GB,
+    "pc_reserve": 50 * GB,
+    "uploads": 2,
+    "attempts": 5,
+    "telegram_mbps": 5,
+    "pc_mbps": 15,
+    "fit_every": 25,
+    "compare_every": 100,
+    "calibrate_every": 250,
+    "audit_border": 20,
+    "audit_low": 5,
+}
+KEY = re.compile("[0-9a-f]{64}")
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS parts(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, post TEXT,source TEXT,version INTEGER,history INTEGER,
+ slot INTEGER,doc TEXT,size INTEGER,key TEXT,stage TEXT DEFAULT 'waiting',hold INTEGER DEFAULT 0,
+ tries INTEGER DEFAULT 0,issue TEXT,at INTEGER,retry INTEGER DEFAULT 0,UNIQUE(post,slot));
+CREATE INDEX IF NOT EXISTS pending_parts ON parts(stage,retry,history,id);
+CREATE INDEX IF NOT EXISTS shared_parts ON parts(key,hold);
+CREATE TABLE IF NOT EXISTS previews(key TEXT PRIMARY KEY,expires INTEGER);
+"""
+
+
+def now():
+    return int(time.time())
+
+
+def plan(rows, space, limits):
+    chosen = []
+    posts = set()
+    total = 0
+    budget = min(space, limits["batch"])
+    for row in rows:
+        if row["post"] not in posts:
+            if len(posts) >= limits["maximum"]:
+                break
+            if len(posts) >= limits["target"] and total >= budget // 4:
+                break
+        if total + row["size"] > budget:
+            break
+        chosen.append(row)
+        posts.add(row["post"])
+        total += row["size"]
+    return chosen
+
+
+def usage(folder):
+    return sum(f.stat().st_size for f in folder.iterdir() if f.is_file())
+
+
+class Flow:
+    def __init__(self, store):
+        self.s = store
+        self.db = store.db
+        self.db.executescript(SCHEMA)
+        self.preview = store.root / "previews"
+        self.preview.mkdir(exist_ok=True)
+        self.last_clean = 0
+        self.active = set()
+        self.warned = False
+        self.reserved = 0
+
+    @property
+    def limits(self):
+        return {**LIMITS, **self.s.get("limits", {})}
+
+    @property
+    def mode(self):
+        return self.s.get("collection", "paused")
+
+    def control(self, op, data):
+        with self.db:
+            if op in ("inventory", "running", "paused"):
+                if op != "paused" and not (self.s.get("sources") or self.s.get("training")):
+                    raise Conflict("Сначала выберите каналы")
+                self.s.put("collection", op)
+            elif op == "limits":
+                limits = self.limits
+                for k, v in data["values"].items():
+                    if (
+                        k not in LIMITS
+                        or type(v) != int
+                        or not 1 <= v <= LIMITS[k]
+                        or (k.endswith("reserve") and v != LIMITS[k])
+                    ):
+                        raise Conflict("Значение вне согласованного лимита")
+                    limits[k] = v
+                if not limits["target"] <= limits["maximum"] or not limits["file"] <= limits[
+                    "batch"
+                ] <= min(limits["vps"], limits["pc"]):
+                    raise Conflict("Проверьте размер файла, батча и буфера")
+                self.s.put("limits", limits)
+            elif op == "retry":
+                self.db.execute(
+                    """UPDATE parts SET stage=CASE WHEN hold THEN 'downloaded' WHEN key IS NULL OR issue LIKE 'fetch:%' THEN 'waiting' ELSE 'verified' END,
+                issue=NULL,tries=0,retry=0,at=? WHERE stage IN ('failed','retry') AND (?=0 OR id=?)""",
+                    (now(), data["id"], data["id"]),
+                )
+            elif op == "retrain":
+                self.s.put("train_request", self.s.get("train_request", 0) + 1)
+            else:
+                raise Conflict("Неизвестная операция")
+
+    def register(self, post, source, version, history, doc, items):
+        for it in items:
+            size = it["bytes"]
+            issue = (
+                "Размер неизвестен"
+                if not size
+                else "Превышен лимит файла"
+                if size > self.limits["file"]
+                else None
+            )
+            self.db.execute(
+                """INSERT OR IGNORE INTO parts(post,source,version,history,slot,doc,size,stage,issue,at)
+                VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    post,
+                    source,
+                    version,
+                    history,
+                    it["pos"],
+                    dump({**doc, "item": it}),
+                    size,
+                    "oversize" if issue else "waiting",
+                    issue,
+                    now(),
+                ),
+            )
+
+    def current(self, r):
+        key = "training" if r["history"] else "sources"
+        return self.s.get(key, {}).get(r["source"]) == r["version"]
+
+    def space(self):
+        lim = self.limits
+        used = usage(self.s.media) + usage(self.preview)
+        free = shutil.disk_usage(self.s.media).free
+        ratio = used / lim["vps"]
+        self.warned = ratio >= 0.95 or (self.warned and ratio > 0.70)
+        return (
+            used,
+            free,
+            max(0, min(lim["vps"] - used, free - lim["server_reserve"])) if not self.warned else 0,
+        )
+
+    def history_settled(self):
+        return bool(self.s.get("history_done")) and not any(
+            self.current(r)
+            for r in self.db.execute(
+                "SELECT * FROM parts WHERE history=1 AND stage NOT IN ('extracted','completed','oversize','failed','retired')"
+            )
+        )
+
+    def batch(self):
+        available = self.space()[2]
+        if self.s.get("sources"):
+            reserved = self.db.execute(
+                "SELECT count(*) FROM parts WHERE history=0 AND hold=1 AND stage IN ('downloaded','verified','retry')"
+            ).fetchone()[0]
+            available = max(
+                0, available - min(self.limits["vps"] // 10, 2_500_000 * (reserved + 150))
+            )
+        rows = self.db.execute(
+            """SELECT * FROM parts WHERE (stage='waiting' OR (stage='retry' AND (key IS NULL OR issue LIKE 'fetch:%')))
+            AND retry<=? ORDER BY history DESC,id LIMIT 150""",
+            (now(),),
+        )
+        return plan((r for r in rows if self.current(r)), available, self.limits)
+
+    def failed(self, r, issue):
+        if r["stage"] == "waiting" or (r["issue"] or "").startswith("fetch:"):
+            issue = "fetch:" + issue
+        n = r["tries"] + 1
+        stage = "failed" if n >= self.limits["attempts"] else "retry"
+        with self.db:
+            self.db.execute(
+                "UPDATE parts SET tries=?,stage=?,issue=?,at=?,retry=? WHERE id=?",
+                (n, stage, issue[:120], now(), now() + min(600, 10 * 2 ** min(n, 6)), r["id"]),
+            )
+
+    def downloaded(self, r, key):
+        with self.db:
+            self.db.execute(
+                "UPDATE parts SET key=?,hold=1,stage='downloaded',issue=NULL,at=?,retry=0 WHERE id=?",
+                (key, now(), r["id"]),
+            )
+        self.assemble(r["post"])
+
+    def assemble(self, post):
+        rows = self.db.execute(
+            "SELECT * FROM parts WHERE post=? AND stage!='oversize' ORDER BY slot", (post,)
+        ).fetchall()
+        if not rows or not self.current(rows[0]) or any(not r["key"] for r in rows):
+            return
+        if self.db.execute("SELECT 1 FROM posts WHERE id=?", (post,)).fetchone():
+            return
+        unique = {}
+        for r in rows:
+            doc = json.loads(r["doc"])
+            unique.setdefault(r["key"], {**doc["item"], "key": r["key"], "transfer": r["id"]})
+        self.s.add(
+            post,
+            r["source"],
+            doc["stamp"],
+            bool(r["history"]),
+            list(unique.values()),
+            doc["caption"],
+            doc["entities"],
+        )
+
+    def drop(self, key):
+        if not key or not KEY.fullmatch(key) or key in self.active:
+            return
+        if self.db.execute("SELECT 1 FROM parts WHERE key=? AND hold=1", (key,)).fetchone():
+            return
+        if self.db.execute(
+            """SELECT 1 FROM posts,json_each(posts.items) j WHERE json_extract(j.value,'$.key')=?
+            AND json_extract(j.value,'$.transfer') IS NULL""",
+            (key,),
+        ).fetchone():
+            return
+        (self.s.media / key).unlink(missing_ok=True)
+
+    def release(self, post, keep=()):
+        rows = self.db.execute(
+            "SELECT id,key FROM parts WHERE post=? AND hold=1 AND stage IN ('extracted','completed')",
+            (post,),
+        ).fetchall()
+        with self.db:
+            for r in rows:
+                if r["key"] not in keep:
+                    self.db.execute("UPDATE parts SET hold=0,at=? WHERE id=?", (now(), r["id"]))
+        for r in rows:
+            self.drop(r["key"])
+
+    def jobs(self):
+        if self.mode != "running":
+            return []
+        rows = self.db.execute(
+            """SELECT * FROM parts WHERE stage IN ('verified','downloaded','retry') AND key IS NOT NULL
+        AND COALESCE(issue,'') NOT LIKE 'fetch:%' AND retry<=? AND (?=0 OR hold=1 AND stage!='verified')
+            ORDER BY history DESC,CASE stage WHEN 'verified' THEN 0 ELSE 1 END,id LIMIT 150""",
+            (now(), int(bool(self.s.get("pc_status", {}).get("hub", {}).get("reason")))),
+        )
+        jobs = []
+        for r in rows:
+            if not self.current(r):
+                continue
+            jobs.append(
+                {k: r[k] for k in ("post", "id", "key", "size", "stage", "history", "hold")}
+                | {"item": json.loads(r["doc"])["item"]}
+            )
+        return plan(jobs, self.limits["batch"], self.limits)
+
+    def ack(self, data):
+        r = self.db.execute(
+            "SELECT * FROM parts WHERE id=? AND key=?", (data["id"], data["key"])
+        ).fetchone()
+        if not r or not self.current(r):
+            raise Conflict("Устаревшее вложение")
+        op = data["op"]
+        stage = r["stage"]
+        key = r["key"]
+        if op == "error" and stage in ("retry", "downloaded", "verified"):
+            self.failed(r, str(data["error"]))
+        elif op == "missing" and stage in (
+            "verified",
+            "downloaded",
+            "retry",
+            "extracted",
+            "completed",
+        ):
+            with self.db:
+                self.db.execute(
+                    "UPDATE parts SET stage='waiting',hold=0,retry=0,at=? WHERE id=?",
+                    (now(), r["id"]),
+                )
+        elif op == "verified" and stage in ("downloaded", "retry", "verified"):
+            with self.db:
+                self.db.execute(
+                    "UPDATE parts SET stage='verified',issue=NULL,hold=?,at=? WHERE id=?",
+                    (int(not r["history"]), now(), r["id"]),
+                )
+            if r["history"]:
+                self.drop(key)
+        elif op == "extracted" and stage in ("verified", "extracted", "completed"):
+            if stage != "verified":
+                return
+            if not r["history"]:
+                raw = base64.b64decode(data["preview"], validate=True)
+                if not (
+                    0 < len(raw) <= 2_500_000
+                    and (raw.startswith(b"RIFF") and raw[8:12] == b"WEBP" or raw[4:8] == b"ftyp")
+                ):
+                    raise Conflict("Некорректное превью")
+                used, free, _ = self.space()
+                if len(raw) + self.reserved > min(
+                    free - self.limits["server_reserve"], self.limits["vps"] - used
+                ):
+                    raise Conflict("Недостаточно места")
+                dest = self.preview / key
+                tmp = dest.with_suffix(".part")
+                tmp.write_bytes(raw)
+                tmp.replace(dest)
+            with self.db:
+                if not r["history"]:
+                    self.db.execute(
+                        "INSERT OR REPLACE INTO previews VALUES(?,?)", (key, now() + 7 * 86400)
+                    )
+                self.db.execute(
+                    "UPDATE parts SET stage='extracted',issue=NULL,at=? WHERE id=?",
+                    (now(), r["id"]),
+                )
+            if not r["history"]:
+                if not self.db.execute("SELECT 1 FROM posts WHERE id=?", (r["post"],)).fetchone():
+                    self.release(r["post"])
+                else:
+                    self.decision(r["post"])
+        elif op == "completed" and stage in ("completed", "extracted"):
+            with self.db:
+                self.db.execute(
+                    "UPDATE parts SET stage='completed',at=? WHERE id=?", (now(), r["id"])
+                )
+        else:
+            raise Conflict("Неподходящий этап")
+
+    def recover(self):
+        for r in self.db.execute("SELECT * FROM parts WHERE hold=1").fetchall():
+            if not (self.s.media / r["key"]).is_file():
+                with self.db:
+                    self.db.execute(
+                        "UPDATE parts SET hold=0,stage=CASE WHEN stage IN ('downloaded','retry') THEN 'waiting' ELSE stage END WHERE id=?",
+                        (r["id"],),
+                    )
+        for row in self.db.execute(
+            "SELECT DISTINCT post FROM parts WHERE post NOT IN (SELECT id FROM posts)"
+        ).fetchall():
+            self.assemble(row[0])
+
+    def clean(self):
+        if now() - self.last_clean < 600:
+            return
+        self.last_clean = now()
+        with self.db:
+            self.db.execute("""UPDATE parts SET stage='retired',hold=0 WHERE stage!='retired' AND
+                NOT EXISTS(SELECT 1 FROM settings s,json_each(s.value) j WHERE s.key=CASE parts.history WHEN 1 THEN 'training' ELSE 'sources' END AND j.key=parts.source AND j.value=parts.version)""")
+            for r in self.db.execute(
+                "SELECT key FROM previews WHERE expires<=?", (now(),)
+            ).fetchall():
+                (self.preview / r[0]).unlink(missing_ok=True)
+                self.db.execute("DELETE FROM previews WHERE key=?", (r[0],))
+        for folder in [self.s.media, self.preview]:
+            for path in folder.iterdir():
+                if path.is_file() and now() - path.stat().st_mtime > 86400:
+                    if path.suffix == ".part" and not self.active:
+                        path.unlink(missing_ok=True)
+                    elif folder == self.s.media and KEY.fullmatch(path.name):
+                        self.drop(path.name)
+
+    def status(self):
+        used, free, room = self.space()
+        issues = [
+            dict(x)
+            for x in self.db.execute("""SELECT id,post,slot,issue,stage,tries,size,at,retry FROM parts
+            WHERE stage IN ('retry','failed','oversize') ORDER BY at DESC LIMIT 100""")
+        ]
+        totals = [
+            dict(r)
+            for r in self.db.execute("""SELECT history,stage,source,json_extract(doc,'$.item.kind') kind,count(*) n,sum(size) bytes
+            FROM parts WHERE stage!='retired' GROUP BY history,stage,source,kind""")
+        ]
+        return {
+            "mode": self.mode,
+            "limits": self.limits,
+            "maxima": LIMITS,
+            "worker": self.s.get("worker", 0),
+            "online": now() - self.s.get("worker", 0) < 120,
+            "pc": self.s.get("pc_status"),
+            "issues": issues,
+            "rows": totals,
+            "used": used,
+            "free": free,
+            "room": room,
+            "warning": used >= 0.8 * self.limits["vps"],
+            "snapshot": self.s.get("history_done", False),
+            "server_speed": self.s.get("server_speed", 0),
+            "finished": self.history_settled(),
+            "limited": self.s.get("reader_retry_at", 0),
+            "measurement": self.s.get("measurement", {}),
+            "batch": self.s.get("last_batch"),
+            "active": self.s.get("active_download") if self.active else None,
+            "inventory": self.db.execute(
+                "SELECT count(DISTINCT post) FROM parts WHERE stage!='retired'"
+            ).fetchone()[0],
+            "unique": self.db.execute(
+                "SELECT count(DISTINCT key) FROM parts WHERE stage!='retired'"
+            ).fetchone()[0],
+            "labels": self.db.execute(
+                "SELECT count(*) FROM events WHERE kind IN ('review','telegram')"
+            ).fetchone()[0],
+            "overdue": self.db.execute(
+                "SELECT count(*) FROM parts WHERE stage='failed' AND at<?", (now() - 72 * 3600,)
+            ).fetchone()[0],
+            "sources": [
+                dict(r)
+                for r in self.db.execute(
+                    "SELECT source,history,count(DISTINCT post) posts, count(*) files,sum(size) bytes FROM parts WHERE stage!='retired' GROUP BY source,history"
+                )
+            ],
+        }
+
+    def decision(self, post):
+        """Hold only files selected for Resend until Telegram confirms receipt."""
+        offer = self.db.execute(
+            "SELECT state,items,payload FROM offers WHERE post=?", (post,)
+        ).fetchone()
+        if offer:
+            payload = json.loads(offer["payload"])
+            if offer["state"] in ("sent", "rejected", "revoked", "unsupported") or (
+                offer["state"] in ("pending", "approved", "publishing") and payload.get("file_ids")
+            ):
+                self.release(post)
+            else:
+                self.release(post, {i["key"] for i in json.loads(offer["items"])})
+            return
+        if (
+            self.s.get("mode") != "auto"
+            or self.db.execute(
+                "SELECT 1 FROM predictions WHERE post=? AND version=?", (post, self.s.get("model"))
+            ).fetchone()
+        ):
+            self.release(post)
+
+    def transfer(self, data):
+        if data["op"] == "pulse":
+            with self.db:
+                self.s.put("worker", now())
+            return {"mode": self.mode}
+        if data["op"] == "measurement":
+            work = self.evaluation()
+            if work and work["count"] == data["count"] and data["epoch"] == self.s.get("epoch", 0):
+                old = self.s.get("measurement", {})
+                with self.db:
+                    self.s.put(
+                        "measurement",
+                        {
+                            "count": data["count"],
+                            "calibrated": data["count"]
+                            if work["calibrate"]
+                            else old.get("calibrated", 0),
+                            "summary": data["summary"],
+                            "thresholds": data["thresholds"]
+                            if work["calibrate"]
+                            else old.get("thresholds", {}),
+                        },
+                    )
+            return {"ok": True}
+        if data["op"] != "poll":
+            self.ack(data)
+            return {"ok": True}
+        with self.db:
+            self.s.put("worker", now())
+            self.s.put("pc_status", data["status"])
+        done = []
+        cancelled = []
+        for pair in data.get("receipts", [])[:500]:
+            row = self.db.execute(
+                "SELECT * FROM parts WHERE id=? AND key=?", (pair[0], pair[1])
+            ).fetchone()
+            if not row:
+                continue
+            if not self.current(row):
+                cancelled.append(pair)
+                continue
+            if row["stage"] == "completed" or (
+                row["stage"] == "extracted"
+                and (
+                    row["history"]
+                    or self.db.execute(
+                        "SELECT 1 FROM parts WHERE post=? AND stage IN ('failed','oversize')",
+                        (row["post"],),
+                    ).fetchone()
+                    or self.db.execute(
+                        "SELECT 1 FROM predictions WHERE post=?", (row["post"],)
+                    ).fetchone()
+                )
+            ):
+                done.append(pair)
+        return {
+            "mode": self.mode,
+            "jobs": self.jobs(),
+            "limits": self.limits,
+            "done": done,
+            "cancelled": cancelled,
+            "request": self.s.get("train_request", 0),
+        }
+
+    def evaluation(self):
+        if self.mode != "running":
+            return None
+        count = self.db.execute(
+            """SELECT count(*) FROM events WHERE kind IN ('review','telegram')"""
+        ).fetchone()[0]
+        last = self.s.get("measurement", {})
+        comp = self.limits["compare_every"]
+        cal = self.limits["calibrate_every"]
+        compare = count // comp > last.get("count", 0) // comp
+        tune = count // cal > last.get("calibrated", 0) // cal
+        if not compare and not tune:
+            return None
+        if self.db.execute(
+            "SELECT 1 FROM posts WHERE round=? AND review IS NOT NULL", (self.s.get("round", 1),)
+        ).fetchone():
+            return None
+        return {
+            "count": count,
+            "calibrate": tune,
+            "scores": self.s.metrics(),
+            "threshold": self.s.get("threshold", 70),
+        }
+
+    def audit(self):
+        if self.s.get("mode") != "auto":
+            return
+        import hashlib
+
+        version = self.s.get("model")
+        cut = self.s.get("threshold", 70)
+        with self.db:
+            for r in self.db.execute(
+                """SELECT p.id,m.scores FROM posts p JOIN predictions m ON p.id=m.post
+                 WHERE p.history=0 AND p.invalid=0 AND p.review IS NULL AND m.version=?
+                 AND NOT EXISTS(SELECT 1 FROM offers WHERE post=p.id)
+                 AND NOT EXISTS(SELECT 1 FROM settings WHERE key='audit:'||p.id)""",
+                (version,),
+            ).fetchall():
+                score = max(json.loads(r[1])) * 100
+                rate = self.limits["audit_border" if score >= cut - 10 else "audit_low"]
+                chosen = (
+                    int(hashlib.sha256((r[0] + version).encode()).hexdigest()[:8], 16) % 100 < rate
+                )
+                self.s.put("audit:" + r[0], chosen)

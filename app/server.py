@@ -68,6 +68,9 @@ def make_app(root, cfg):
     validate(cfg)
     db = Store(root, [cfg.get(k) for k in ("owner", "review", "target")])
     sql = db.db
+    db.flow.recover()
+    if not cfg.get("collection_allowed", cfg.get("processing_enabled")):
+        db.flow.control("paused", {})
     connection = TelegramConnection(db, cfg)
     default_day = (
         datetime.fromtimestamp(cfg["history_since"], MOSCOW).date().isoformat()
@@ -126,9 +129,39 @@ def make_app(root, cfg):
 
     async def media(req):
         key = req.match_info["key"]
-        if not KEY.fullmatch(key) or not (db.media / key).is_file():
+        if not KEY.fullmatch(key):
+            raise web.HTTPNotFound()
+        if (
+            not req.path.startswith("/api/worker/")
+            and sql.execute("SELECT 1 FROM parts WHERE key=?", (key,)).fetchone()
+        ):
+            path = db.flow.preview / key
+            if not path.is_file():
+                with sql:
+                    sql.execute(
+                        """UPDATE parts SET stage='waiting',retry=0,tries=0 WHERE id=(SELECT id FROM parts
+                       WHERE key=? AND history=0 AND stage IN ('completed','extracted') LIMIT 1)""",
+                        (key,),
+                    )
+                raise web.HTTPNotFound()
+            with path.open("rb") as f:
+                mime = "image/webp" if f.read(4) == b"RIFF" else "video/mp4"
+            return web.FileResponse(path, headers={"Content-Type": mime})
+        if not (db.media / key).is_file():
             raise web.HTTPNotFound()
         return web.FileResponse(db.media / key)
+
+    async def pipeline(req):
+        if req.method == "POST":
+            data = await req.json()
+            if req.path.startswith("/api/worker/"):
+                return web.json_response(db.flow.transfer(data))
+            if data["op"] in ("inventory", "running") and not cfg.get(
+                "collection_allowed", cfg.get("processing_enabled")
+            ):
+                raise Conflict("Сбор закрыт в конфигурации сервера")
+            db.flow.control(data["op"], data)
+        return web.json_response(db.flow.status())
 
     async def state(req):
         models = [
@@ -139,8 +172,15 @@ def make_app(root, cfg):
         pending = sql.execute("""SELECT id FROM posts WHERE history=0 AND invalid=0 AND review IS NULL
             AND NOT EXISTS(SELECT 1 FROM offers WHERE post=posts.id) ORDER BY stamp,id""")
         post = (
-            next((r for r in pending if db.ready(r[0])), None)
-            if panel or not cfg.get("processing_enabled")
+            next(
+                (
+                    r
+                    for r in pending
+                    if db.ready(r[0]) and (db.get("mode") != "auto" or db.get("audit:" + r[0]))
+                ),
+                None,
+            )
+            if panel or not cfg.get("collection_allowed", cfg.get("processing_enabled"))
             else None
         )
         current = None
@@ -239,7 +279,9 @@ def make_app(root, cfg):
         elif name == "review":
             if data["round"] != db.get("round", 1):
                 raise Conflict("Раунд закрыт")
-            if (cfg.get("processing_enabled") and not db.get("panel")) or not db.ready(data["id"]):
+            if (
+                cfg.get("collection_allowed", cfg.get("processing_enabled")) and not db.get("panel")
+            ) or not db.ready(data["id"]):
                 raise Conflict("Ожидаем прогнозы моделей")
             db.review(data["id"], data["revision"], data["votes"], data["groups"])
         elif name == "close":
@@ -330,6 +372,9 @@ def make_app(root, cfg):
             batch = db.batch(*opts, auto=True)
             if batch["rows"]:
                 db.release(*opts, batch["tag"], auto=True)
+            db.flow.audit()
+        for pred in data.get("predictions", []):
+            db.flow.decision(pred["post"])
         offset = int(data.get("after", 0))
         posts = []
         for row in sql.execute(
@@ -359,6 +404,11 @@ def make_app(root, cfg):
                 "round": db.get("round", 1),
                 "model": db.get("model"),
                 "epoch": db.get("epoch", 0),
+                "pipeline": db.flow.mode,
+                "history_settled": db.flow.history_settled(),
+                "evaluation": db.flow.evaluation() if not data.get("predictions") else None,
+                "limits": db.flow.limits,
+                "train_request": db.get("train_request", 0),
                 "history_done": db.get("history_done", False),
                 "panel": db.get("panel", []),
                 "invalid": [x[0] for x in sql.execute("SELECT id FROM posts WHERE invalid=1")],
@@ -387,6 +437,9 @@ def make_app(root, cfg):
     app.router.add_get("/api/avatar/{peer}/{photo}", avatar)
     app.router.add_get("/api/media/{key}", media)
     app.router.add_get("/api/worker/media/{key}", media)
+    app.router.add_get("/api/pipeline", pipeline)
+    app.router.add_post("/api/pipeline", pipeline)
+    app.router.add_post("/api/worker/transfer", pipeline)
     app.router.add_post("/api/worker/sync", sync)
     app.router.add_post("/api/{name}", action)
     return app

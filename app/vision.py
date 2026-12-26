@@ -110,7 +110,12 @@ def cpu_encoder(name, path):
             y = (im.height - 224) // 2
             a = np.asarray(im.crop((x, y, x + 224, y + 224)), dtype="float32") / 255
             batch.append(((a - mean) / std).transpose(2, 0, 1))
-        v = session.run(None, {"pixel_values": np.array(batch, dtype="float32")})[0]
+        x = np.array(batch, dtype="float32")
+        # Quantized exports may declare a fixed batch of one.
+        if session.get_inputs()[0].shape[0] == 1 and len(x) > 1:
+            v = np.concatenate([session.run(None, {"pixel_values": frame[None]})[0] for frame in x])
+        else:
+            v = session.run(None, {"pixel_values": x})[0]
         return v[:, 0] if v.ndim == 3 else v
 
     return encode
@@ -119,7 +124,7 @@ def cpu_encoder(name, path):
 def torch_encoder(name, path, device):
     import torch
 
-    torch.set_num_threads(4)
+    torch.set_num_threads(2 if device == "cuda" else 4)
     if name.startswith("motion"):
         from torchvision.models import video
 
@@ -166,14 +171,14 @@ def torch_encoder(name, path, device):
 
         return encode
     if name == "audio-gpu":
-        from transformers import ClapModel, ClapProcessor
+        from transformers import ClapFeatureExtractor, ClapModel
 
         model = (
-            ClapModel.from_pretrained(path, local_files_only=True, use_safetensors=True)
+            ClapModel.from_pretrained(path, local_files_only=True, weights_only=True)
             .eval()
             .to(device)
         )
-        processor = ClapProcessor.from_pretrained(path, local_files_only=True)
+        processor = ClapFeatureExtractor.from_pretrained(path, local_files_only=True)
 
         def encode(file, kind, check):
             seconds, has_audio = duration(file)
@@ -185,7 +190,7 @@ def torch_encoder(name, path, device):
                 ["-vn", "-ac", "1", "-ar", "48000", "-t", "10", "-f", "f32le"],
             )
             inputs = processor(
-                audio=np.frombuffer(raw, dtype="<f4"), sampling_rate=48000, return_tensors="pt"
+                np.frombuffer(raw, dtype="<f4"), sampling_rate=48000, return_tensors="pt"
             ).to(device)
             y = model.get_audio_features(**inputs)
             return getattr(y, "pooler_output", y)[0].cpu().numpy()

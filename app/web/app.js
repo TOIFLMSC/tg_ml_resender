@@ -13,7 +13,7 @@ async function request(path,data){
  if(!r.ok)throw Error(r.status===401?'Проверьте ключ доступа':r.status===409?await r.text():'Запрос не выполнен. Повторите попытку.')
  return r.json()
 }
-function action(id,fn){$(id).onclick=async()=>{let b=$(id);if(b.disabled)return;b.disabled=true;notice('');try{await fn()}catch(e){notice(e.message)}finally{b.disabled=false;if(id==='apply')showSources();if(id==='release')b.disabled=!tag}}}
+function action(id,fn){$(id).onclick=async()=>{let b=$(id);if(b.disabled)return;b.disabled=true;notice('');try{await fn()}catch(e){notice(e.message)}finally{b.disabled=false;if(lastFlow&&["scan","runFlow","pauseFlow","trainNow"].includes(id))renderFlow(lastFlow);if(id==='apply')showSources();if(id==='release')b.disabled=!tag}}}
 const inFolder=(n,i)=>n===folderNames.length-2?catalog[i][4]:n===0|| (n===folderNames.length?selected.has(i):n===folderNames.length-1?!catalog[i][2].length:catalog[i][2].includes(n))
 const members=n=>catalog.map((r,i)=>i).filter(i=>inFolder(n,i))
 function buildFolders(){ $("folders").innerHTML=folderNames.map((name,n)=>`<div class="folder">${n?'<label><input type="checkbox" aria-label="Все каналы папки «'+safe(name)+'»" data-check="'+n+'"></label>':''}<button data-folder="${n}">${safe(name)}<span></span></button></div>`).join('') }
@@ -269,7 +269,8 @@ async function media(item,container,zoom=false){
  if(!r.ok)throw Error()
  const data=await r.blob()
  if(gen!==generation||!container.isConnected)return
- const url=URL.createObjectURL(data.slice(0,data.size,video?'video/mp4':item.kind==='animation'?'image/gif':'image/jpeg'))
+ const type=['image/webp','video/mp4','image/gif','image/jpeg'].includes(data.type)?data.type:video?'video/mp4':item.kind==='animation'?'image/gif':'image/jpeg'
+ const url=URL.createObjectURL(data.slice(0,data.size,type))
  urls.push(url);element.src=url
  element.onerror=()=>{label.textContent='Не удалось открыть файл';element.replaceWith(label)}
  if(zoom&&!video){const b=document.createElement('button');b.className='expand';b.append(element);b.onclick=()=>{$('large').replaceChildren(element.cloneNode());$('zoom').showModal()};label.replaceWith(b)}
@@ -333,7 +334,7 @@ action('release',async()=>{
  if(!tag||!confirm('Отправить отобранные посты в канал проверки?'))return
  const b=await request('release',{...params(),tag});invalidate();await load('В очереди на проверку · '+b.count)
 })
-const labels={queued:'В очереди',sending:'Отправляем на проверку',pending:'Ждёт решения',approved:'Одобрено',publishing:'Публикуем',sent:'Опубликовано',uncertain:'Проверить доставку вручную',revoked:'Снято с проверки',rejected:'Отклонено'}
+const labels={queued:'В очереди',sending:'Отправляем на проверку',pending:'Ждёт решения',approved:'Одобрено',publishing:'Публикуем',sent:'Опубликовано',unsupported:'Превышен лимит отправки ботом',uncertain:'Проверить доставку вручную',revoked:'Снято с проверки',rejected:'Отклонено'}
 function stream(){
  const starts=new Set(state.training.map(id=>state.training_dates[id]||state.default_day))
  const first=[...starts][0]
@@ -352,6 +353,76 @@ action('settings',async()=>{
  await request('settings',{model:$('model').value,mode:$('mode').value,threshold:+$('autoThreshold').value,footer_only:$('only').checked})
  await load('Настройки сохранены')
 })
+const fmt=n=>Number(n).toLocaleString('ru')
+const bytes=n=>n>=1e9?(n/1e9).toFixed(2)+' ГБ':n>=1e6?(n/1e6).toFixed(1)+' МБ':fmt(Math.ceil(n/1000))+' КБ'
+const line=(a,b,c='')=>'<div class="line"><b>'+safe(a)+'</b><span>'+safe(b)+'</span><small>'+safe(c)+'</small></div>'
+const flowFields={target:'Ориентир, постов',maximum:'Максимум постов',batch:'Батч, ГБ',file:'Файл, ГБ',vps:'Буфер VPS, ГБ',pc:'Буфер ПК, ГБ',uploads:'Передач на ПК',attempts:'Попыток',telegram_mbps:'Telegram, МБ/с',pc_mbps:'Передача на ПК, МБ/с',fit_every:'Обучение каждые N оценок',compare_every:'Сравнение каждые N оценок',calibrate_every:'Калибровка каждые N оценок',audit_border:'Сверка около порога, %',audit_low:'Сверка ниже порога, %'}
+const scale=k=>['batch','file','vps','pc'].includes(k)?1e9:1
+function updateHTML(id,value){if($(id)._render!==value){$(id).innerHTML=value;$(id)._render=value}}
+function renderFlow(f){
+ const {pc,online,limits:l,rows}=f
+ const count=(key,test=()=>true)=>rows.filter(test).reduce((a,x)=>a+x[key],0)
+ const n=count('n'),stages=(...list)=>count('n',r=>list.includes(r.stage))
+ const done=stages('completed'),waiting=stages('waiting')
+ const channels=new Map(state.catalog.channels.map(x=>[x.id,x.name]))
+ const paused=f.mode==='paused',busy=f.mode==='running'
+ $('runState').textContent=paused?'Сбор приостановлен':busy?'Сбор включён':'Инвентаризация'
+ $('runReason').textContent=f.warning?'Буфер VPS заполнен на 80% или больше':!online?'ПК не подключён. Вычисления ждут подключения.':pc?.phase||'ПК подключён'
+ if(online&&pc?.hub?.reason)$('runReason').textContent=pc.hub.reason
+ $('scan').disabled=f.mode==='inventory'||busy
+ $('runFlow').disabled=busy
+ $('runFlow').textContent=n?'Продолжить сбор':'Начать сбор'
+ $('pauseFlow').disabled=paused
+ if(f.limited>Date.now()/1000)$('runReason').textContent='Telegram запросил паузу до '+new Date(f.limited*1000).toLocaleTimeString('ru')
+ else if(busy&&!f.room)$('runReason').textContent='Ждём свободного места в буфере VPS'
+ $('trainNow').disabled=!busy||!online||!done
+ $('flowProgress').max=Math.max(1,n);$('flowProgress').value=done
+ $('flowInfo').textContent=n?fmt(f.inventory)+' постов · '+fmt(n)+' вложений · '+bytes(count('bytes'))+' по данным Telegram. '+(f.snapshot?'История просмотрена.':'Инвентаризация может быть неполной.'):'Инвентаризация считает публикации и размер вложений без загрузки оригиналов.'
+ const batch=f.batch
+ updateHTML('steps',line('Готово',fmt(done)+' из '+fmt(n),f.active?'Вложение '+f.active.slot+' из '+f.active.total:'')+
+ line('В очереди',fmt(waiting),'На VPS · '+fmt(stages('downloaded')))+
+ line('Проверено на ПК',fmt(stages('verified','extracted','completed')),'Признаки готовы · '+fmt(stages('extracted','completed')))+
+ line('Скорость последней загрузки',f.server_speed?bytes(f.server_speed)+'/с':'Пока нет',pc?.speed?'На ПК · '+bytes(pc.speed)+'/с':'')+
+ line('Последний батч',batch?batch.posts+' постов · '+batch.files+' файлов':'Пока нет',batch?bytes(batch.size):''))
+ const disk=(name,used,cap,free,reserve)=>'<div class="line"><b>'+name+'</b><span>'+bytes(used)+' из '+bytes(cap)+'<meter aria-label="'+name+'" max="'+cap+'" value="'+used+'" high="'+cap*.8+'" optimum="0"></meter></span><small>Свободно '+bytes(free)+' · резерв '+bytes(reserve)+'</small></div>'
+ updateHTML('disks',disk('VPS',f.used,l.vps,f.free,l.server_reserve)+(pc&&online?disk('ПК',pc.used,l.pc,pc.free,l.pc_reserve):line('ПК','Нет свежих данных','Лимит '+bytes(l.pc))))
+ $('problemsTitle').textContent='Проблемные вложения · '+stages('failed','retry','oversize')
+ $('retryAll').hidden=!f.issues.some(x=>x.stage!=='oversize')
+ updateHTML('problems',(f.overdue?line('Более 72 часов',f.overdue,'Нужно ваше решение'):'')+
+ f.issues.map(r=>'<div class="line"><b>'+safe(r.post)+' · № '+r.slot+'</b><span>'+safe(r.issue)+' · '+bytes(r.size)+'</span>'+(r.stage==='oversize'?'<small>Отложено</small>':'<button data-retry="'+r.id+'">Повторить · '+r.tries+' из '+l.attempts+'</button>')+'</div>').join('')+
+ (f.issues.length?'':'<p class="dim">Ошибок нет</p>'))
+ if(!$('fields').children.length)$('fields').innerHTML=Object.entries(flowFields).map(([k,title])=>'<label>'+title+'<input name="'+k+'" type="number" required min="'+(scale(k)>1?0.01:1)+'" step="'+(scale(k)>1?0.01:1)+'" max="'+f.maxima[k]/scale(k)+'" value="'+l[k]/scale(k)+'"></label>').join('')
+ updateHTML('composition',[1,0].map(h=>line(h?'Обучение':'Новые посты',fmt(count('n',r=>r.history===h))+' вложений',bytes(count('bytes',r=>r.history===h)))).join('')+
+ line('Уникальных файлов',fmt(f.unique),'Оценок · '+fmt(f.labels))+
+ line('Фото · Видео · GIF',['photo','video','animation'].map(k=>fmt(count('n',r=>r.kind===k))).join(' · ')))
+ updateHTML('byChannel',f.sources.map(r=>line(channels.get(r.source)||r.source,(r.history?'Обучение':'Новые посты')+' · '+r.posts+' постов',r.files+' вложений · '+bytes(r.bytes))).join('')||'<p class="dim">Сначала запустите инвентаризацию.</p>')
+ updateHTML('coverage',pc?line('ML Hub',pc.hub?.reason||'Допуск подтверждён',pc.recipes.length+' конфигураций')+Object.entries(pc.models).map(([k,v])=>line(k,fmt(v)+' векторов','Сохранены на ПК')).join(''):'Нет данных от ПК')
+ updateHTML('fitInfo',pc?pc.versions.map(v=>line(v.version,v.history+' постов',v.labels+' оценок')).join(''):'')
+ const report=f.measurement||{}
+ updateHTML('recommend',Object.entries(report.summary||{}).map(([name,r])=>line(name,'Совпало '+r.hits+' из '+r.positive+' положительных оценок',report.thresholds?.[name]!==undefined?'Рекомендуемый порог F2 · '+report.thresholds[name]:'Отобрано · '+r.selected)).join('')||'<p class="dim">Сравнение после '+l.compare_every+' решений, рекомендация порога после '+l.calibrate_every+'. Учитываются слепые оценки из завершённых раундов.</p>')
+ $('checkpoint').textContent=pc?.backup?'Копия базы на ПК · '+new Date(pc.backup*1000).toLocaleString('ru'):'Локальной копии пока нет'
+}
+let flowId=0,lastFlow=null
+async function readFlow(data){
+ const ticket=++flowId
+ const f=await request('pipeline',data)
+ if(ticket===flowId)renderFlow(lastFlow=f)
+}
+function refreshFlow(){
+ if(state&&!document.hidden&&['#dataset','#collection'].includes(location.hash))readFlow().catch(e=>notice(e.message))
+}
+setInterval(refreshFlow,5000)
+action('scan',()=>readFlow({op:'inventory'}))
+action('runFlow',async()=>{if(confirm('Скачивать медиа из выбранных каналов и обрабатывать на ПК через ML Hub?'))await readFlow({op:'running'})})
+action('pauseFlow',()=>readFlow({op:'paused'}))
+action('retryAll',()=>readFlow({op:'retry',id:0}))
+action('trainNow',async()=>{await readFlow({op:'retrain'});$('status').textContent='Запрос передан в очередь ПК'})
+$('problems').onclick=e=>{if(e.target.dataset.retry)readFlow({op:'retry',id:+e.target.dataset.retry}).catch(e=>notice(e.message))}
+$('limitForm').onsubmit=async e=>{
+ e.preventDefault()
+ const values=Object.fromEntries([...new FormData(e.target)].map(([k,v])=>[k,Math.round(Number(v)*scale(k))]))
+ try{await readFlow({op:'limits',values});$('limitsBox').open=false;notice('');$('status').textContent='Лимиты сохранены'}catch(err){notice(err.message)}
+}
 function view(){
  if(!state)return
  const id=location.hash.slice(1)
@@ -359,9 +430,11 @@ function view(){
   if(!$('undo').disabled&&!confirm('Перейти без сохранения выбора?')){history.replaceState(null,'',training?'#training':'#sources');return}
   initSources()
  }
- const name=['sources','round','quality','batch','review','stream'].includes(id)?id:'sources'
+ const name=['sources','round','quality','batch','review','stream','collection','dataset'].includes(id)?id:'sources'
  document.querySelectorAll('section').forEach(s=>s.hidden=s.id!==name)
- document.querySelectorAll('nav a').forEach(a=>{if(a.hash==='#'+name)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')})
+ document.querySelectorAll('nav a').forEach(a=>{if(a.hash==='#'+(['collection','dataset'].includes(name)?'stream':name))a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')})
+ document.querySelectorAll('.flowTabs a').forEach(a=>a.hash==='#'+name?a.setAttribute('aria-current','page'):a.removeAttribute('aria-current'))
+ refreshFlow()
  clearMedia();invalidate();if(name==='round')round();notice('');$('status').textContent='';scrollTo(0,0)
 }
 async function load(msg=''){

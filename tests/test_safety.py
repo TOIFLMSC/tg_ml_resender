@@ -111,7 +111,7 @@ async def test_large_file_skip_and_resume(tmp_path):
     )
     reader = Reader.__new__(Reader)
     reader.client = NS(get_messages=AsyncMock(return_value=[m]))
-    reader.cfg = {"history_since": 1}
+    reader.cfg = {"history_since": 1, "max_bytes": 200_000_000}
     reader.s = s
     reader.allowed = {"-100"}
     s.training(["-100"], 0, reader.allowed)

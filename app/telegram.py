@@ -338,59 +338,142 @@ class Reader:
 
     async def ingest(self, source, part, history, version=None):
         s = self.s
-        items = []
         if len(part) > 10:
             raise MediaSkipped("Album too large")
-        for m in part:
-            if not kind(m) and len(part) > 1:
+        if not all(kind(m) for m in part):
+            if len(part) > 1:
                 raise MediaSkipped("Unsupported album item")
-            if kind(m) and (m.file.size or 0) > self.cfg.get("max_bytes", 200_000_000):
-                raise MediaSkipped("Item exceeds quota")
-        for i, m in enumerate(part):
-            k = kind(m)
-            if not k:
-                return
-            size = m.file.size or 0
-            if shutil.disk_usage(s.media).free < size + self.cfg.get(
-                "reserve_bytes", 8_000_000_000
-            ):
-                raise OSError("Disk reserve")
-            tmp = s.media / "incoming.part"
-            try:
-                if not await m.download_media(file=str(tmp)):
-                    raise OSError("Download")
-                if tmp.stat().st_size == 0:
-                    raise OSError("Empty file")
-                key = await asyncio.to_thread(digest, tmp)
-                tmp.replace(s.media / key)
-                if not any(x["key"] == key for x in items):
-                    items.append(
-                        {
-                            "key": key,
-                            "kind": k,
-                            "pos": i + 1,
-                            "origin": [a.id for a in part],
-                            "fingerprint": fingerprint(part),
-                            "bytes": (s.media / key).stat().st_size,
-                            "mime": m.file.mime_type or "application/octet-stream",
-                        }
-                    )
-            finally:
-                tmp.unlink(missing_ok=True)
+            return
         if history and s.get("training", {}).get(source) != version:
             return
-        if not history and source not in s.get("sources", {}):
-            return
+        if not history:
+            version = s.get("sources", {}).get(source)
+            if version is None:
+                return
+        if any(
+            (m.file.size or 0) > self.cfg.get("max_bytes", 2_000_000_000) for m in part
+        ) and self.cfg.get("max_bytes"):
+            raise MediaSkipped("Configured legacy limit")
         caption = next((m for m in part if m.message), part[0])
-        s.add(
-            (f"history:{version}:" if history else "") + f"{source}:{part[0].id}",
-            source,
-            int(part[0].date.timestamp()),
-            history,
-            items,
-            caption.message or "",
-            entities(caption),
-        )
+        post = (f"history:{version}:" if history else "") + f"{source}:{part[0].id}"
+        doc = {
+            "stamp": int(part[0].date.timestamp()),
+            "caption": caption.message or "",
+            "entities": entities(caption),
+        }
+        items = [
+            {
+                "kind": kind(m),
+                "pos": i + 1,
+                "origin": [a.id for a in part],
+                "fingerprint": fingerprint(part),
+                "bytes": m.file.size or 0,
+                "mime": m.file.mime_type or "application/octet-stream",
+            }
+            for i, m in enumerate(part)
+        ]
+        with s.db:
+            s.flow.register(post, source, version, history, doc, items)
+
+    @cached_property
+    def download_lock(self):
+        return asyncio.Lock()
+
+    async def materialize(self, source, item, expected=None, part=None):
+        async with self.download_lock:
+            flow = self.s.flow
+            size = item["bytes"]
+            if size <= 0 or size > flow.limits["file"]:
+                raise ValueError("File limit")
+            if size > flow.space()[2]:
+                raise BufferError("Buffer full")
+            if source not in self.allowed:
+                raise ValueError("Channel inaccessible")
+            if part is None:
+                part = await self.client.get_messages(int(source), ids=item["origin"])
+            if (
+                not part
+                or not all(m and not getattr(m, "noforwards", False) for m in part)
+                or fingerprint(part) != item["fingerprint"]
+            ):
+                raise ValueError("Source changed")
+            m = part[item["pos"] - 1]
+            tmp = self.s.media / "incoming.part"
+            start = time.monotonic()
+            marker = expected or "fetch"
+            flow.active.add(marker)
+            flow.reserved = size
+
+            async def progress(done, total):
+                flow.reserved = max(0, size - done)
+                if done > size:
+                    raise ValueError("Declared size exceeded")
+                if shutil.disk_usage(tmp.parent).free < flow.limits["server_reserve"]:
+                    raise BufferError("Reserve")
+                if not expected and flow.mode != "running":
+                    raise BufferError("Paused")
+                await asyncio.sleep(
+                    max(0, done / (flow.limits["telegram_mbps"] * 1e6) - (time.monotonic() - start))
+                )
+
+            try:
+                if (
+                    not await m.download_media(file=str(tmp), progress_callback=progress)
+                    or tmp.stat().st_size != size
+                ):
+                    raise OSError("Incomplete file")
+                key = await asyncio.to_thread(digest, tmp)
+                if expected and key != expected:
+                    raise ValueError("Hash mismatch")
+                tmp.replace(self.s.media / key)
+                with self.s.db:
+                    self.s.put("server_speed", int(size / max(0.01, time.monotonic() - start)))
+                return key
+            finally:
+                flow.active.discard(marker)
+                flow.reserved = 0
+                tmp.unlink(missing_ok=True)
+
+    async def drain(self):
+        flow = self.s.flow
+        rows = flow.batch()
+        if not rows:
+            return
+        with self.s.db:
+            self.s.put(
+                "last_batch",
+                {
+                    "posts": len({r["post"] for r in rows}),
+                    "files": len(rows),
+                    "size": sum(r["size"] for r in rows),
+                },
+            )
+        part = None
+        current = None
+        for r in rows:
+            if flow.mode != "running":
+                break
+            if not flow.current(r):
+                continue
+            item = json.loads(r["doc"])["item"]
+            try:
+                if r["post"] != current:
+                    part = await self.client.get_messages(int(r["source"]), ids=item["origin"])
+                    current = r["post"]
+                with self.s.db:
+                    self.s.put(
+                        "active_download",
+                        {"post": r["post"], "slot": r["slot"], "total": len(item["origin"])},
+                    )
+                key = await self.materialize(r["source"], item, r["key"], part)
+                if flow.current(r):
+                    flow.downloaded(r, key)
+            except BufferError:
+                break
+            except (FloodWaitError, UnauthorizedError, AuthKeyError):
+                raise
+            except (RPCError, OSError, ValueError, IndexError) as exc:
+                flow.failed(r, type(exc).__name__)
 
     async def verify(self, post):
         source = int(post["source"])
@@ -417,7 +500,8 @@ class Reader:
                         self.ready = False
                     if not self.ready or time.time() - self.s.get("catalog_time", 0) > 600:
                         await self.refresh()
-                    if self.cfg.get("processing_enabled"):
+                    self.s.flow.clean()
+                    if self.s.flow.mode in ("inventory", "running"):
                         sources = [
                             *((src, True) for src in self.s.get("training", {})),
                             *((src, False) for src in self.s.get("sources", {})),
@@ -442,6 +526,8 @@ class Reader:
                             else:
                                 with self.s.db:
                                     self.s.put("issue:" + src, None)
+                        if self.s.flow.mode == "running":
+                            await self.drain()
                     with self.s.db:
                         self.s.put("reader", "online")
                 except (UnauthorizedError, AuthKeyError, AccountMismatch):
@@ -562,15 +648,37 @@ class Publisher:
         overflow = utf16_len(text) > 1024
         mark = None if final else keyboard(oid)
 
-        def archive(step, msgs):
+        def archive(step, msgs, group=None):
+            if group and not final and len(msgs) == len(group):
+                for item, message in zip(group, msgs, strict=True):
+                    media = getattr(message, item["kind"], None)
+                    if item["kind"] == "photo" and media:
+                        media = media[-1]
+                    if getattr(media, "file_id", None):
+                        payload.setdefault("file_ids", {})[item["key"]] = media.file_id
             log[step] = [m.message_id for m in msgs]
             with self.s.db:
-                self.s.db.execute("UPDATE offers SET log=? WHERE id=?", (dump(log), oid))
+                self.s.db.execute(
+                    "UPDATE offers SET log=?,payload=? WHERE id=?", (dump(log), dump(payload), oid)
+                )
 
+        ids = payload.get("file_ids", {}) if final else {}
         for item in items:
+            if item["key"] in ids:
+                continue
             size = item["bytes"]
             if size > (10 if item["kind"] == "photo" else 50) * 1024 * 1024:
+                if not final:
+                    with self.s.db:
+                        self.s.db.execute(
+                            "UPDATE offers SET state='unsupported',error='Telegram file limit' WHERE id=? AND state='sending'",
+                            (oid,),
+                        )
+                    self.s.flow.decision(row["post"])
+                    return
                 raise ValueError("Telegram file limit")
+            if item.get("transfer") and not (self.s.media / item["key"]).is_file():
+                await self.reader.restore_item(post, item)
         parts = []
         for k, seq in groupby(items, lambda x: x["kind"] == "animation"):
             group = list(seq)
@@ -589,6 +697,8 @@ class Publisher:
             check_active()
 
             def media(x):
+                if x["key"] in ids:
+                    return ids[x["key"]]
                 suffix = {
                     "photo": ".jpg",
                     "video": ".mp4",
@@ -613,7 +723,13 @@ class Publisher:
                 ]
                 msgs = await self.bot.send_media_group(chat, media=objs)
                 last = msgs[-1]
-            archive(row["state"] + str(i), msgs)
+            archive(row["state"] + str(i), msgs, group)
+        if (
+            not final
+            and any(item.get("transfer") for item in items)
+            and any(item["key"] not in payload.get("file_ids", {}) for item in items)
+        ):
+            raise ValueError("Missing Telegram media receipt")
         if overflow or (not final and not single):
             check_active()
             last = await self.bot.send_message(
@@ -634,6 +750,11 @@ class Publisher:
                     row["state"],
                 ),
             )
+
+        self.s.flow.decision(row["post"])
+        for item in items:
+            if item.get("transfer"):
+                self.s.flow.drop(item["key"])
 
     async def run(self):
         task = asyncio.create_task(self.poll())

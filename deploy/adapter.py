@@ -1,4 +1,4 @@
-"""Trusted Pull CD adapter. Original media stay in the append-only spool."""
+"""Snapshot durable metadata and legacy media. Managed files can be fetched again."""
 
 import hashlib
 import os
@@ -9,6 +9,36 @@ from contextlib import closing
 from pathlib import Path
 
 DB = "app.sqlite3"
+
+
+def required(db):
+    managed = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='parts'"
+    ).fetchone()
+    for post, source, items in db.execute("SELECT id,source,items FROM posts WHERE invalid=0"):
+        import json
+
+        for item in json.loads(items):
+            key = item["key"]
+            if (
+                not isinstance(key, str)
+                or len(key) != 64
+                or any(c not in "0123456789abcdef" for c in key)
+            ):
+                raise ValueError("Invalid key")
+            if (
+                managed
+                and item.get("transfer")
+                and item.get("origin")
+                and item.get("pos")
+                and item.get("fingerprint")
+                and db.execute(
+                    "SELECT 1 FROM parts WHERE id=? AND post=? AND source=? AND key=? AND slot=?",
+                    (item["transfer"], post, source, key, item["pos"]),
+                ).fetchone()
+            ):
+                continue
+            yield (key,)
 
 
 def verify(folder):
@@ -31,9 +61,7 @@ def verify(folder):
             "SELECT 1 FROM offers WHERE state IN ('approved','publishing','sent') AND vote IS NOT 1"
         ).fetchone():
             raise ValueError("Missing owner approval")
-        for (key,) in db.execute(
-            "SELECT DISTINCT json_extract(j.value,'$.key') FROM posts,json_each(posts.items) j WHERE invalid=0"
-        ):
+        for (key,) in required(db):
             if (
                 not isinstance(key, str)
                 or len(key) != 64
@@ -57,9 +85,7 @@ def snapshot(src, dest):
     with closing(sqlite3.connect(src / DB)) as db:
         if db.execute("PRAGMA user_version").fetchone()[0]:
             (dest / "media").mkdir(exist_ok=True)
-            for (key,) in db.execute(
-                "SELECT DISTINCT json_extract(j.value,'$.key') FROM posts,json_each(posts.items) j WHERE invalid=0"
-            ):
+            for (key,) in required(db):
                 if len(key) != 64 or any(c not in "0123456789abcdef" for c in key):
                     raise ValueError("Invalid key")
                 shutil.copyfile(src / "media" / key, dest / "media" / key)

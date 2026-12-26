@@ -12,7 +12,7 @@
 <div class="tools"><input type="search" placeholder="Название или @username" aria-label="Поиск каналов" autocomplete="off" id="query"><span class="dim" id="found" role="status"></span></div>
 <div id="catalog" aria-label="Список каналов" role="group"></div>
 <div class="commit"><div><b id="selectedCount" role="status"></b><small id="msg"></small></div><div class="cmd"><button id="undo">Отменить</button><button class="primary" id="apply">Сохранить выбор</button></div></div>
-<div class="info" id="note" role="status"></div>
+<div class="info" id="note" role="status"></div><a class="btnlink" href="#collection">Перейти к сбору данных</a>
 </section>
 <section id="round" hidden><div class="row"><h1>Сверка</h1><button id="closeRound">Завершить раунд</button></div><p class="intro" id="roundInfo"></p>
 <div id="grid" class="gallery"></div><div class="commit"><small>Оценки помогают обучению. В Telegram ничего не уйдёт.</small><button id="save" class="primary">Сохранить и продолжить</button></div></section>
@@ -21,7 +21,28 @@
 <div class="line"><label for="threshold">Порог · <span id="thr"></span> из 100</label><input id="threshold" type="range" min="0" max="100"><label><input id="recheck" type="checkbox"> Пересмотреть отказы</label></div>
 <div class="row mt"><button id="previewBtn">Рассчитать состав</button><span id="count"></span></div><div id="preview"></div><div class="commit"><small>Только в канал проверки. Для публикации потребуется лайк.</small><button class="primary" id="release" disabled>Отправить на проверку</button></div></section>
 <section id="review" hidden><h1>Доставка в Telegram</h1><p class="intro">Голосование доступно только владельцу под постом в канале проверки.</p><div id="offers"></div></section>
-<section id="stream" hidden><h1>Поток</h1><p class="intro">Настройки проекта и связь с обработчиком на ПК</p>
+<section id="collection" hidden><h1>Сбор данных</h1><div class="flowTabs" role="group" aria-label="Управление потоком"><a href="#collection">Сбор данных</a><a href="#dataset">Датасет</a><a href="#stream">Настройки</a></div>
+<div class="controlbar"><div><b id="runState" role="status"></b><small id="runReason"></small></div>
+<div class="ops"><button id="scan">Только инвентаризация</button><button class="primary" id="runFlow">Начать сбор</button><button id="pauseFlow">Пауза</button></div></div>
+<p class="intro" id="flowInfo">Инвентаризация считает публикации и размер вложений без загрузки оригиналов.</p>
+<div class="ops"><a href="#training">Каналы обучения</a><a href="#sources">Новые посты</a></div>
+<h2>Обработка вложений</h2>
+<progress id="flowProgress" aria-label="Готовые вложения" max="1" value="0"></progress>
+<div id="steps"></div>
+<h2>Временные файлы</h2><div id="disks"></div>
+<h2 id="problemsTitle">Ошибки</h2><div id="problems"></div>
+<button id="retryAll" hidden>Повторить ошибки</button>
+<details id="limitsBox"><summary>Лимиты и частота обработки</summary>
+<form id="limitForm"><div id="fields"></div><p class="intro">Один файл скачивается из Telegram за раз. Общий бюджет обучения на ПК — 16 ГиБ RAM и 10 ГиБ VRAM. Вместе могут работать один CPU- и один GPU-профиль, если ML Hub разрешит запуск.</p>
+<button type="submit">Сохранить лимиты</button></form></details>
+</section>
+<section id="dataset" hidden><h1>Датасет</h1><div class="flowTabs" role="group" aria-label="Управление потоком"><a href="#collection">Сбор данных</a><a href="#dataset">Датасет</a><a href="#stream">Настройки</a></div>
+<div id="composition"></div><h2>Источники</h2><div id="byChannel"></div>
+<div class="row"><h2>Признаки и обучение</h2><button id="trainNow">Пересчитать модели</button></div>
+<div id="coverage"></div><div id="fitInfo"></div>
+<p class="intro" id="checkpoint"></p>
+<h2>Проверка качества</h2><div id="recommend"></div><a href="#quality">Сравнить версии</a></section>
+<section id="stream" hidden><h1>Поток</h1><div class="flowTabs" role="group" aria-label="Управление потоком"><a href="#collection">Сбор данных</a><a href="#dataset">Датасет</a><a href="#stream">Настройки</a></div><p class="intro">Настройки проекта и связь с обработчиком на ПК</p>
 <div class="line"><b>Каналы для обучения</b><div id="trainingState"></div><a class="btnlink" href="#training">Выбрать каналы</a></div>
 <div class="line"><b>Внешние каналы</b><div id="sourceState"></div><a class="btnlink" href="#sources">Выбрать каналы</a></div>
 <div class="line"><b>История</b><span id="history"></span><span id="total"></span></div>

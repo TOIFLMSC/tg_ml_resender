@@ -61,6 +61,11 @@ class TelegramConnection:
     def ready(self):
         return self.connected and self.reader.ready and self.reader.client.is_connected()
 
+    async def restore_item(self, post, item):
+        if not self.ready:
+            raise OSError("Reader offline")
+        await self.reader.materialize(post["source"], item, item["key"])
+
     async def verify(self, post):
         if not self.ready:
             raise OSError("Reader offline")

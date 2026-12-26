@@ -75,6 +75,10 @@ class Store:
                     self.reset_learning()
                 self.put("history_done", False)
 
+        from .flow import Flow
+
+        self.flow = Flow(self)
+
     def get(self, k, default=None):
         row = self.db.execute("SELECT value FROM settings WHERE key=?", (k,)).fetchone()
         return json.loads(row[0]) if row else default
@@ -91,6 +95,7 @@ class Store:
     def reset_learning(self):
         self.put("epoch", self.get("epoch", 0) + 1)
         self.put("model", None)
+        self.put("measurement", {})
         self.put("panel", [])
         self.put("mode", "closed")
         self.db.execute("DELETE FROM predictions")
