@@ -76,7 +76,9 @@ function initSources(){
  for(const id of chosen)if(!catalog.some(c=>c[3]===id))catalog.push(['Недоступен · '+id,'',[],id])
  committed=new Set(members(0).filter(i=>chosen.includes(catalog[i][3])));selected=new Set(committed)
  buildFolders();pickFolder(0)
- $('reader').textContent=!state.account?(state.qr_enabled?'Подключите Telegram, чтобы увидеть свои каналы.':'Вход в Telegram ещё не настроен.'):state.reader==='online'?'Список получен из Telegram':'Ожидаем Telegram · '+state.reader
+ $('reader').textContent=!state.account?(state.qr_enabled?'Подключите Telegram, чтобы увидеть свои каналы.':'Вход в Telegram ещё не настроен.'):state.reader==='online'?'Список получен из Telegram':
+ state.reader==='loading'?'Получаем каналы и папки из Telegram…':
+ state.reader==='FloodWaitError'&&state.reader_retry_at?'Telegram запросил паузу. Продолжим после '+new Date(state.reader_retry_at*1000).toLocaleTimeString('ru'):'Ожидаем Telegram · '+state.reader
 }
 $('externalTab').onclick=()=>location.hash='sources'
 $('trainingTab').onclick=()=>location.hash='training'

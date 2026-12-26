@@ -132,9 +132,12 @@ def main(args):
         root = paths[0].resolve()
         os.chdir(root)
         exe = root / "runtime/bin/python"
-        os.environ["RESENDER_CONFIG"] = str(
-            Path(os.environ["CREDENTIALS_DIRECTORY"]) / "app-config"
-        )
+        # The controller drops CREDENTIALS_DIRECTORY from its child environment.
+        # systemd expands %d for the app unit before the controller starts.
+        if not os.environ.get("RESENDER_CONFIG"):
+            os.environ["RESENDER_CONFIG"] = str(
+                Path(os.environ["CREDENTIALS_DIRECTORY"]) / "app-config"
+            )
         os.execv(exe, [str(exe), "-B", "-m", "app.server"])
     else:
         raise ValueError(op)

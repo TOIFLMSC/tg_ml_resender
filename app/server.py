@@ -150,6 +150,8 @@ def make_app(root, cfg):
                 "catalog_time": db.get("catalog_time", 0),
                 "rev": db.get("rev", 0),
                 "reader": db.get("reader", "offline"),
+                "verified_at": db.get("verified_at", 0),
+                "reader_retry_at": db.get("reader_retry_at", 0),
                 "history_since": cfg.get("history_since"),
                 "history_done": db.get("history_done", False),
                 "skipped": sql.execute("SELECT count(*) FROM events WHERE kind='skip'").fetchone()[

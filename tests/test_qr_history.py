@@ -113,10 +113,15 @@ async def test_catalog_archive_and_targets(tmp_path):
     rd.cfg = CFG
     rd.client = AsyncMock(return_value=NS(filters=[]))
     rd.client.get_me.return_value = NS(id=CFG["owner"])
-    rd.client.get_dialogs.side_effect = [
-        [dialog(-1001, False), dialog(-1002, False)],
-        [dialog(-15, True)],
-    ]
+
+    def page(rows):
+        iterator = AsyncMock()
+        iterator.__anext__.side_effect = [*rows, StopAsyncIteration()]
+        return iterator
+
+    rd.client.iter_dialogs = Mock(
+        side_effect=[page([dialog(-1001, False), dialog(-1002, False)]), page([dialog(-15, True)])]
+    )
     await rd.refresh()
     assert rd.allowed == {"-15", "-1002"}
     assert store.get("catalog")["channels"][-1]["archived"]

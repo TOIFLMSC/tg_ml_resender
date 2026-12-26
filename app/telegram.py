@@ -152,13 +152,45 @@ class Reader:
         self.allowed = set()
         self.ready = False
 
+    async def wait_flood(self, exc):
+        seconds = max(1, exc.seconds) + 1
+        with self.s.db:
+            self.s.put("reader_retry_at", int(time.time()) + seconds)
+            self.s.put("reader", "FloodWaitError")
+        await asyncio.sleep(seconds)
+        with self.s.db:
+            self.s.put("reader_retry_at", 0)
+            self.s.put("reader", "loading")
+
+    async def catalog_call(self, call):
+        while True:
+            try:
+                return await call()
+            except FloodWaitError as exc:
+                await self.wait_flood(exc)
+
     async def refresh(self):
-        me = await self.client.get_me()
+        me = await self.catalog_call(self.client.get_me)
         if not me or me.id != self.cfg["owner"]:
             raise AccountMismatch("Session mismatch")
-        dialogs = await self.client.get_dialogs(folder=0)
-        dialogs.extend(await self.client.get_dialogs(folder=1))
-        filters = (await self.client(functions.messages.GetDialogFiltersRequest())).filters
+        with self.s.db:
+            self.s.put("verified_at", int(time.time()))
+            self.s.put("reader", "loading")
+        dialogs = []
+        for folder in (0, 1):
+            # Keep Telethon's live offset across rate limits, including the archive.
+            pages = self.client.iter_dialogs(folder=folder)
+            pages.wait_time = 1.5
+            while True:
+                try:
+                    dialogs.append(await self.catalog_call(pages.__anext__))
+                except StopAsyncIteration:
+                    break
+        filters = (
+            await self.catalog_call(
+                lambda: self.client(functions.messages.GetDialogFiltersRequest())
+            )
+        ).filters
         data = channels(
             list({d.id: d for d in dialogs}.values()), filters, {self.cfg.get("review")}
         )
@@ -303,13 +335,13 @@ class Reader:
         try:
             while True:
                 try:
+                    delay = self.s.get("reader_retry_at", 0) - time.time()
+                    if delay > 0:
+                        await asyncio.sleep(delay + 1)
                     if not self.client.is_connected():
                         await self.client.connect()
-                    if (
-                        not self.ready
-                        or not self.allowed
-                        or time.time() - self.s.get("catalog_time", 0) > 600
-                    ):
+                        self.ready = False
+                    if not self.ready or time.time() - self.s.get("catalog_time", 0) > 600:
                         await self.refresh()
                     if self.cfg.get("processing_enabled"):
                         sources = [
@@ -343,6 +375,8 @@ class Reader:
                         self.s.put("reader", "expired")
                         self.s.put("catalog", {"folders": [], "channels": []})
                     return
+                except FloodWaitError as exc:
+                    await self.wait_flood(exc)
                 except (RPCError, OSError, ValueError) as e:
                     self.ready = False
                     with self.s.db:
