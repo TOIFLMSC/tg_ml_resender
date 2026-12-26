@@ -412,9 +412,6 @@ class Reader:
                     raise BufferError("Reserve")
                 if not expected and flow.mode != "running":
                     raise BufferError("Paused")
-                await asyncio.sleep(
-                    max(0, done / (flow.limits["telegram_mbps"] * 1e6) - (time.monotonic() - start))
-                )
 
             try:
                 if (

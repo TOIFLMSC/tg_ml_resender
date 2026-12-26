@@ -84,12 +84,10 @@ def receive(rep, j, limits):
     if not j["hold"]:
         return False
     tmp = path.with_suffix(".part")
-    start = time.monotonic()
-    base = tmp.stat().st_size if tmp.exists() else 0
-    if base > size:
+    offset = tmp.stat().st_size if tmp.exists() else 0
+    if offset > size:
         tmp.unlink()
-        base = 0
-    offset = base
+        offset = 0
     while offset < size:
         end = min(size, offset + CHUNK) - 1
         if shutil.disk_usage(rep.root).free < limits["pc_reserve"] + end - offset + 1:
@@ -107,13 +105,6 @@ def receive(rep, j, limits):
                         raise OSError("Truncated range")
                     out.write(chunk)
                     offset += len(chunk)
-                    time.sleep(
-                        max(
-                            0,
-                            (offset - base) * limits["uploads"] / (limits["pc_mbps"] * 1e6)
-                            - (time.monotonic() - start),
-                        )
-                    )
                 out.flush()
                 os.fsync(out.fileno())
     if checksum(tmp) != key:

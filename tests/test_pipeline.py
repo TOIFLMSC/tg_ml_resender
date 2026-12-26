@@ -7,7 +7,7 @@ import io
 from datetime import UTC, datetime
 from types import SimpleNamespace as NS
 from typing import ClassVar
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -120,7 +120,19 @@ def test_duplicate_holds_and_failed(tmp_path):
     s.db.close()
 
 
-def test_resume(tmp_path):
+def test_obsolete_speed_settings(tmp_path):
+    s = source(tmp_path)
+    with s.db:
+        s.put("limits", {"telegram_mbps": 1, "pc_mbps": 2, "uploads": 1})
+    for field in ("limits", "maxima"):
+        assert {"telegram_mbps", "pc_mbps"}.isdisjoint(s.flow.status()[field])
+    assert s.flow.limits["uploads"] == 1
+    s.db.close()
+
+
+def test_resume(tmp_path, monkeypatch):
+    delay = Mock()
+    monkeypatch.setattr(transport, "time", Mock(wraps=transport.time, sleep=delay))
     data = b"01234567890"
     key = hashlib.sha256(data).hexdigest()
 
@@ -136,6 +148,7 @@ def test_resume(tmp_path):
     (tmp_path / (key + ".part")).write_bytes(data[:4])
     assert transport.receive(NS(root=tmp_path, fetch=fetch), job, LIMITS)
     assert (tmp_path / key).read_bytes() == data
+    delay.assert_not_called()
 
 
 def test_worker_cleanup_requires_all_features(tmp_path, monkeypatch):
@@ -316,7 +329,7 @@ def test_missing_file_recovery_and_cancel(tmp_path):
     s.db.close()
 
 
-async def test_ingest_pipeline(tmp_path):
+async def test_ingest_pipeline(tmp_path, monkeypatch):
     s = source(tmp_path)
     s.db.execute("DELETE FROM parts")
     photo = generate()
@@ -350,7 +363,12 @@ async def test_ingest_pipeline(tmp_path):
     await rd.drain()
     assert not list(s.media.iterdir())
     s.flow.control("running", {})
-    await rd.drain()
+    delay = AsyncMock()
+    with monkeypatch.context() as patch:
+        patch.setattr(asyncio, "sleep", delay)
+        await rd.drain()
+    delay.assert_not_awaited()
+    assert s.get("server_speed") > 0
     assert s.post("history:1:-1:7")["items"][0]["key"] == hashlib.sha256(photo).hexdigest()
     assert s.flow.jobs()[0]["size"] == len(photo)
     s.db.close()

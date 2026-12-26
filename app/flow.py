@@ -21,8 +21,6 @@ LIMITS = {
     "pc_reserve": 50 * GB,
     "uploads": 2,
     "attempts": 5,
-    "telegram_mbps": 5,
-    "pc_mbps": 15,
     "fit_every": 25,
     "compare_every": 100,
     "calibrate_every": 250,
@@ -82,7 +80,8 @@ class Flow:
 
     @property
     def limits(self):
-        return {**LIMITS, **self.s.get("limits", {})}
+        saved = self.s.get("limits", {})
+        return {key: saved.get(key, default) for key, default in LIMITS.items()}
 
     @property
     def mode(self):
