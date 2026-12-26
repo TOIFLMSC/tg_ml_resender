@@ -223,3 +223,32 @@ input[type=date]:invalid{border-color:#a72e1e}
 @media(max-width:900px){
  .playbar{gap:2px;font-size:12px;padding:0 2px}
 }
+
+/* Подготовка постов между сверками */
+#roundWait{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(270px,1fr);gap:clamp(26px,6vw,82px);border-top:1px solid var(--line);padding-top:24px;align-items:start}
+#roundWait .dim{margin:5px 0 22px;font-size:15px}
+#roundWait b,#roundWait dd{font-variant-numeric:tabular-nums;font-weight:600;white-space:nowrap}
+#roundWait label,.prepQueue,#previousRound dl div,.prepRefresh{display:flex;justify-content:space-between;align-items:baseline;gap:6px 12px}
+#roundWait label,.prepQueue{font-size:15px}
+.prepQueue{margin:18px 0 10px}
+#fitNote:not(:empty){margin-top:-10px}
+#round:has(#roundWait:not([hidden])) .roundLine{margin-bottom:12px}
+#shell:has(#round:not([hidden]) #roundWait:not([hidden])) footer{display:none}
+#roundWait progress{width:100%;height:14px;display:block;accent-color:var(--accent);margin:4px 0 17px}
+#previousRound{border-left:1px solid var(--line);padding-left:clamp(22px,3.4vw,44px)}
+#previousRound dl{margin:0 0 14px}
+#previousRound dl div{padding:9px 0;border-bottom:1px solid var(--line)}
+#previousRound dd{margin:0}
+#prevYes,#roundWait a{color:var(--accent)}
+#roundWait a{text-underline-offset:4px;font-size:15px;display:inline-block;padding:7px 0}
+#prepWhy{border-top:1px solid var(--line);padding-top:14px;font-size:15px}
+#prepError{color:#83362b}
+.prepRefresh{flex-wrap:wrap;align-items:center}
+#prepRetry{padding-inline:0}
+@media(max-width:730px){
+ #roundWait{grid-template-columns:minmax(0,1fr);padding-top:16px;gap:16px}
+ #previousRound{border-left:0;padding:16px 0 0;border-top:1px solid var(--line)}
+ #roundWait .dim{margin-bottom:14px}
+ .prepRefresh{gap:0 8px}
+ #roundWait label,.prepQueue{font-size:14px}
+}

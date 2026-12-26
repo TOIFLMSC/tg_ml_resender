@@ -163,32 +163,114 @@ def make_app(root, cfg):
             db.flow.control(data["op"], data)
         return web.json_response(db.flow.status())
 
-    def round_state():
-        panel = db.get("panel", [])
-        reviewed = db.reviewed()
-        round_limit = db.flow.limits["round_posts"]
-        pending = sql.execute(
+    def candidates():
+        auto = db.get("mode") == "auto"
+        for row in sql.execute(
             """SELECT id FROM posts WHERE history=0 AND invalid=0 AND review IS NULL
             AND NOT EXISTS(SELECT 1 FROM offers WHERE post=posts.id)
             ORDER BY source<=?,source,stamp,rowid""",
             (db.get("last_reviewed_source", ""),),
-        )
+        ):
+            if not auto or db.get("audit:" + row[0]):
+                yield row[0]
+
+    def round_wait(panel, remaining):
+        number = db.get("round", 1)
+        previous = None
+        if number > 1:
+            previous = {"round": number - 1, "posts": 0, "yes": 0, "no": 0, "skip": 0}
+            for row in sql.execute(
+                "SELECT review FROM posts WHERE round=? AND review IS NOT NULL AND invalid=0",
+                (number - 1,),
+            ):
+                votes = json.loads(row[0])["votes"]
+                previous["posts"] += 1
+                previous["yes"] += votes.count(1)
+                previous["no"] += votes.count(-1)
+                previous["skip"] += votes.count(0)
+
+        # Milestones describe fitted weights. Only sync() can pin a panel for review.
+        pc = db.get("pc_status") or {}
+        recipes = set(pc.get("recipes", []))
+        labels = sql.execute(
+            """SELECT count(*) FROM events e JOIN posts p ON p.id=e.post
+            WHERE p.invalid=0 AND (e.kind='telegram' OR (e.kind='review' AND p.round<?))""",
+            (number,),
+        ).fetchone()[0]
+        # Report the latest fit observed on the PC, not a prediction of when it will finish.
+        outdated = set(db.get("retired_milestones", []))
+        threshold = db.flow.limits["fit_every"]
+        request = db.get("train_request", 0)
+        models = {
+            m["recipe"]: m
+            for m in pc.get("versions", [])
+            if m.get("recipe") in recipes
+            and m.get("complete")
+            and m.get("version")
+            and m["version"] not in outdated
+            and m.get("request", 0) == request
+        }
+        trained = {k for k, m in models.items() if m.get("labels", 0) >= labels}
+        reused = {k for k, m in models.items() if 0 < labels - m.get("labels", 0) < threshold}
+        versions = set(panel or [models[k]["version"] for k in trained | reused])
+        queued = scored = 0
+        pending = db.flow.pending_posts() if db.get("mode", "closed") == "closed" else candidates()
+        for post in pending:
+            queued += 1
+            if versions and any(
+                r[0] in versions
+                for r in sql.execute(
+                    "SELECT version FROM predictions WHERE post=? AND blind=1", (post,)
+                )
+            ):
+                scored += 1
+            if queued == remaining:
+                break
+
+        now = int(time.time())
+        hub = pc.get("hub") or {}
+        return {
+            "previous": previous,
+            "models": len(panel) or len(recipes),
+            "trained": len(trained),
+            "reused": len(reused),
+            "fit_every": threshold,
+            "report_time": db.get("pc_reported", 0),
+            "labels": labels,
+            "queued": queued,
+            "scored": scored,
+            "mode": db.flow.mode,
+            "sources": len(db.get("sources", {})),
+            "online": now - db.get("worker", 0) < 120,
+            "reported": now - db.get("pc_reported", 0) < 120,
+            "blocked": hub.get("reason", ""),
+            "pending": len(hub.get("pending", [])),
+            "reasons": sorted(
+                {
+                    w.get("reason", "unknown")
+                    for w in pc.get("waits", {}).values()
+                    if w.get("retry", 0) > now
+                }
+            ),
+            "delayed": sql.execute(
+                """SELECT count(*) FROM parts WHERE history=0
+                AND stage='verified' AND retry>0"""
+            ).fetchone()[0],
+        }
+
+    def round_state():
+        panel = db.get("panel", [])
+        reviewed = db.reviewed()
+        round_limit = db.flow.limits["round_posts"]
         post = (
-            next(
-                (
-                    r
-                    for r in pending
-                    if db.ready(r[0]) and (db.get("mode") != "auto" or db.get("audit:" + r[0]))
-                ),
-                None,
-            )
+            next((p for p in candidates() if db.ready(p)), None)
             if reviewed < round_limit
             and (panel or not cfg.get("collection_allowed", cfg.get("processing_enabled")))
             else None
         )
         current = None
         if post:
-            p = db.post(post[0])
+            p = db.post(post)
             pred = sql.execute(
                 "SELECT series FROM predictions WHERE post=? ORDER BY version=? DESC LIMIT 1",
                 (p["id"], db.get("model")),
@@ -201,7 +283,7 @@ def make_app(root, cfg):
                 if len(p["items"]) == 1
                 else (json.loads(pred[0]) if pred else ["?"] * len(p["items"])),
             }
-        return {
+        result = {
             "round": db.get("round", 1),
             "panel": panel,
             "reviewed": reviewed,
@@ -211,6 +293,10 @@ def make_app(root, cfg):
                 "SELECT count(*) FROM posts WHERE history=0 AND invalid=0"
             ).fetchone()[0],
         }
+
+        if not current and reviewed < round_limit:
+            result["waiting"] = round_wait(panel, round_limit - reviewed)
+        return result
 
     async def state(req):
         if req.query.get("scope") == "round":

@@ -69,6 +69,7 @@ const frame=n=>click('#frames button:nth-child('+n+')')
 const series=x=>page.selectOption('#series',x)
 assert(await page.isChecked('#fast'))
 await click('#fast')
+const waitingFixture=await page.evaluate(()=>state.current)
 const saved=[]
 await page.route('**/api/review',async route=>{
  saved.push(route.request().postDataJSON())
@@ -328,6 +329,70 @@ await page.waitForFunction(()=>!document.getElementById('limitsBox').open)
 await nav('round')
 page.on('dialog',d=>d.accept());await click('#closeRound');await page.waitForFunction(()=>document.querySelector('#roundInfo').textContent.includes('Раунд 2'))
 assert.match(await text('#roundCount'),/0 из 50/)
+await page.waitForSelector('#roundWait:visible')
+assert.match(await text('#previousTitle'),/Итоги раунда 1/)
+assert.equal(await text('#prevYes'),'3')
+assert.equal(await text('#prevNo'),'1')
+const waitUrl='**/api/state?scope=round'
+const sampleWait=await page.evaluate(()=>({
+ round:state.round,round_limit:50,reviewed:0,panel:[],total:100,current:null,
+ waiting:{...state.waiting,mode:'running',online:true,reported:true,sources:33,models:7,trained:2,report_time:Math.floor(Date.now()/1000),
+  labels:50,queued:50,scored:13,reasons:['cpu'],delayed:19,
+  previous:{round:1,posts:50,yes:18,no:52,skip:0}}
+}))
+let waitHits=0
+await page.route(waitUrl,async route=>{
+ waitHits++
+ await route.fulfill({json:sampleWait})
+})
+await click('#prepRetry')
+await page.waitForFunction(()=>document.querySelector('#modelCount').textContent==='2 из 7')
+assert.equal(await text('#forecastCount'),'13 из 50')
+assert.equal(await text('#queueCount'),'50 из 50')
+assert(await page.locator('#closeRound').isHidden())
+assert.match(await text('#prepReason'),/CPU/)
+assert.match(await text('#prepReason'),/19/)
+for(const width of [320,375,640,768,1280,1920]){
+ await page.setViewportSize({width,height:width===640?450:width===375?812:900})
+ assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),width+' waiting')
+ if(process.env.SHOTS){
+  for(const colorScheme of ['light','dark']){
+   await page.emulateMedia({colorScheme})
+   await page.screenshot({path:path.join(process.env.SHOTS,'waiting'+width+(colorScheme==='dark'?'-dark':'')+'.png'),fullPage:true})
+  }
+ }
+}
+await page.emulateMedia({colorScheme:'light'})
+await page.setViewportSize({width:1280,height:900})
+await page.route(waitUrl,route=>route.fulfill({status:503}),{times:1})
+await click('#prepRetry')
+await page.waitForSelector('#prepError:visible')
+assert.equal(await text('#modelCount'),'2 из 7')
+sampleWait.waiting.online=false
+await click('#prepRetry')
+await page.waitForFunction(()=>document.querySelector('#prepTitle').textContent.includes('подключения ПК'))
+assert.doesNotMatch(await text('#prepReason'),/CPU/)
+assert(await page.locator('#prepError').isHidden())
+await click('#prepDetails')
+await page.waitForSelector('#collection:visible')
+await nav('round')
+await click('#previousRound a')
+await page.waitForSelector('#quality:visible')
+await nav('round')
+const readyItem=await page.evaluate(()=>state.current)
+assert.equal(readyItem,null)
+const automatic={...sampleWait,panel:['fixture-cpu'],current:waitingFixture}
+await page.route(waitUrl,route=>route.fulfill({json:automatic}),{times:1})
+await page.waitForSelector('#grid [data-vote="1"]:enabled',{timeout:12000})
+assert(await page.locator('#roundWait').isHidden())
+const beforeDraft=waitHits
+await vote(1)
+await page.evaluate(()=>pollRound())
+assert.equal(waitHits,beforeDraft)
+assert.equal(await page.locator('#grid [aria-pressed=true]').innerText(),'Да')
+await page.unroute(waitUrl)
+await click('#reload')
+await page.waitForSelector('#roundWait:visible')
 await nav('quality');assert.match(await text('#scores'),/fixture-cpu/)
 await nav('batch');await click('#previewBtn');await page.waitForSelector('.entry')
 assert.match(await text('#preview'),/1, 3, 4/);assert(await page.locator('#release').isDisabled())
@@ -428,6 +493,6 @@ for(let section of ['collection','dataset']){
  }
 }
 assert.deepEqual(errors,[])
-console.log('Chrome OK: quick votes, touch, drag, cancel, autoplay, fallback, seek, fullscreen, album, swipe, mixed media, retry, solo, pipeline, dataset, QR, archive, training, external sources, reload, layouts, review, scores, batch gate')
+console.log('Chrome OK: waiting, automatic reveal, quick votes, touch, drag, cancel, autoplay, fallback, seek, fullscreen, album, swipe, mixed media, retry, solo, pipeline, dataset, QR, archive, training, external sources, reload, layouts, review, scores, batch gate')
 }finally{if(b)await b.close();service.kill()}
 })().catch(e=>{console.error(e);process.exitCode=1})

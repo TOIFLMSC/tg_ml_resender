@@ -187,6 +187,10 @@ class Flow:
         room = self.limits["round_posts"] - self.s.reviewed()
         if room <= 0:
             return 0
+        return max(0, room - sum(1 for _ in self.pending_posts()))
+
+    def pending_posts(self):
+        """Unreviewed queue, including albums still downloading, one slot per post."""
         # A completed training set with e.g. photos only cannot score video.
         # Do not let such posts consume every slot while waiting for a missing head.
         missing = None
@@ -216,7 +220,7 @@ class Flow:
                     OR (stage='waiting' AND size>:download)
                 )
             )
-            SELECT count(*) FROM (
+            SELECT id FROM (
                 SELECT p.id FROM posts p WHERE p.history=0 AND p.invalid=0 AND p.review IS NULL
                   AND NOT EXISTS (SELECT 1 FROM offers WHERE post=p.id)
                   AND (:missing IS NULL OR NOT EXISTS (
@@ -240,8 +244,8 @@ class Flow:
                 "batch": limits["batch"],
                 "download": limits["vps"] - self.preview_reserve(),
             },
-        ).fetchone()[0]
-        return max(0, room - pending)
+        )
+        return (row[0] for row in pending)
 
     def batch(self):
         available = self.space()[2]
@@ -609,6 +613,7 @@ class Flow:
         with self.db:
             self.s.put("worker", now())
             self.s.put("pc_status", data["status"])
+            self.s.put("pc_reported", now())
         done = []
         cancelled = []
         for pair in data.get("receipts", [])[:500]:

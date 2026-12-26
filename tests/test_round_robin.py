@@ -53,6 +53,7 @@ async def test_three_channels_round_and_restarts(tmp_path, monkeypatch):
     assert Counter(order(s)) == {"-1": 17, "-2": 17, "-3": 16}
     assert rd.client.get_messages.await_count == 3
     assert s.flow.round_room() == 0
+    assert set(s.flow.pending_posts()) == {r[0] for r in s.db.execute("SELECT post FROM parts")}
     monkeypatch.setattr("app.flow.Flow.space", lambda self: (0, 100 * GB, 10 * GB))
     for start in (0, 5):
         batch = s.flow.batch()
@@ -273,3 +274,65 @@ async def test_same_second_transfers_follow_downloads(tmp_path, monkeypatch):
         s.flow.downloaded(r, f"{r['id']:064x}")
     s.db.close()
     assert [j["id"] for j in Store(tmp_path).flow.jobs()] == [r["id"] for r in rows]
+
+
+async def test_waiting_summary_tracks_only_closed_labels_and_eligible_posts(tmp_path):
+    import time
+
+    s = Store(tmp_path)
+    s.flow.control("limits", {"values": {"round_posts": 2, "fit_every": 2}})
+    for i in range(5):
+        s.add(str(i), "-1", i + 1, False, [{**items(1)[0], "key": f"{i:064x}"}])
+    s.predict("0", "old", [0.8], ["-"])
+    s.review("0", 0, [1], ["-"])
+    s.predict("1", "old", [0.1], ["-"])
+    s.review("1", 0, [0], ["-"])
+    s.predict("2", "old", [0.9], ["-"])
+    s.predict("3", "new", [0.8], ["-"])
+    stamp = int(time.time())
+    with s.db:
+        s.put("round", 2)
+        s.put("collection", "running")
+        s.put("worker", stamp)
+        s.put("pc_reported", stamp)
+        s.put(
+            "pc_status",
+            {
+                "recipes": ["a", "b"],
+                "versions": [
+                    {"recipe": "a", "version": "new", "labels": 2, "complete": 1},
+                    {"recipe": "b", "version": "old", "labels": 0, "complete": 1},
+                ],
+                "waits": {
+                    "foo": {"reason": "cpu", "retry": stamp + 60},
+                    "stale": {"reason": "vram", "retry": stamp - 5},
+                },
+            },
+        )
+    s.db.close()
+    cfg = {**CFG, "collection_allowed": True}
+    async with TestClient(TestServer(make_app(tmp_path, cfg)), headers=HEADERS) as c:
+        for url in ["/api/state", "/api/state?scope=round"]:
+            data = await (await c.get(url)).json()
+            assert data["current"] is None
+            w = data["waiting"]
+            assert w["previous"] == {"round": 1, "posts": 2, "yes": 1, "no": 0, "skip": 1}
+            assert (w["models"], w["trained"], w["labels"]) == (2, 1, 2)
+            assert (w["queued"], w["scored"]) == (2, 1)
+            assert w["online"] and w["reported"] and w["reasons"] == ["cpu"]
+            assert "versions" not in w and "scores" not in w
+
+    s = Store(tmp_path)
+    s.flow.control("limits", {"values": {"fit_every": 25}})
+    s.db.close()
+    async with TestClient(TestServer(make_app(tmp_path, cfg)), headers=HEADERS) as c:
+        w = (await (await c.get("/api/state?scope=round")).json())["waiting"]
+        assert (w["trained"], w["reused"], w["scored"]) == (1, 1, 2)
+
+    s = Store(tmp_path)
+    with s.db:
+        s.reset_learning()
+    s.db.close()
+    async with TestClient(TestServer(make_app(tmp_path, cfg)), headers=HEADERS) as c:
+        w = (await (await c.get("/api/state?scope=round")).json())["waiting"]
+        assert (w["trained"], w["reused"], w["scored"]) == (0, 0, 0)

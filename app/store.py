@@ -93,6 +93,10 @@ class Store:
         )
 
     def reset_learning(self):
+        # A PC report may still contain fits for the previous training set.
+        pc = self.get("pc_status") or {}
+        previous = {m["version"] for m in pc.get("versions", []) if m.get("version")}
+        self.put("retired_milestones", sorted(previous.union(self.get("panel", []))))
         self.put("epoch", self.get("epoch", 0) + 1)
         self.put("model", None)
         self.put("measurement", {})

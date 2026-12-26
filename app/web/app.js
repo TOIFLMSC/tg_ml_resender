@@ -8,8 +8,8 @@ if(/^#login=[A-Za-z0-9_-]{32,120}$/.test(location.hash)){
  key=location.hash.slice(7);history.replaceState(null,'',location.pathname)
 }
 function notice(s){$('alert').hidden=!s;$('alert').textContent=s}
-async function request(path,data){
- const r=await fetch('/api/'+path,{method:data?'POST':'GET',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:data?JSON.stringify(data):undefined})
+async function request(path,data,signal){
+ const r=await fetch('/api/'+path,{method:data?'POST':'GET',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:data?JSON.stringify(data):undefined,signal})
  if(!r.ok){
   const error=Error(r.status===401?'Проверьте ключ доступа':r.status===409?await r.text():'Запрос не выполнен. Повторите попытку.')
   error.status=r.status
@@ -451,16 +451,140 @@ const shootName=x=>x==='?'?'Неясно':x==='-'?'Отдельно':'Серия
 for(const x of ['?','-',...'ABCDEFGHIJ'])$('series').add(new Option(shootName(x),x))
 const choices=[...document.querySelectorAll('#grid [data-vote]')]
 let draft
+let waitTimer,waitRequest
+function stopWaiting(){
+ clearTimeout(waitTimer)
+ waitRequest?.abort()
+ waitRequest=null
+ $('prepRetry').disabled=false
+}
+function waitingHere(){
+ return state&&location.hash==='#round'&&!document.hidden&&!$('round').hidden&&
+  !state.current&&!draft&&state.reviewed<state.round_limit
+}
+function scheduleWait(){
+ clearTimeout(waitTimer)
+ if(waitingHere())waitTimer=setTimeout(pollRound,5000)
+}
+async function pollRound(){
+ if(!waitingHere()||waitRequest)return
+ if(loading||saving){scheduleWait();return}
+ const controller=new AbortController()
+ waitRequest=controller
+ $('prepRetry').disabled=true
+ const timeout=setTimeout(()=>controller.abort(),15000)
+ try{
+  const fresh=await request('state?scope=round',null,controller.signal)
+  if(waitRequest!==controller||!waitingHere())return
+  if(fresh.round!==state.round){
+   await load('Раунд изменился')
+   return
+  }
+  Object.assign(state,{waiting:null},fresh)
+  round()
+  if(state.current){
+   $('status').textContent='Пост готов к сверке'
+   positionReview()
+  }
+ }catch{
+  if(waitRequest===controller&&waitingHere()){
+   $('prepError').textContent='Нет связи с панелью. Показаны последние данные. Повторим автоматически.'
+  }
+ }finally{
+  clearTimeout(timeout)
+  if(waitRequest===controller){
+   waitRequest=null
+   $('prepRetry').disabled=false
+   scheduleWait()
+  }
+ }
+}
+$('prepRetry').onclick=pollRound
+document.addEventListener('visibilitychange',()=>{
+ if(document.hidden)stopWaiting()
+ else if(waitingHere())pollRound()
+})
+function renderPreparation(w){
+ const remaining=state.round_limit-state.reviewed
+ const confirmed=state.panel.length>0
+ const missing=!w.sources&&!w.queued
+ const paused=w.mode==='paused'
+ const running=w.mode==='running'&&w.online&&w.reported
+ const title=missing?'Выберите источники':paused?'Обработка приостановлена':
+  w.mode==='inventory'?'Идёт инвентаризация':!w.online?'Ждём подключения ПК':
+  running&&w.blocked?'Ожидаем ML Hub':!w.queued?'Ждём новые посты':
+  'Готовим прогнозы для фото и видео'
+ if($('prepTitle').textContent!==title)$('prepTitle').textContent=title
+ $('prepNote').textContent=missing?'Подключите каналы для новых постов.':
+  paused?'Продолжить обработку можно в разделе «Поток».':
+  'Пост откроется сам, когда для него будут готовы прогнозы всех моделей.'
+ const meter=(name,value,max)=>{
+  $(name+'Count').textContent=value+' из '+max
+  $(name+'Bar').max=Math.max(1,max)
+  $(name+'Bar').value=value
+ }
+ $('modelMeter').hidden=!w.models
+ const reused=w.reused||0
+ $('modelCaption').textContent=confirmed?'Модели раунда подтверждены':
+  reused?'Модели для расчёта прогнозов':w.labels?'Модели, которые учли все оценки':'Модели обучены на истории'
+ meter('model',confirmed?w.models:w.trained+reused,w.models)
+ const fitNote=[]
+ if(!confirmed&&w.models){
+  if(reused)fitNote.push('С прежними весами — '+reused+'. Порог дообучения — '+w.fit_every+' новых оценок.')
+  if(w.labels&&!reused)fitNote.push('Оценённых постов — '+w.labels+'.')
+  if(w.report_time)fitNote.push('Отчёт ПК в '+new Date(w.report_time*1000).toLocaleTimeString('ru'))
+ }
+ $('fitNote').textContent=fitNote.join(' ')
+ $('queueCount').textContent=w.queued+' из '+remaining
+ meter('forecast',w.scored,w.queued)
+ $('forecastCaption').hidden=!w.queued
+ $('forecastBar').hidden=!w.queued
+ const reasons=[]
+ if(!missing&&!paused){
+  if(!w.online)reasons.push('Нет связи с обработчиком на ПК.')
+  else if(!w.reported)reasons.push('Ждём свежий отчёт с ПК.')
+  else if(running){
+   if(w.blocked)reasons.push(w.blocked)
+   else{
+    for(const code of w.reasons)reasons.push(waitReasons[code]||'Ожидание ресурсов ML Hub')
+    if(w.pending)reasons.push('Проверьте допуски в ML Hub')
+   }
+   if(w.delayed)reasons.push('Отложено '+w.delayed+' '+pluralFiles(w.delayed))
+  }
+ }
+ $('prepReason').textContent=[...new Set(reasons)].join(' · ')
+ $('prepWhy').hidden=!missing&&!paused&&!reasons.length&&w.mode!=='inventory'
+ $('prepDetails').hidden=missing
+ $('prepSources').hidden=!missing
+ $('prepError').textContent=''
+ $('prepTime').textContent='Автообновление каждые 5 с'
+ $('prepRetry').disabled=false
+ const prev=w.previous
+ $('previousRound').hidden=!prev
+ if(prev){
+  $('previousTitle').textContent='Итоги раунда '+prev.round
+  $('previousCount').textContent='Постов — '+prev.posts+' · Вложений — '+(prev.yes+prev.no+prev.skip)
+  $('prevYes').textContent=prev.yes
+  $('prevNo').textContent=prev.no
+  $('prevSkip').textContent=prev.skip
+ }
+}
 function round(){
+ stopWaiting()
  const p=state.current
  const full=state.reviewed>=state.round_limit
  $('roundInfo').textContent='Раунд '+state.round+(state.panel.length?' · Моделей в раунде '+state.panel.length:'')
  $('roundCount').textContent='Проверено постов · '+state.reviewed+' из '+state.round_limit
  $('roundBar').max=state.round_limit
  $('roundBar').value=state.reviewed
- $('grid').hidden=!p;$('emptyRound').hidden=!!p;$('closeRound').disabled=saving||!state.reviewed
+ const preparing=!p&&!full&&!!state.waiting
+ $('roundWait').hidden=!preparing
+ $('closeRound').hidden=preparing&&!state.reviewed
+ $('grid').hidden=!p;$('emptyRound').hidden=!!p||preparing;$('closeRound').disabled=saving||!state.reviewed
  if(!p){
   draft=null
+  if(preparing)renderPreparation(state.waiting)
+  scheduleWait()
   $('emptyRound').textContent=full?'Все посты проверены. Нажмите «Завершить раунд», чтобы сравнить модели и перейти к следующему раунду.':state.total&&!state.panel.length?'Ждём прогнозы всех моделей для этого раунда.':'Нет новых работ для сверки.'
   return
  }
@@ -681,7 +805,7 @@ async function saveReview(){
    draft.sent=true
   }
   const fresh=await request('state?scope=round')
-  Object.assign(state,fresh)
+  Object.assign(state,{waiting:null},fresh)
   draft=null
   invalidate()
   if(!$('round').hidden){clearMedia();round()}
@@ -701,7 +825,12 @@ async function saveReview(){
  }
 }
 $('save').onclick=saveReview
-action('closeRound',async()=>{if(confirm('Завершить раунд по сохранённым оценкам?')){await request('close',{round:state.round});await load('Раунд завершён')}})
+action('closeRound',async()=>{
+ if(!confirm('Завершить раунд по сохранённым оценкам?'))return
+ stopWaiting()
+ try{await request('close',{round:state.round});await load()}
+ finally{scheduleWait()}
+})
 function metrics(kind=''){
  $('filters').replaceChildren()
  for(const [k,label] of [['','Все'],['photo','Фото'],['video','Видео'],['animation','GIF']]){
@@ -763,7 +892,7 @@ function updateHTML(id,value){if($(id)._render!==value){$(id).innerHTML=value;$(
 const pluralFiles=n=>({one:'вложение',few:'вложения',many:'вложений'}[new Intl.PluralRules('ru').select(n)]||'вложений')
 const waitReasons={
  ram:'Не хватает оперативной памяти',vram:'Не хватает видеопамяти',
- cpu:'Заняты ядра CPU',gpu:'Занят GPU',busy:'Маршрут занят',capacity:'Достигнут лимит ресурсов',
+ cpu:'Нет свободных потоков CPU',gpu:'Занят GPU',busy:'Маршрут занят',capacity:'Достигнут лимит ресурсов',
  telemetry:'Нет данных о нагрузке',priority:'В очереди есть более приоритетные задачи',
  disabled:'Маршрут отключён',paused:'Вычисления приостановлены',game:'Игровой режим',
  permission:'Нужен допуск',offline:'ML Hub недоступен'
@@ -873,13 +1002,14 @@ $('limitForm').onsubmit=async e=>{
   await readFlow({op:'limits',values})
   if(values.round_posts!==state.round_limit){
    const fresh=await request('state')
-   for(const k of ['round_limit','round','panel','current','reviewed','total'])state[k]=fresh[k]
+   for(const k of ['round_limit','round','panel','current','reviewed','total','waiting'])state[k]=fresh[k]
    if(!$('round').hidden){clearMedia();round()}
   }
   $('limitsBox').open=false;notice('');$('status').textContent='Лимиты сохранены'
  }catch(err){notice(err.message)}
 }
 function view(){
+ stopWaiting()
  if(!state)return
  const id=location.hash.slice(1)
  if((id==='training')!==training){
@@ -892,7 +1022,10 @@ function view(){
  document.querySelectorAll('.flowTabs a').forEach(a=>a.hash==='#'+name?a.setAttribute('aria-current','page'):a.removeAttribute('aria-current'))
  refreshFlow()
  clearMedia();invalidate();if(name==='round')round();notice('');$('status').textContent='';scrollTo(0,0)
- if(name==='round'&&state.current&&$('grid').getBoundingClientRect().bottom>innerHeight){
+ if(name==='round')positionReview()
+}
+function positionReview(){
+ if(state.current&&$('grid').getBoundingClientRect().bottom>innerHeight){
   const top=$('roundCount').parentElement
   const box=$('grid').getBoundingClientRect().bottom-top.getBoundingClientRect().top
   if(box+16<=innerHeight)top.scrollIntoView({block:'start'})
@@ -901,10 +1034,11 @@ function view(){
 }
 async function load(msg=''){
  if(saving||loading)return
+ stopWaiting()
  cancelVote()
  loading++
  voteControls()
- try{state=await request('state')}finally{loading--;voteControls()}
+ try{state=await request('state')}finally{loading--;voteControls();scheduleWait()}
  sessionStorage.setItem('owner',key);$('key').value='';$('login').hidden=true;$('shell').hidden=false
  initSources();stream();metrics();view();$('status').textContent=msg
 }

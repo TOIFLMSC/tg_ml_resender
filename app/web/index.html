@@ -28,6 +28,40 @@
  <div><label id="roundCount" for="roundBar"></label><progress id="roundBar" max="50" value="0"></progress></div>
 </div>
 <p id="emptyRound"></p>
+<div id="roundWait" hidden>
+ <div class="preparing">
+  <h2 id="prepTitle" role="status"></h2>
+  <p class="dim" id="prepNote"></p>
+  <div id="modelMeter">
+   <label for="modelBar"><span id="modelCaption"></span><b id="modelCount"></b></label>
+   <progress id="modelBar"></progress>
+  </div>
+  <small id="fitNote"></small>
+  <div class="prepQueue">Постов в очереди<b id="queueCount"></b></div>
+  <label id="forecastCaption" for="forecastBar">Постов с прогнозом хотя бы одной модели<b id="forecastCount"></b></label>
+  <progress id="forecastBar"></progress>
+  <div id="prepWhy" hidden>
+   <p id="prepReason"></p>
+   <a href="#collection" id="prepDetails">Открыть поток</a>
+   <a href="#sources" id="prepSources">Выбрать каналы</a>
+  </div>
+  <div class="prepRefresh">
+   <small id="prepTime"></small>
+   <button class="plain" id="prepRetry">Обновить сейчас</button>
+  </div>
+  <small role="status" id="prepError"></small>
+ </div>
+ <div id="previousRound" hidden>
+  <h2 id="previousTitle"></h2>
+  <p class="dim" id="previousCount"></p>
+  <dl>
+   <div><dt>Понравилось</dt><dd id="prevYes"></dd></div>
+   <div><dt>Не понравилось</dt><dd id="prevNo"></dd></div>
+   <div><dt>Пропущено</dt><dd id="prevSkip"></dd></div>
+  </dl>
+  <a href="#quality">Сравнить модели →</a>
+ </div>
+</div>
 <div id="grid" hidden>
  <div id="viewer"></div>
  <div class="decisions">
