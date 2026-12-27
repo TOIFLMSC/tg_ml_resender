@@ -638,17 +638,17 @@ class Flow:
 
     def decision(self, post):
         """Hold only files selected for Resend until Telegram confirms receipt."""
-        offer = self.db.execute(
+        offers = self.db.execute(
             "SELECT state,items,payload FROM offers WHERE post=?", (post,)
-        ).fetchone()
-        if offer:
-            payload = json.loads(offer["payload"])
-            if offer["state"] in ("sent", "rejected", "revoked", "unsupported") or (
-                offer["state"] in ("pending", "approved", "publishing") and payload.get("file_ids")
-            ):
-                self.release(post)
-            else:
-                self.release(post, {i["key"] for i in json.loads(offer["items"])})
+        ).fetchall()
+        if offers:
+            keep = set()
+            for offer in offers:
+                if offer["state"] in ("sent", "rejected", "revoked", "unsupported"):
+                    continue
+                received = json.loads(offer["payload"]).get("file_ids", {})
+                keep.update(i["key"] for i in json.loads(offer["items"]) if i["key"] not in received)
+            self.release(post, keep)
             return
         if (
             self.s.get("mode") != "auto"

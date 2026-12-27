@@ -34,6 +34,62 @@ def upload_limit(item):
     return (10 if item["kind"] == "photo" else 50) * 1024 * 1024
 
 
+def series_rows(post, selected, predicted):
+    """Partition before thresholding so a hidden member can be restored in its own shoot."""
+    manual = (post.get("review") or {}).get("groups", ["?"] * len(predicted))
+    labels = set("ABCDEFGHIJ")
+    # Letter names are local to each annotation. Match them by shared members only.
+    used = labels.intersection(manual)
+    aliases = {}
+    for name in dict.fromkeys(predicted):
+        if name not in labels:
+            continue
+        matched = {m for m, p in zip(manual, predicted) if p == name and m in labels}
+        if len(matched) == 1:
+            aliases[name] = next(iter(matched))
+        elif not matched:
+            alias = name if name not in used else min(labels - used, default="-")
+            aliases[name] = alias
+            used.add(alias)
+    groups = {}
+    for item, m, p in zip(post["items"], manual, predicted, strict=True):
+        group = aliases.get(p, "-") if m == "?" else m
+        groups.setdefault(group, []).append(item)
+    shoots = {g for g, members in groups.items() if g in labels and len(members) >= 2}
+    base = {"post": post["id"], "revision": post["revision"]}
+    if len(shoots) < 2:
+        return [{**base, "items": selected}]
+    by_key = {i["key"]: g for g, group in groups.items() if g in shoots for i in group}
+    scopes = {}
+    for i in post["items"]:
+        scopes.setdefault(by_key.get(i["key"]), []).append(i["key"])
+    rows = []
+    for name, scope in scopes.items():
+        items = [i for i in selected if i["key"] in scope]
+        if items:
+            label = f"Серия {name}" if name else "Отдельные"
+            rows.append({**base, "series": label, "scope": scope, "items": items})
+    return rows
+
+
+def prepare_offers(db):
+    """Replace the legacy UNIQUE(post) atomically, retaining offers and receipts."""
+    db.execute("BEGIN IMMEDIATE")
+    legacy = any(row["origin"] == "u" for row in db.execute("PRAGMA index_list(offers)"))
+    if legacy:
+        db.execute("ALTER TABLE offers RENAME TO offers_legacy")
+    db.execute("""CREATE TABLE IF NOT EXISTS offers(
+        id TEXT PRIMARY KEY,post TEXT REFERENCES posts(id), items TEXT NOT NULL,
+        state TEXT NOT NULL, control INTEGER, vote INTEGER, updated INTEGER,
+        payload TEXT NOT NULL, log TEXT DEFAULT '{}', error TEXT)""")
+    if legacy:
+        db.execute("""INSERT INTO offers
+            SELECT id,post,items,state,control,vote,updated,payload,log,error FROM offers_legacy""")
+        db.execute("DROP TABLE offers_legacy")
+    db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS offers_by_series
+        ON offers(post,coalesce(json_extract(payload,'$.series'),''))""")
+
+
 class Store:
     def __init__(self, root, route=None):
         self.route = route
@@ -55,16 +111,13 @@ class Store:
         CREATE TABLE IF NOT EXISTS predictions(
             post TEXT REFERENCES posts(id), version TEXT, scores TEXT, series TEXT,
             created INTEGER, blind INTEGER, PRIMARY KEY(post,version));
-        CREATE TABLE IF NOT EXISTS offers(
-            id TEXT PRIMARY KEY,post TEXT UNIQUE REFERENCES posts(id), items TEXT NOT NULL,
-            state TEXT NOT NULL, control INTEGER, vote INTEGER, updated INTEGER,
-            payload TEXT NOT NULL, log TEXT DEFAULT '{}', error TEXT);
         CREATE TABLE IF NOT EXISTS events(
             id INTEGER PRIMARY KEY, post TEXT, kind TEXT, data TEXT, stamp INTEGER);
         CREATE INDEX IF NOT EXISTS posts_order ON posts(history,stamp);
         PRAGMA user_version=1;
         """)
         with self.db:
+            prepare_offers(self.db)
             self.db.execute(
                 "UPDATE offers SET state='uncertain',error='Interrupted' WHERE state IN ('sending','publishing')"
             )
@@ -439,7 +492,7 @@ class Store:
         rows = []
         seen = self.reserved_keys()
         for row in self.db.execute(
-            """SELECT p.id,scores FROM posts p JOIN predictions m ON m.post=p.id
+            """SELECT p.id,scores,series FROM posts p JOIN predictions m ON m.post=p.id
           LEFT JOIN offers o ON o.post=p.id WHERE p.history=0 AND p.invalid=0 AND o.id IS NULL AND m.version=?
           ORDER BY p.stamp,p.id""",
             (version,),
@@ -463,10 +516,10 @@ class Store:
             items = [
                 i
                 for i, s, v in zip(r["items"], json.loads(row["scores"]), votes)
-                if s * 100 >= threshold and (v != -1 or recheck) and i["key"] not in seen
+                if (v == 1 or (v == 0 and s * 100 >= threshold)) and i["key"] not in seen
             ]
             if items:
-                rows.append({"post": r["id"], "revision": r["revision"], "items": items})
+                rows.extend(series_rows(r, items, json.loads(row["series"])))
                 seen.update(i["key"] for i in items)
         return rows
 
@@ -508,6 +561,8 @@ class Store:
                                 "route": self.route,
                                 "epoch": self.get("epoch", 0),
                                 "version": version,
+                                "series": row.get("series"),
+                                "scope": row.get("scope"),
                                 "threshold": threshold,
                                 "footer_only": self.get("footer_only", False),
                             }
@@ -545,6 +600,8 @@ class Store:
             or post["source"] not in self.get("sources", {})
         ):
             raise Conflict("Предложение недоступно")
+        if payload.get("scope"):
+            post["items"] = [i for i in post["items"] if i["key"] in payload["scope"]]
         return post, [x["key"] for x in json.loads(row["items"])], payload
 
     def compose(self, oid, control, action, rev):
@@ -560,6 +617,8 @@ class Store:
             if action in ("yes", "no") and draft is None:
                 vote = 1 if action == "yes" else -1
                 feedback = {"vote": vote, "keys": original}
+                if payload.get("series"):
+                    feedback = {"votes": dict.fromkeys(original, vote)}
                 chosen = original
             elif len(items) < 2:
                 raise Conflict("Это одиночный пост")
@@ -574,7 +633,7 @@ class Store:
                 payload["removed"] = removed
                 payload.pop("draft")
                 # Never add unseen source text when expanding a footer-only proposal.
-                if chosen != original and len(original) == len(items):
+                if not payload.get("scope") and chosen != original and len(original) == len(items):
                     payload.pop("caption", None)
                     payload.pop("entities", None)
             else:
@@ -619,7 +678,7 @@ class Store:
             for state in states:
                 row = self.db.execute(
                     """UPDATE offers SET state=? WHERE id=(SELECT o.id FROM offers o JOIN posts p ON p.id=o.post
-                WHERE state=? AND invalid=0 AND history=0 AND (state='queued' OR vote=1) ORDER BY updated LIMIT 1)
+                WHERE state=? AND invalid=0 AND history=0 AND (state='queued' OR vote=1) ORDER BY updated,o.rowid LIMIT 1)
                 RETURNING *""",
                     ("publishing" if state == "approved" else "sending", state),
                 ).fetchone()

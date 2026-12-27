@@ -656,7 +656,7 @@ function stopWaiting(){
 }
 function waitingHere(){
  return state&&location.hash==='#round'&&!document.hidden&&!$('round').hidden&&
-  !state.current&&!draft&&(state.reviewed<state.round_limit||!!state.progress)
+  !state.current&&!draft
 }
 function scheduleWait(){
  clearTimeout(waitTimer)
@@ -673,8 +673,9 @@ async function pollRound(){
   const fresh=await request('state?scope=round',null,controller.signal)
   if(waitRequest!==controller||!waitingHere())return
   if(fresh.round!==state.round){
-   if(state.progress&&state.reviewed>=state.round_limit){
-    showResults(await request('state'),'#round')
+   if(state.reviewed>=state.round_limit){
+    const result=await request('state',null,controller.signal)
+    if(waitRequest===controller&&waitingHere())showResults(result,'#round')
    }else await load('Раунд изменился')
    return
   }
@@ -734,6 +735,7 @@ function renderPreparation(w){
   if(w.report_time)fitNote.push('Отчёт ПК в '+new Date(w.report_time*1000).toLocaleTimeString('ru'))
  }
  $('fitNote').textContent=fitNote.join(' ')
+ $('queueCount').parentElement.hidden=false
  $('queueCount').textContent=w.queued+' из '+remaining
  meter('forecast',w.scored,w.queued)
  $('forecastCaption').hidden=!w.queued
@@ -756,10 +758,8 @@ function renderPreparation(w){
  if(prog){
   const finishing=remaining<=0
   if(running&&!w.blocked&&!missing){
-   $('prepTitle').textContent=finishing?'Завершаем прогнозы раунда':
-    !confirmed?'Дообучаем модели':w.queued?'Готовим фото и видео':'Ждём новые посты'
-   $('prepNote').textContent=finishing?'Все оценки сохранены. Итоги откроются после последних прогнозов.':
-    !confirmed?'Следующий раунд откроется, когда все модели учтут ваши оценки.':
+   $('prepTitle').textContent=!confirmed?'Дообучаем модели':w.queued?'Готовим фото и видео':'Ждём новые посты'
+   $('prepNote').textContent=!confirmed?'Следующий раунд откроется, когда все модели учтут ваши оценки.':
     'Пост появится, как только будут готовы все его вложения.'
   }
   if(!running||w.blocked)$('prepNote').textContent=finishing?'Оценки сохранены. Ждём оставшиеся прогнозы.':
@@ -775,7 +775,18 @@ function renderPreparation(w){
    }))
   }
   $('forecastCaption').hidden=$('forecastBar').hidden=!confirmed
-  if(confirmed)meter('forecast',prog.done,prog.total)
+  if(confirmed&&!finishing)meter('forecast',prog.done,prog.total)
+  if(finishing){
+   $('modelMeter').hidden=true
+   $('forecastCaption').hidden=$('forecastBar').hidden=false
+   meter('forecast',prog.done,prog.total)
+   const left=Math.max(0,prog.total-prog.done)
+   if(running&&!w.blocked&&!missing){
+    $('prepTitle').textContent=left?'Завершаем прогнозы раунда':'Сравниваем прогнозы с оценками'
+    $('prepNote').textContent='Оценки сохранены. '+(left?'Осталось прогнозов — '+left+'. ':'')+
+     'Затем откроются итоги и начнётся дообучение.'
+   }
+  }
   $('queueCount').textContent=prog.ahead+' из '+prog.target
  }
  $('forecastText').textContent=prog?'Прогнозы моделей':'Постов с прогнозом хотя бы одной модели'
@@ -803,15 +814,28 @@ function round(){
  const full=state.reviewed>=state.round_limit
  $('roundInfo').textContent='Раунд '+state.round+(state.panel.length?' · Моделей '+state.panel.length:'')
  countVotes()
- const preparing=!p&&(!full||!!state.progress)&&!!state.waiting
+ const preparing=!p&&(full||!!state.waiting)
  $('roundWait').hidden=!preparing
  $('grid').hidden=!p;$('emptyRound').hidden=!!p||preparing
  if(!p){
   trimWarm()
   draft=null
-  if(preparing)renderPreparation(state.waiting)
+  if(full&&(!state.progress||!state.waiting)){
+   // An incomplete response after the last vote must never terminate the poll loop.
+   $('prepTitle').textContent='Все оценки сохранены'
+   $('prepNote').textContent='Получаем состояние прогнозов. Итоги откроются автоматически.'
+   for(const id of ['modelMeter','fitList','prepWhy','previousRound'])$(id).hidden=true
+   $('fitNote').textContent=''
+   $('queueCount').parentElement.hidden=true
+   $('forecastCaption').hidden=$('forecastBar').hidden=false
+   $('forecastText').textContent='Завершение раунда'
+   $('forecastCount').textContent=''
+   $('forecastBar').removeAttribute('value')
+   $('prepTime').textContent='Автообновление каждые 5 с'
+   $('prepError').textContent=''
+  }else if(preparing)renderPreparation(state.waiting)
   scheduleWait()
-  $('emptyRound').textContent='Нет новых работ для сверки.'
+  $('emptyRound').textContent=preparing?'':'Нет новых работ для сверки.'
   return
  }
  const solo=p.items.length===1
@@ -1013,7 +1037,6 @@ async function flushReviews(){
   const reply=await request('review',old.payload)
   old.draft.sent=true
   fresh=reply.review_state||await request('state?scope=round')
-  if(fresh.round!==old.payload.round)fresh=await request('state')
  }catch(err){
   const intent=lastReview().intent
   reviewQueue.shift()
@@ -1028,7 +1051,7 @@ async function flushReviews(){
  $('reload').disabled=!!lastReview()
  if(fresh.round!==old.payload.round){
   suspendReviews()
-  showResults(fresh,'#round')
+  finishAcknowledged()
   return
  }
  const cards=[fresh.current,...(fresh.upcoming||[])]
@@ -1240,6 +1263,16 @@ document.addEventListener('pointerdown',e=>{
  clearTimeout(zoomTimer)
  if(!e.isPrimary)resetGesture()
 },true)
+function finishAcknowledged(){
+ // The final vote is durable. Never leave the last card on screen if results fail to load.
+ draft=null
+ applyRound({current:null,reviewed:state.round_limit})
+ if(!$('round').hidden){
+  clearMedia()
+  round()
+  setTimeout(pollRound,0)
+ }
+}
 async function saveReview(){
  if(!draft||saving||loading||pendingVote||lastReview())return
  const {votes,groups}=draft
@@ -1263,13 +1296,13 @@ async function saveReview(){
   }
   const fresh=reply?.review_state||await request('state?scope=round')
   if(fresh.round!==state.round){
-   showResults(await request('state'),'#round')
+   finishAcknowledged()
    return
   }
   applyRound(fresh)
   draft=null
   if(!$('round').hidden){clearMedia();round()}
-  $('status').textContent='Сверка обновлена. Публикаций нет.'
+  $('status').textContent=state.reviewed>=state.round_limit?'Оценки раунда сохранены':'Сверка обновлена. Публикаций нет.'
  }catch(err){
   if(draft){
    draft.failed=true
@@ -1377,14 +1410,14 @@ function metrics(){
  draw()
 }
 function invalidate(){tag='';$('release').disabled=true;$('count').textContent='';$('preview').replaceChildren();$('thr').textContent=$('threshold').value}
-$('threshold').oninput=$('recheck').onchange=invalidate
-const params=()=>({threshold:+$('threshold').value,recheck:$('recheck').checked})
+$('threshold').oninput=invalidate
+const params=()=>({threshold:+$('threshold').value})
 action('previewBtn',async()=>{
  invalidate();clearMedia();let opts=params();const b=await request('preview',opts)
  if(JSON.stringify(opts)!==JSON.stringify(params()))return
- $('count').textContent='Постов · '+b.rows.length+' / Вложений · '+b.rows.reduce((n,r)=>n+r.items.length,0)
+ $('count').textContent='Исходных постов · '+new Set(b.rows.map(r=>r.post)).size+' / Предложений · '+b.rows.length+' / Вложений · '+b.rows.reduce((n,r)=>n+r.items.length,0)
  for(const row of b.rows){
- let block=document.createElement('div');block.className='entry';block.textContent='Позиции '+row.items.map(i=>i.pos).join(', ')
+ let block=document.createElement('div');block.className='entry';block.textContent=(row.series?row.series+' · ':'')+'Позиции '+row.items.map(i=>i.pos).join(', ')
  let cards=document.createElement('div');cards.className='cards';block.append(cards);$('preview').append(block)
  for(const item of row.items)media(item,cards)
  }
@@ -1551,7 +1584,7 @@ $('limitForm').onsubmit=async e=>{
     showResults(fresh,'#collection')
     return
    }
-   for(const k of ['round_limit','round','panel','current','reviewed','total','waiting','upcoming'])state[k]=fresh[k]
+   for(const k of ['round_limit','round','panel','current','reviewed','total','waiting','progress','upcoming'])state[k]=fresh[k]
    if(!$('round').hidden){clearMedia();round()}
   }
   $('limitsBox').open=false;notice('');$('status').textContent='Лимиты сохранены'

@@ -805,7 +805,9 @@ class Publisher:
         if utf16_len(text) > 4096:
             raise ValueError("Caption too long")
         overflow = utf16_len(text) > 1024
-        album = len(post["items"]) > 1
+        album = len(payload.get("scope") or post["items"]) > 1
+        series = payload.get("series")
+        heading = f"{series} · " if series else ""
         mark = None if final else keyboard(oid, album)
 
         def archive(step, msgs, group=None):
@@ -900,7 +902,7 @@ class Publisher:
             check_active()
             last = await self.bot.send_message(
                 chat,
-                text if overflow else f"Вложений · {len(items)}",
+                text if overflow else f"{heading}Вложений · {len(items)}",
                 entities=ent if overflow else None,
                 reply_markup=mark,
             )

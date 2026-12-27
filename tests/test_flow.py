@@ -54,7 +54,7 @@ def fixture(path):
 
 def open_offer(s):
     if not s.post("p")["review"]:
-        s.review("p", 0, [1] * 9, ["?"] * 9)
+        s.review("p", 0, [1, -1, 1, -1, -1, 1, -1, -1, 1], ["?"] * 9)
         with s.db:
             s.put("round", 2)
     with s.db:
@@ -78,7 +78,7 @@ def test_gate_and_blind(tmp_path):
     s = fixture(tmp_path)
     before = s.batch("cpu", 70)
     assert not before["rows"]
-    s.review("p", 0, [1] * 9, ["?"] * 9)
+    s.review("p", 0, [1, -1, 1, -1, -1, 1, -1, -1, 1], ["?"] * 9)
     assert not s.claim()
     s.predict("p", "late", [1] * 9, ["?"] * 9)
     assert not s.metrics()

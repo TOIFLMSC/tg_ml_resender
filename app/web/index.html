@@ -117,8 +117,8 @@
  <small>Учитываются только прогнозы до вашей оценки. Пропуски исключены.</small>
  <div id="scores"></div>
 </section>
-<section id="batch" hidden><h1>Повторный отбор</h1><p class="intro">Здесь только посты, для которых у выбранной версии есть прогноз. Вложения сохраняют исходный порядок.</p>
-<div class="line"><label for="threshold">Порог · <span id="thr"></span> из 100</label><input id="threshold" type="range" min="0" max="100"><label><input id="recheck" type="checkbox"> Пересмотреть отказы</label></div>
+<section id="batch" hidden><h1>Повторный отбор</h1><p class="intro">Здесь собраны посты с прогнозом выбранной версии. Ваши лайки входят в подборку, дизлайки исключаются. Порог действует только для пропусков. Каждую серию можно одобрить отдельно в Telegram.</p>
+<div class="line"><label for="threshold">Порог · <span id="thr"></span> из 100</label><input id="threshold" type="range" min="0" max="100"></div>
 <div class="row mt"><button id="previewBtn">Рассчитать состав</button><span id="count"></span></div><div id="preview"></div><div class="commit"><small>Только в канал проверки. Для публикации потребуется лайк.</small><button class="primary" id="release" disabled>Отправить на проверку</button></div></section>
 <section id="review" hidden><h1>Доставка в Telegram</h1><p class="intro">Голосование доступно только владельцу под постом в канале проверки.</p><div id="offers"></div></section>
 <section id="collection" hidden><h1>Сбор данных</h1><div class="flowTabs" role="group" aria-label="Управление потоком"><a href="#collection">Сбор данных</a><a href="#dataset">Датасет</a><a href="#stream">Настройки</a></div>

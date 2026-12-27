@@ -32,9 +32,11 @@ def picker(oid, post, original, payload):
     items = post["items"]
     rev = payload["edit_rev"]
     draft = payload.get("draft")
+    series = payload.get("series")
+    heading = f"{series} · " if series else ""
     proposed = ", ".join(str(i["pos"]) for i in items if i["key"] in original)
     if draft is None:
-        return f"Выбор модели · № {proposed}", keyboard(oid, True, rev)
+        return f"{heading}Выбор модели · № {proposed}", keyboard(oid, True, rev)
     buttons = [
         button(("✓ " if i["key"] in draft else "＋ ") + str(i["pos"]), f"pick{i['pos']}", oid, rev)
         for i in items
@@ -49,7 +51,7 @@ def picker(oid, post, original, payload):
     if draft:
         actions.append(button(f"В канал · {len(draft)}", "publish", oid, rev))
     rows.append(actions)
-    text = f"Модель выбрала № {proposed}\nНажмите номер, чтобы убрать или добавить вложение."
+    text = f"{heading}Модель выбрала № {proposed}\nНажмите номер, чтобы убрать или добавить вложение."
     if draft:
         chosen = ", ".join(str(i["pos"]) for i in items if i["key"] in draft)
         text += f"\nВ канал пойдут № {chosen}"

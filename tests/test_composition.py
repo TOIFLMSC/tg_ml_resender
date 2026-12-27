@@ -90,11 +90,10 @@ async def test_change_and_publish_once(tmp_path):
     p["telegram"] = json.loads(events[0][0])
     keys = [x["key"] for x in p["items"]]
     assert p["telegram"]["votes"] == {keys[i]: (-1 if not i else 1) for i in (0, 1, 2, 5, 8)}
-    assert p["review"]["votes"] == [1] * 9
+    assert p["review"]["votes"] == [1, -1, 1, -1, -1, 1, -1, -1, 1]
     # Explicit choices supersede an earlier web rating. Unseen omissions remain neutral.
-    p["review"]["votes"][1] = -1
     features = {k: [i] for i, k in enumerate(keys)}
-    assert samples([p], features, "photo")[1] == [0, 1, 1, 1, 1, 1, 1, 1]
+    assert samples([p], features, "photo")[1] == [0, 1, 0, 0, 1, 0, 0, 1]
     p["review"] = None
     assert samples([p], features, "photo")[1] == [0, 1, 1, 1]
     assert samples([p], features, "video")[1] == [1]

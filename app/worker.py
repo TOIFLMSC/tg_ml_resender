@@ -164,7 +164,13 @@ class Replica:
         for e in self.db.execute("SELECT * FROM events ORDER BY id"):
             p = posts.get(e["post"])
             if p and e["kind"] in ("review", "telegram"):
-                p[e["kind"]] = json.loads(e["data"])
+                data = json.loads(e["data"])
+                if e["kind"] == "telegram" and "votes" in data:
+                    combined = p.setdefault("telegram", {"votes": {}, "decisions": 0})
+                    combined["votes"].update(data["votes"])
+                    combined["decisions"] += 1
+                else:
+                    p[e["kind"]] = data
         for p in posts.values():
             review = p.get("review")
             if review or p.get("telegram"):
@@ -460,7 +466,8 @@ def cycle(rep, gate, recipe, extract):
     computed = version
     counted = sum(bool(p["history"]) for p in posts)
     labels = sum(
-        bool(p.get("telegram")) + bool(p.get("review") and p["review"].get("round", 0) < rep.round)
+        p.get("telegram", {}).get("decisions", int(bool(p.get("telegram"))))
+        + bool(p.get("review") and p["review"].get("round", 0) < rep.round)
         for p in posts
     )
     finished = rep.history_done and counted == sum(
