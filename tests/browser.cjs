@@ -341,11 +341,11 @@ await warmReady()
 await vote(-1)
 await page.waitForFunction(()=>state.current.id==='deck1'&&currentSlide()?.dataset.ready==='true')
 await vote(0)
-await page.waitForFunction(()=>handoff?.sending)
+await page.waitForFunction(()=>reviewQueue[0]?.sending)
 releaseFirst()
 await page.waitForFunction(()=>state.current.id==='deck2'&&currentSlide()?.dataset.ready==='true')
 assert.equal(coldRequests.filter(s=>s.endsWith(deck[1].items[0].key)).length,0)
-await page.waitForFunction(()=>state.reviewed===2&&!handoff)
+await page.waitForFunction(()=>state.reviewed===2&&!lastReview())
 assert.deepEqual(deckWrites.map(p=>[p.id,p.votes]),[['deck0',[-1]],['deck1',[0]]])
 await vote(1)
 await page.waitForFunction(()=>state.current.id==='deck3')
@@ -365,11 +365,13 @@ for(const successor of [1,2]){
  await page.evaluate(s=>{draft=null;Object.assign(state,s);view()},deckState(0))
  await vote(1)
  await page.waitForFunction(()=>state.current.id==='deck1'&&currentSlide()?.dataset.ready==='true')
+ // No further ready post: a final click must wait for the in-flight save.
+ await page.evaluate(()=>{state.upcoming=[]})
  await vote(-1)
- await page.waitForFunction(()=>handoff?.sending&&handoff.intent)
+ await page.waitForFunction(()=>lastReview()?.sending&&lastReview().intent)
  if(successor===1)await click('#viewer .expand:visible')
  release()
- await page.waitForFunction(()=>!handoff)
+ await page.waitForFunction(()=>!lastReview())
  assert.equal(await page.evaluate(()=>state.current.id),'deck'+successor)
  if(successor===1){
   await page.keyboard.press('Escape')
@@ -382,6 +384,118 @@ for(const successor of [1,2]){
  await page.unroute('**/api/review')
 }
 await page.unroute('**/api/media/**',trackDeck)
+// Six rapid decisions before the server acknowledges the first. Keep one POST
+// in flight and never apply the tail to reordered posts or lose failed drafts.
+const burst=Array.from({length:19},(_,i)=>({...deck[0],id:'burst'+i,items:[{...deck[0].items[0],key:'burst-'+i}]}))
+const burstState=i=>({...deckState(i),total:burst.length,current:burst[i],upcoming:burst.slice(i+1,i+17)})
+const tiny=fs.readFileSync(path.join(dir,'previews',deck[0].items[0].key))
+let activeWarm=0,maxWarm=0
+const cold=[]
+await page.route('**/api/media/burst-*',async route=>{
+ const url=route.request().url()
+ if(url.endsWith('?warm=1')){
+  maxWarm=Math.max(maxWarm,++activeWarm)
+  await new Promise(resolve=>setTimeout(resolve,30))
+  activeWarm--
+ }else cold.push(url)
+ await route.fulfill({contentType:'image/webp',body:tiny})
+})
+for(const outcome of ['ok','error','changed']){
+ let resume,releaseSecond
+ const barrier=new Promise(r=>{resume=r})
+ const secondBarrier=new Promise(r=>{releaseSecond=r})
+ const written=[]
+ await page.route('**/api/review',async route=>{
+  const {id,votes}=route.request().postDataJSON()
+  written.push([id,votes[0]])
+  if(written.length===1)await barrier
+  if(written.length===2&&outcome==='ok')await secondBarrier
+  if(written.length===2&&outcome==='error'){await route.fulfill({status:503});return}
+  const next=outcome==='changed'?9:Number(id.slice(5))+1
+  await route.fulfill({json:{ok:true,review_state:burstState(next)}})
+ })
+ await page.evaluate(s=>{
+  savedDrafts.clear();draft=null;Object.assign(state,s);view()
+  voteMs=3000;previewMs=300;lastVoteAt=0
+ },burstState(0))
+ await page.waitForFunction(()=>warmMedia.size===6&&!warmActive.size)
+ await page.evaluate(()=>{voteMs=200;prefetch()})
+ await page.waitForFunction(()=>warmMedia.size===16&&!warmActive.size)
+ // Count concurrent requests before any cancellations from undo and navigation.
+ if(outcome==='ok')assert(maxWarm<=4,'warm parallelism '+maxWarm)
+ for(let i=0;i<6;i++){
+  await vote(i%3-1)
+  await page.waitForFunction(i=>state.current.id==='burst'+i&&currentSlide()?.dataset.ready==='true',i+1)
+ }
+ assert(!cold.some(url=>/burst-[1-4]$/.test(url)),cold)
+ cold.length=0
+ assert.deepEqual(written,[['burst0',-1]])
+ assert.equal(await page.evaluate(()=>reviewQueue.length),6)
+ assert.equal(await page.evaluate(()=>state.reviewed),0)
+ await click('#cancelVote')
+ assert.equal(await page.evaluate(()=>state.current.id),'burst5')
+ await vote(1)
+ await page.waitForFunction(()=>state.current.id==='burst6'&&currentSlide()?.dataset.ready==='true')
+ await vote(0)
+ assert.equal(await page.evaluate(()=>reviewQueue.length),6)
+ resume()
+ if(outcome==='ok'){
+  await page.waitForFunction(()=>state.current.id==='burst7'&&state.reviewed===1)
+  releaseSecond()
+ }
+ await page.waitForFunction(()=>!lastReview())
+ if(outcome==='ok'){
+  assert.deepEqual(written,Array.from({length:7},(_,i)=>['burst'+i,i===6?0:i%3-1]))
+  assert.equal(await page.evaluate(()=>state.current.id),'burst7')
+ }else if(outcome==='error'){
+  assert.equal(written.length,2)
+  assert.equal(await page.evaluate(()=>state.current.id),'burst1')
+  assert.equal(await text('#grid [aria-pressed=true]'),'Пропустить')
+  assert(await page.locator('#save').isVisible())
+  await click('#save')
+  await page.waitForFunction(()=>state.current.id==='burst2')
+  assert.equal(await text('#grid [aria-pressed=true]'),'Да')
+  assert(await page.locator('#save').isVisible())
+ }else{
+  assert.equal(written.length,1)
+  assert.equal(await page.evaluate(()=>state.current.id),'burst9')
+  assert.match(await text('#alert'),/Очередь изменилась/)
+ }
+ await page.unroute('**/api/review')
+ await page.waitForFunction(()=>!warmActive.size)
+ cold.length=0
+}
+// Long albums must leave room for previewing later posts. Keep a group-only
+// edit if the previous POST fails, including across undo of the transition.
+const albums=burstState(0)
+albums.upcoming=albums.upcoming.map((p,i)=>({...p,groups:Array(10).fill('-'),
+ items:Array.from({length:10},(_,j)=>({...p.items[0],key:'burst-album-'+i+'-'+j,pos:j+1}))}))
+await page.evaluate(s=>{
+ savedDrafts.clear();draft=null;Object.assign(state,s);view();voteMs=200
+},albums)
+await page.waitForFunction(()=>warmMedia.size===24&&!warmActive.size)
+assert(await page.evaluate(()=>state.upcoming.every(p=>warmMedia.has(p.items[0].key))))
+assert(await page.evaluate(()=>[...warmMedia.values()].reduce((n,e)=>n+e.bytes,0)<=warmBudget))
+let failAlbum
+const pauseAlbum=new Promise(r=>{failAlbum=r})
+await page.route('**/api/review',async r=>{await pauseAlbum;await r.fulfill({status:503})})
+await vote(1)
+await click('#allSame')
+await page.waitForFunction(()=>lastReview()?.sending)
+failAlbum()
+await page.waitForFunction(()=>!lastReview())
+assert.equal(await page.evaluate(()=>state.current.id),'burst0')
+await page.unroute('**/api/review')
+await page.evaluate(()=>{draft=null;view()})
+for(let attempt=0;attempt<2;attempt++){
+ await vote(1)
+ await page.waitForFunction(()=>state.current.id==='burst1')
+ assert.equal(await page.locator('#frames button[aria-label*="Серия A"]').count(),10)
+ await click('#cancelVote')
+}
+await page.unroute('**/api/media/burst-*')
+await page.evaluate(()=>savedDrafts.clear())
+
 await page.evaluate(s=>{Object.assign(state,s);view()},fixtureState)
 await page.waitForSelector('#grid [data-vote="1"]:enabled')
 await click('#allSame')

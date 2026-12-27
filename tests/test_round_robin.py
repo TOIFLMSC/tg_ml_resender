@@ -121,7 +121,7 @@ async def test_review_rotates_after_save_only(tmp_path):
             fields = ("round", "panel", "reviewed", "round_limit", "current", "upcoming", "total")
             assert quick == {k: full[k] for k in fields}
             assert quick["current"]["id"] == expected
-            assert [p["id"] for p in quick["upcoming"]] == order[i + 1 : i + 3]
+            assert [p["id"] for p in quick["upcoming"]] == order[i + 1 :]
             assert all("scores" not in p for p in quick["upcoming"])
             vote = {"id": expected, "revision": 0, "round": 1, "votes": [1], "groups": ["-"]}
             response = await c.post("/api/review", json=vote)
@@ -342,6 +342,22 @@ async def test_waiting_summary_tracks_only_closed_labels_and_eligible_posts(tmp_
     async with TestClient(TestServer(make_app(tmp_path, cfg)), headers=HEADERS) as c:
         w = (await (await c.get("/api/state?scope=round")).json())["waiting"]
         assert (w["trained"], w["reused"], w["scored"]) == (0, 0, 0)
+
+
+async def test_prefetch_window_is_bounded_and_rotates_ready_posts(tmp_path):
+    s = Store(tmp_path)
+    for i in range(26):
+        post = str(i)
+        s.add(post, str(i % 2), i, False, [{**items(1)[0], "key": f"{i:064x}"}])
+        if i != 2:
+            s.predict(post, "cpu", [0.8], ["-"])
+    s.db.close()
+    async with TestClient(TestServer(make_app(tmp_path, CFG)), headers=HEADERS) as c:
+        state = await (await c.get("/api/state?scope=round")).json()
+        assert state["current"]["id"] == "0"
+        assert [int(p["id"]) for p in state["upcoming"]] == [
+            x for i in range(8) for x in (2 * i + 1, 2 * i + 4)
+        ]
 
 
 async def test_prefetch_bounded_and_read_only(tmp_path):

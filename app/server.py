@@ -6,6 +6,7 @@ import os
 import re
 import secrets
 import time
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 
@@ -173,16 +174,31 @@ def make_app(root, cfg):
             db.flow.control(data["op"], data)
         return web.json_response(db.flow.status())
 
-    def candidates(after=None):
+    def candidates():
         auto = db.get("mode") == "auto"
         for row in sql.execute(
-            """SELECT id FROM posts WHERE history=0 AND invalid=0 AND review IS NULL
+            """SELECT id,source FROM posts WHERE history=0 AND invalid=0 AND review IS NULL
             AND NOT EXISTS(SELECT 1 FROM offers WHERE post=posts.id)
             ORDER BY source<=?,source,stamp,rowid""",
-            (db.get("last_reviewed_source", "") if after is None else after,),
+            (db.get("last_reviewed_source", ""),),
         ):
             if not auto or db.get("audit:" + row[0]):
-                yield row[0]
+                yield row
+
+    def ready_deck(limit):
+        # Sources are already rotated by the last confirmed vote. Never advance
+        # the persistent cursor or repeatedly scan unready posts for lookahead.
+        sources = {}
+        for post, source in candidates():
+            sources.setdefault(source, []).append(post)
+        turns = deque(iter(posts) for posts in sources.values())
+        while turns and limit > 0:
+            channel = turns.popleft()
+            post = next((p for p in channel if db.ready(p)), None)
+            if post is not None:
+                yield post
+                limit -= 1
+                turns.append(channel)
 
     def last_summary():
         number = db.get("round", 1)
@@ -229,7 +245,11 @@ def make_app(root, cfg):
         reused = {k for k, m in models.items() if 0 < labels - m.get("labels", 0) < threshold}
         versions = set(panel or [models[k]["version"] for k in trained | reused])
         queued = scored = 0
-        pending = db.flow.pending_posts() if db.get("mode", "closed") == "closed" else candidates()
+        pending = (
+            db.flow.pending_posts()
+            if db.get("mode", "closed") == "closed"
+            else (r[0] for r in candidates())
+        )
         for post in pending:
             queued += 1
             if versions and any(
@@ -278,16 +298,9 @@ def make_app(root, cfg):
         reviewed = db.reviewed()
         round_limit = db.flow.limits["round_posts"]
         cards = []
-        chosen = set()
-        after = None
         if panel or not cfg.get("collection_allowed", cfg.get("processing_enabled")):
-            for _ in range(min(3, round_limit - reviewed)):
-                post = next((p for p in candidates(after) if p not in chosen and db.ready(p)), None)
-                if post is None:
-                    break
+            for post in ready_deck(min(17, round_limit - reviewed)):
                 p = db.post(post)
-                chosen.add(post)
-                after = p["source"]
                 pred = sql.execute(
                     "SELECT series FROM predictions WHERE post=? ORDER BY version=? DESC LIMIT 1",
                     (p["id"], db.get("model")),

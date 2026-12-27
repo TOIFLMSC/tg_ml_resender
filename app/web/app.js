@@ -9,7 +9,7 @@ if(/^#login=[A-Za-z0-9_-]{32,120}$/.test(location.hash)){
 }
 function notice(s){$('alert').hidden=!s;$('alert').textContent=s}
 async function request(path,data,signal){
- if(data&&path!=='review'&&(handoff||saving))throw Error('Дождитесь сохранения оценки и повторите.')
+ if(data&&path!=='review'&&(lastReview()||saving))throw Error('Дождитесь сохранения оценки и повторите.')
  if(path==='review'&&!signal&&AbortSignal.timeout)signal=AbortSignal.timeout(15000)
  const r=await fetch('/api/'+path,{method:data?'POST':'GET',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:data?JSON.stringify(data):undefined,signal})
  if(!r.ok){
@@ -393,37 +393,80 @@ function mountPlayer(video,label){
  label.replaceWith(player)
  playSlide(player.parentElement)
 }
-// Only bounded, private previews. No storage or speculative media restoration.
-const warmMedia=new Map()
+// In-memory previews only. Reserve the maximum file size before each request.
+const warmMedia=new Map(),warmActive=new Set()
+const previewLimit=2500000
+const smallDevice=navigator.deviceMemory<=2
+const warmBudget=smallDevice?12000000:32000000
+let warmPlan=[],lastVoteAt=0,voteMs=800,previewMs=400
+function recordPace(){
+ const now=performance.now()
+ if(lastVoteAt){
+  const elapsed=Math.min(5000,now-lastVoteAt)
+  voteMs=0.55*voteMs+0.45*elapsed
+ }
+ lastVoteAt=now
+}
+function lookahead(){
+ // Aim for several seconds of playback, increasing the lead on slow connections.
+ return Math.min(16,Math.max(6,Math.ceil((4800+3*previewMs)/Math.max(150,voteMs))))
+}
 function trimWarm(keep=new Set()){
+ warmPlan=[...keep]
  for(const [id,entry] of warmMedia)if(!keep.has(id)){
   entry.controller.abort()
   warmMedia.delete(id)
  }
 }
-function prefetch(){
- if(!state||document.hidden||$('round').hidden||!state.current)return
- const [first,second]=state.upcoming||[]
- const ids=new Set([first?.items[0],second?.items[0],...(first?.items.slice(1,3)||[])]
-  .filter(Boolean).map(m=>m.key))
- trimWarm(ids)
- if(navigator.connection?.saveData)return
- for(const id of ids){
+function pumpWarm(){
+ if(document.hidden||$('round').hidden||navigator.connection?.saveData)return
+ let reserved=0
+ for(const entry of warmMedia.values())reserved+=entry.bytes
+ for(const id of warmPlan){
+  if(warmActive.size>=(smallDevice?2:4)||reserved+previewLimit>warmBudget)return
   if(warmMedia.has(id))continue
   const controller=new AbortController()
-  const entry={controller}
+  const entry={controller,bytes:previewLimit}
+  reserved+=previewLimit
+  warmMedia.set(id,entry)
+  warmActive.add(entry)
+  const started=performance.now()
   const timer=setTimeout(()=>controller.abort(),12000)
   entry.blob=fetch('/api/media/'+id+'?warm=1',{
    headers:{Authorization:'Bearer '+key},signal:controller.signal,priority:'low',cache:'no-store'
   }).then(async r=>{
-   if(!r.ok||Number(r.headers.get('Content-Length'))>2500000)return null
+   if(!r.ok||Number(r.headers.get('Content-Length'))>previewLimit)return null
    const blob=await r.blob()
-   return blob.size&&blob.size<=2500000?blob:null
-  }).catch(()=>null).finally(()=>clearTimeout(timer))
-  warmMedia.set(id,entry)
+   if(!blob.size||blob.size>previewLimit)return null
+   previewMs=0.75*previewMs+0.25*(performance.now()-started)
+   return blob
+  }).catch(()=>null).then(data=>{
+   entry.bytes=data?.size||0
+   return data
+  }).finally(()=>{
+   clearTimeout(timer)
+   warmActive.delete(entry)
+   pumpWarm()
+  })
  }
 }
+function prefetch(){
+ if(!state||document.hidden||$('round').hidden||!state.current)return
+ if(navigator.connection?.saveData){trimWarm();return}
+ const posts=(state.upcoming||[]).slice(0,lookahead())
+ // Give every post a first frame, even with several consecutive large albums.
+ const ids=new Set(posts.map(post=>post.items[0].key))
+ for(const post of posts){
+  for(const item of post.items.slice(1)){
+   if(ids.size>=24)break
+   ids.add(item.key)
+  }
+ }
+ trimWarm(ids)
+ pumpWarm()
+}
 async function readMedia(item,gen,zoom){
+ if(zoom)warmPlan=warmPlan.filter(id=>id!==item.key)
  const entry=zoom&&warmMedia.get(item.key)
  if(entry){
   warmMedia.delete(item.key)
@@ -634,7 +677,8 @@ function round(){
  $('browse').hidden=$('frames').hidden=$('shoot').hidden=solo
  const token=JSON.stringify([state.round,p.id,p.revision,p.items.map(x=>x.key)])
  if(draft?.token!==token){
-  draft={token,index:0,votes:p.items.map(()=>null),groups:solo?['-']:[...p.groups],undo:null}
+  draft=savedDrafts.get(token)||{token,index:0,votes:p.items.map(()=>null),groups:solo?['-']:[...p.groups],undo:null}
+  savedDrafts.delete(token)
  }
  p.items.forEach((item,i)=>{
   const slide=document.createElement('div')
@@ -653,7 +697,7 @@ function round(){
  showFrame(draft.index)
 }
 function showFrame(index){
- if(handoff?.intent&&draft.index!==index)return
+ if(lastReview()?.intent&&draft.index!==index)return
  const {votes,groups,undo}=draft
  const count=votes.length
  if(index<0||index>=count)return
@@ -700,23 +744,24 @@ function voteControls(){
  const slide=currentSlide()
  const ready=slide?.dataset.ready==='true'
  const sent=draft.sent||draft.conflict
- const waiting=!!pendingVote||!!handoff?.intent
+ const waiting=!!pendingVote||!!lastReview()?.intent
  for(const b of choices){
   const skipError=slide?.dataset.ready==='failed'&&b.dataset.vote==='0'
   b.disabled=(!ready&&!skipError)||waiting||sent||!!loading||saving
  }
- $('series').disabled=$('allSame').disabled=$('allDifferent').disabled=!!sent||!!handoff?.intent
+ $('series').disabled=$('allSame').disabled=$('allDifferent').disabled=!!sent||!!lastReview()?.intent
  $('cancelVote').hidden=!(pendingVote||undoable())
  $('voteKeys').hidden=!$('cancelVote').hidden
- $('fast').disabled=waiting||sent||!!handoff
+ $('fast').disabled=waiting||sent||!!lastReview()
+ $('save').disabled=!!lastReview()
  $('save').hidden=fast&&!draft.failed&&!draft.deferred&&!sent
  $('save').textContent=draft.conflict?'Обновить сверку':sent?'Загрузить следующий пост':'Сохранить и продолжить'
  const surface=slide?.querySelector('.expand,.screen')
  const hint=draft.conflict?'Сверка изменилась. Обновите пост перед продолжением.':
   sent?'Оценки сохранены. Загрузите следующий пост.':
   saving?'Сохраняем оценки…':
-  handoff?.sending?'Сохраняем предыдущий пост…':
-  handoff?'Предыдущую оценку можно отменить · Esc':
+  lastReview()?.released?'Сохраняем ответы…':
+  lastReview()?'Предыдущую оценку можно отменить · Esc':
   waiting?'Сохраняем через секунду. Esc — отменить.':
   draft.deferred?'Ответ в черновике. Проверьте и сохраните пост.':
   draft.failed?'Не удалось сохранить. Проверьте оценки и повторите.':
@@ -732,8 +777,9 @@ function cancelVote(redraw=true){
  pendingVote=null
  if(redraw)showFrame(draft.index)
 }
-// At most one unconfirmed post. Never send a vote for a speculative successor.
-let handoff=null
+// Keep UI transitions local. Only the verified head can be submitted.
+const reviewQueue=[],savedDrafts=new Map()
+const lastReview=()=>reviewQueue.at(-1)
 function reviewData(){
  return {id:state.current.id,revision:state.current.revision,round:state.round,
   votes:[...draft.votes],groups:[...draft.groups]}
@@ -745,25 +791,25 @@ function repaint(){
  if(!$('round').hidden){clearMedia();round()}
 }
 function undoable(){
- return handoff&&!handoff.sending
+ return lastReview()&&!lastReview().released
 }
 function restorePrevious(old){
  Object.assign(state,old.previous)
  draft=old.draft
- handoff=null
- $('reload').disabled=false
+ $('reload').disabled=!!lastReview()
  repaint()
 }
 function undoTransition(){
  if(!undoable()){cancelVote();return}
- const old=handoff
+ if(draft.deferred)keepDraft(draft)
+ const old=reviewQueue.pop()
  clearTimeout(old.timer)
  old.draft.votes[old.draft.index]=old.was
  restorePrevious(old)
 }
 function advance(was){
  const previous={current:state.current,upcoming:state.upcoming}
- handoff={previous,draft,was,payload:reviewData(),timer:setTimeout(commitPrevious,850)}
+ reviewQueue.push({previous,draft,was,payload:reviewData(),timer:setTimeout(commitPrevious,850)})
  state.current=state.upcoming[0]
  state.upcoming=state.upcoming.slice(1)
  $('reload').disabled=true
@@ -779,65 +825,102 @@ function countVotes(){
  $('roundBar').max=state.round_limit
  $('roundBar').value=state.reviewed
 }
-async function commitPrevious(){
- const old=handoff
- if(!old||old.sending)return
- clearTimeout(old.timer)
+function commitPrevious(){
+ const last=lastReview()
+ if(!last)return
+ clearTimeout(last.timer)
+ last.released=true
+ flushReviews()
+}
+function keepDraft(item){
+ if(!item||item.sent)return
+ item.deferred=true
+ savedDrafts.set(item.token,item)
+ if(savedDrafts.size>50)savedDrafts.delete(savedDrafts.keys().next().value)
+}
+function suspendReviews(intent){
+ if(intent)draft.votes[intent.index]=intent.value
+ if(draft&&(draft.deferred||draft.votes.some(v=>v!==null)||
+    draft.groups.some((g,i)=>g!==state.current.groups[i])))keepDraft(draft)
+ $('reload').disabled=false
+ for(const item of reviewQueue.splice(0)){
+  clearTimeout(item.timer)
+  keepDraft(item.draft)
+ }
+}
+function resumeIntent({index,value}){
+ const choice=choices.find(b=>Number(b.dataset.vote)===value)
+ if(index===draft.index&&!$('round').hidden&&!document.hidden&&!$('zoom').open&&!choice.disabled){
+  rate(value)
+ }else{
+  draft.votes[index]=value
+  draft.deferred=true
+  if(!$('round').hidden)showFrame(draft.index)
+ }
+}
+async function flushReviews(){
+ const old=reviewQueue[0]
+ if(!old?.released||old.sending)return
  old.sending=true
  voteControls()
+ let fresh
  try{
   const reply=await request('review',old.payload)
   old.draft.sent=true
-  const fresh=reply.review_state||await request('state?scope=round')
-  if(fresh.round!==old.payload.round){
-   const full=await request('state')
-   handoff=null
-   showResults(full,'#round')
-   return
-  }
-  const matched=identity(fresh.current)===identity(state.current)
-  handoff=null
-  applyRound(fresh)
-  if(!matched){
-   draft=null
-   repaint()
-   if(!$('round').hidden)notice('Очередь изменилась. Проверьте текущий пост.')
-   return
-  }
-  countVotes()
-  prefetch()
-  voteControls()
-  if(old.intent){
-   const {index,value}=old.intent
-   const choice=choices.find(b=>Number(b.dataset.vote)===value)
-   if(index===draft.index&&!$('round').hidden&&!document.hidden&&!$('zoom').open&&!choice.disabled){
-    rate(value)
-   }else{
-    draft.votes[index]=value
-    draft.deferred=true
-    if(!$('round').hidden)showFrame(draft.index)
-   }
-  }
+  fresh=reply.review_state||await request('state?scope=round')
+  if(fresh.round!==old.payload.round)fresh=await request('state')
  }catch(err){
+  const intent=lastReview().intent
+  reviewQueue.shift()
+  suspendReviews(intent)
   old.draft.failed=true
   if(!old.draft.sent&&err.status===409)old.draft.conflict=true
   restorePrevious(old)
-  notice(err.message+(old.intent?' Ответ на следующий пост не отправлен.':''))
- }finally{
-  $('reload').disabled=!!handoff
-  voteControls()
+  notice(err.message+(savedDrafts.size?' Следующие ответы остались в черновиках.':''))
+  return
  }
+ reviewQueue.shift()
+ $('reload').disabled=!!lastReview()
+ if(fresh.round!==old.payload.round){
+  suspendReviews()
+  showResults(fresh,'#round')
+  return
+ }
+ const cards=[fresh.current,...(fresh.upcoming||[])]
+ const shown=[...reviewQueue.map(x=>x.previous.current),state.current]
+ if(shown.some((p,i)=>identity(cards[i])!==identity(p))){
+  suspendReviews(lastReview()?.intent||old.intent)
+  applyRound(fresh)
+  draft=null
+  repaint()
+  if(!$('round').hidden)notice('Очередь изменилась. Проверьте текущий пост.')
+  return
+ }
+ // The server cursor advances only after acknowledgement. Keep local undo
+ // snapshots aligned with any newly available posts beyond the visible one.
+ reviewQueue.forEach((item,i)=>{item.previous.upcoming=cards.slice(i+1)})
+ applyRound({...fresh,current:cards[reviewQueue.length],upcoming:cards.slice(reviewQueue.length+1)})
+ countVotes()
+ prefetch()
+ // Free one slot per acknowledgement. A burst should never need to wait
+ // for the entire queue to drain before the next card can open.
+ const tail=lastReview()
+ const intent=old.intent||(state.upcoming.length&&tail?.intent)
+ if(intent&&tail)delete tail.intent
+ voteControls()
+ if(intent)resumeIntent(intent)
+ if(lastReview())flushReviews()
 }
 $('cancelVote').onclick=undoTransition
 window.addEventListener('beforeunload',e=>{
- if(handoff||saving){e.preventDefault();e.returnValue=true}
+ if(lastReview()||saving){e.preventDefault();e.returnValue=true}
 })
 document.addEventListener('visibilitychange',()=>{
  if(!draft||$('round').hidden)return
  const v=currentSlide()?.querySelector('video')
  if(document.hidden){
   trimWarm()
-  if(handoff)commitPrevious()
+  if(lastReview())commitPrevious()
   resetGesture()
   cancelVote()
   if(v&&!v.paused){v.dataset.resume='1';v.pause()}
@@ -853,13 +936,18 @@ $('fast').onchange=()=>{
 function rate(value){
  const b=choices.find(b=>Number(b.dataset.vote)===value)
  if(!draft||b.disabled||$('grid').inert||$('round').hidden||$('zoom').open||document.hidden)return
- if(handoff){
-  handoff.intent={value,index:draft.index}
-  voteControls()
-  commitPrevious()
-  return
- }
+ recordPace()
  const {index,votes}=draft
+ if(lastReview()){
+  const finishes=votes.every((v,i)=>i===index||v!==null)
+  if(finishes&&(!state.upcoming?.length||reviewQueue.length>=6)){
+   lastReview().intent={value,index}
+   voteControls()
+   commitPrevious()
+   return
+  }
+  commitPrevious()
+ }
  const was=votes[index]
  votes[index]=value
  if(!$('fast').checked||draft.failed||draft.deferred){showFrame(index);return}
@@ -897,7 +985,7 @@ $('next').onclick=()=>showFrame(draft.index+1)
 document.addEventListener('keydown',e=>{
  if(!draft||document.fullscreenElement||$('grid').inert||$('round').hidden||$('zoom').open||e.altKey||e.ctrlKey||e.metaKey||e.shiftKey)return
  if(e.key==='Escape'&&(pendingVote||undoable())){undoTransition();return}
- if(handoff?.intent)return
+ if(lastReview()?.intent)return
  if(e.repeat&&(e.key==='Enter'||e.key===' ')&&e.target.closest('#grid button'))e.preventDefault()
  if(e.target.closest('select,input,textarea,video,dialog,[contenteditable]'))return
  if(e.key==='ArrowRight'||e.key==='ArrowLeft'){
@@ -953,7 +1041,7 @@ document.addEventListener('pointerdown',e=>{
  if(!e.isPrimary)resetGesture()
 },true)
 async function saveReview(){
- if(!draft||saving||loading||pendingVote||handoff)return
+ if(!draft||saving||loading||pendingVote||lastReview())return
  const {votes,groups}=draft
  const missing=votes.indexOf(null)
  if(missing!==-1){
@@ -998,6 +1086,7 @@ async function saveReview(){
 $('save').onclick=saveReview
 $('previousRound').querySelector('a').onclick=()=>metrics()
 function showResults(fresh,origin){
+ savedDrafts.clear()
  draft=null
  for(const key of ['round_limit','round','panel','current','reviewed','total','waiting','upcoming','metrics','last_result','versions']){
   state[key]=fresh[key]
@@ -1208,7 +1297,7 @@ $('problems').onclick=e=>{if(e.target.dataset.retry)readFlow({op:'retry',id:+e.t
 $('limitForm').onsubmit=async e=>{
  e.preventDefault()
  const values=Object.fromEntries([...new FormData(e.target)].map(([k,v])=>[k,Math.round(Number(v)*scale(k))]))
- if(loading||saving||handoff){notice('Дождитесь сохранения и повторите.');return}
+ if(loading||saving||lastReview()){notice('Дождитесь сохранения и повторите.');return}
  if(values.round_posts<=state.reviewed&&draft&&!draft.sent&&!draft.conflict&&
     (draft.votes.some(v=>v!==null)||draft.groups.some((g,i)=>g!==state.current?.groups[i]))){
   notice('Этот лимит завершит раунд. Сначала сохраните оценки текущего поста в «Сверке».')
@@ -1235,7 +1324,7 @@ $('limitForm').onsubmit=async e=>{
 function view(){
  stopWaiting()
  trimWarm()
- if(handoff&&location.hash!=='#round')commitPrevious()
+ if(lastReview()&&location.hash!=='#round')commitPrevious()
  if(!state)return
  const id=location.hash.slice(1)
  if((id==='training')!==training){
@@ -1259,7 +1348,7 @@ function positionReview(){
  }
 }
 async function load(msg=''){
- if(saving||loading||handoff)return
+ if(saving||loading||lastReview())return
  stopWaiting()
  cancelVote()
  loading++
