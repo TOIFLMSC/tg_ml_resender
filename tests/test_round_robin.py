@@ -114,14 +114,20 @@ async def test_review_rotates_after_save_only(tmp_path):
             s.predict(post, "cpu", [0.8], ["-"])
     s.db.close()
     async with TestClient(TestServer(make_app(tmp_path, CFG)), headers=HEADERS) as c:
-        for expected in ["0", "4", "1", "5", "2"]:
+        order = ["0", "4", "1", "5", "2"]
+        for i, expected in enumerate(order):
             full = await (await c.get("/api/state")).json()
             quick = await (await c.get("/api/state?scope=round")).json()
-            fields = ("round", "panel", "reviewed", "round_limit", "current", "total")
+            fields = ("round", "panel", "reviewed", "round_limit", "current", "upcoming", "total")
             assert quick == {k: full[k] for k in fields}
             assert quick["current"]["id"] == expected
+            assert [p["id"] for p in quick["upcoming"]] == order[i + 1 : i + 3]
+            assert all("scores" not in p for p in quick["upcoming"])
             vote = {"id": expected, "revision": 0, "round": 1, "votes": [1], "groups": ["-"]}
-            assert (await c.post("/api/review", json=vote)).status == 200
+            response = await c.post("/api/review", json=vote)
+            assert response.status == 200
+            fresh = (await response.json())["review_state"]
+            assert fresh == await (await c.get("/api/state?scope=round")).json()
 
 
 async def test_channel_removed_during_fetch(tmp_path):
@@ -336,3 +342,30 @@ async def test_waiting_summary_tracks_only_closed_labels_and_eligible_posts(tmp_
     async with TestClient(TestServer(make_app(tmp_path, cfg)), headers=HEADERS) as c:
         w = (await (await c.get("/api/state?scope=round")).json())["waiting"]
         assert (w["trained"], w["reused"], w["scored"]) == (0, 0, 0)
+
+
+async def test_prefetch_bounded_and_read_only(tmp_path):
+    s = Store(tmp_path)
+    s.flow.control("limits", {"values": {"round_posts": 2}})
+    for i in range(4):
+        s.add(str(i), "-1", i, False, [{**items(1)[0], "key": f"{i:064x}"}])
+        s.predict(str(i), "cpu", [0.8], ["-"])
+    key = f"{1:064x}"
+    with s.db:
+        s.db.execute(
+            """INSERT INTO parts(post,history,slot,key,stage,tries,retry)
+                      VALUES('1',0,1,?,'completed',3,123)""",
+            (key,),
+        )
+    s.db.close()
+    async with TestClient(TestServer(make_app(tmp_path, CFG)), headers=HEADERS) as c:
+        quick = await (await c.get("/api/state?scope=round")).json()
+        assert [p["id"] for p in quick["upcoming"]] == ["1"]
+        assert (await c.get(f"/api/media/{key}?warm=1")).status == 404
+    s = Store(tmp_path)
+    assert tuple(s.db.execute("SELECT stage,tries,retry FROM parts").fetchone()) == (
+        "completed",
+        3,
+        123,
+    )
+    s.db.close()

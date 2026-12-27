@@ -133,6 +133,14 @@ def make_app(root, cfg):
         key = req.match_info["key"]
         if not KEY.fullmatch(key):
             raise web.HTTPNotFound()
+        if req.query.get("warm") == "1":
+            # Speculation must not enqueue a restoration or fetch an original.
+            path = db.flow.preview / key
+            if not path.is_file() or path.stat().st_size > 2_500_000:
+                raise web.HTTPNotFound()
+            with path.open("rb") as f:
+                mime = "image/webp" if f.read(4) == b"RIFF" else "video/mp4"
+            return web.FileResponse(path, headers={"Content-Type": mime})
         if (
             not req.path.startswith("/api/worker/")
             and sql.execute("SELECT 1 FROM parts WHERE key=?", (key,)).fetchone()
@@ -165,13 +173,13 @@ def make_app(root, cfg):
             db.flow.control(data["op"], data)
         return web.json_response(db.flow.status())
 
-    def candidates():
+    def candidates(after=None):
         auto = db.get("mode") == "auto"
         for row in sql.execute(
             """SELECT id FROM posts WHERE history=0 AND invalid=0 AND review IS NULL
             AND NOT EXISTS(SELECT 1 FROM offers WHERE post=posts.id)
             ORDER BY source<=?,source,stamp,rowid""",
-            (db.get("last_reviewed_source", ""),),
+            (db.get("last_reviewed_source", "") if after is None else after,),
         ):
             if not auto or db.get("audit:" + row[0]):
                 yield row[0]
@@ -269,33 +277,42 @@ def make_app(root, cfg):
         panel = db.get("panel", [])
         reviewed = db.reviewed()
         round_limit = db.flow.limits["round_posts"]
-        post = (
-            next((p for p in candidates() if db.ready(p)), None)
-            if reviewed < round_limit
-            and (panel or not cfg.get("collection_allowed", cfg.get("processing_enabled")))
-            else None
-        )
-        current = None
-        if post:
-            p = db.post(post)
-            pred = sql.execute(
-                "SELECT series FROM predictions WHERE post=? ORDER BY version=? DESC LIMIT 1",
-                (p["id"], db.get("model")),
-            ).fetchone()
-            current = {
-                "id": p["id"],
-                "revision": p["revision"],
-                "items": p["items"],
-                "groups": ["-"]
-                if len(p["items"]) == 1
-                else (json.loads(pred[0]) if pred else ["?"] * len(p["items"])),
-            }
+        cards = []
+        chosen = set()
+        after = None
+        if panel or not cfg.get("collection_allowed", cfg.get("processing_enabled")):
+            for _ in range(min(3, round_limit - reviewed)):
+                post = next((p for p in candidates(after) if p not in chosen and db.ready(p)), None)
+                if post is None:
+                    break
+                p = db.post(post)
+                chosen.add(post)
+                after = p["source"]
+                pred = sql.execute(
+                    "SELECT series FROM predictions WHERE post=? ORDER BY version=? DESC LIMIT 1",
+                    (p["id"], db.get("model")),
+                ).fetchone()
+                cards.append(
+                    {
+                        "id": p["id"],
+                        "revision": p["revision"],
+                        "items": [
+                            {k: it[k] for k in ("key", "kind", "pos", "mime") if k in it}
+                            for it in p["items"]
+                        ],
+                        "groups": ["-"]
+                        if len(p["items"]) == 1
+                        else (json.loads(pred[0]) if pred else ["?"] * len(p["items"])),
+                    }
+                )
+        current = cards[0] if cards else None
         result = {
             "round": db.get("round", 1),
             "panel": panel,
             "reviewed": reviewed,
             "round_limit": round_limit,
             "current": current,
+            "upcoming": cards[1:],
             "total": sql.execute(
                 "SELECT count(*) FROM posts WHERE history=0 AND invalid=0"
             ).fetchone()[0],
@@ -413,9 +430,12 @@ def make_app(root, cfg):
                 cfg.get("collection_allowed", cfg.get("processing_enabled")) and not db.get("panel")
             ) or not db.ready(data["id"]):
                 raise Conflict("Ожидаем прогнозы моделей")
+            if db.get("mode") == "auto" and not db.get("audit:" + data["id"]):
+                raise Conflict("Пост больше не участвует в сверке")
             db.review(data["id"], data["revision"], data["votes"], data["groups"])
             if db.get("mode") == "auto":
                 db.flow.decision(data["id"])
+            return web.json_response({"ok": True, "review_state": round_state()})
         elif name == "close":
             # Retain explicit early close for older API clients.
             with sql:

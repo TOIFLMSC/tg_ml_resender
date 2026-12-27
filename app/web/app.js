@@ -9,6 +9,8 @@ if(/^#login=[A-Za-z0-9_-]{32,120}$/.test(location.hash)){
 }
 function notice(s){$('alert').hidden=!s;$('alert').textContent=s}
 async function request(path,data,signal){
+ if(data&&path!=='review'&&(handoff||saving))throw Error('Дождитесь сохранения оценки и повторите.')
+ if(path==='review'&&!signal&&AbortSignal.timeout)signal=AbortSignal.timeout(15000)
  const r=await fetch('/api/'+path,{method:data?'POST':'GET',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:data?JSON.stringify(data):undefined,signal})
  if(!r.ok){
   const error=Error(r.status===401?'Проверьте ключ доступа':r.status===409?await r.text():'Запрос не выполнен. Повторите попытку.')
@@ -391,6 +393,48 @@ function mountPlayer(video,label){
  label.replaceWith(player)
  playSlide(player.parentElement)
 }
+// Only bounded, private previews. No storage or speculative media restoration.
+const warmMedia=new Map()
+function trimWarm(keep=new Set()){
+ for(const [id,entry] of warmMedia)if(!keep.has(id)){
+  entry.controller.abort()
+  warmMedia.delete(id)
+ }
+}
+function prefetch(){
+ if(!state||document.hidden||$('round').hidden||!state.current)return
+ const [first,second]=state.upcoming||[]
+ const ids=new Set([first?.items[0],second?.items[0],...(first?.items.slice(1,3)||[])]
+  .filter(Boolean).map(m=>m.key))
+ trimWarm(ids)
+ if(navigator.connection?.saveData)return
+ for(const id of ids){
+  if(warmMedia.has(id))continue
+  const controller=new AbortController()
+  const entry={controller}
+  const timer=setTimeout(()=>controller.abort(),12000)
+  entry.blob=fetch('/api/media/'+id+'?warm=1',{
+   headers:{Authorization:'Bearer '+key},signal:controller.signal,priority:'low',cache:'no-store'
+  }).then(async r=>{
+   if(!r.ok||Number(r.headers.get('Content-Length'))>2500000)return null
+   const blob=await r.blob()
+   return blob.size&&blob.size<=2500000?blob:null
+  }).catch(()=>null).finally(()=>clearTimeout(timer))
+  warmMedia.set(id,entry)
+ }
+}
+async function readMedia(item,gen,zoom){
+ const entry=zoom&&warmMedia.get(item.key)
+ if(entry){
+  warmMedia.delete(item.key)
+  const data=await entry.blob
+  if(data)return data
+ }
+ if(gen!==generation)throw Error()
+ const response=await fetch('/api/media/'+item.key,{headers:{Authorization:'Bearer '+key}})
+ if(!response.ok)throw Error()
+ return response.blob()
+}
 async function media(item,container,{thumb,zoom=false}={}){
  const gen=generation
  container.dataset.ready='loading'
@@ -400,6 +444,7 @@ async function media(item,container,{thumb,zoom=false}={}){
   if(gen!==generation||!container.isConnected)return
   container.dataset.ready='failed'
   voteControls()
+  if(zoom&&!container.hidden)prefetch()
   label.textContent='Не удалось открыть файл. '
   const retry=document.createElement('button')
   retry.textContent='Повторить'
@@ -409,9 +454,7 @@ async function media(item,container,{thumb,zoom=false}={}){
   if(thumb)thumb.textContent='!'
  }
  try{
-  const r=await fetch('/api/media/'+item.key,{headers:{Authorization:'Bearer '+key}})
-  if(!r.ok)throw Error()
-  const data=await r.blob()
+  const data=await readMedia(item,gen,zoom)
   if(gen!==generation||!container.isConnected)return
   const fallback=item.kind==='video'||item.mime==='video/mp4'?'video/mp4':item.kind==='animation'?'image/gif':'image/jpeg'
   const type=['image/webp','video/mp4','image/gif','image/jpeg'].includes(data.type)?data.type:fallback
@@ -428,6 +471,7 @@ async function media(item,container,{thumb,zoom=false}={}){
     if(gen!==generation||!container.isConnected)return
     container.dataset.ready='true'
     voteControls()
+    if(!container.hidden)prefetch()
    },{once:true})
   }
   element.src=url
@@ -573,14 +617,13 @@ function round(){
  stopWaiting()
  const p=state.current
  const full=state.reviewed>=state.round_limit
- $('roundInfo').textContent='Раунд '+state.round+(state.panel.length?' · Моделей в раунде '+state.panel.length:'')
- $('roundCount').textContent='Проверено постов · '+state.reviewed+' из '+state.round_limit
- $('roundBar').max=state.round_limit
- $('roundBar').value=state.reviewed
+ $('roundInfo').textContent='Раунд '+state.round+(state.panel.length?' · Моделей '+state.panel.length:'')
+ countVotes()
  const preparing=!p&&!full&&!!state.waiting
  $('roundWait').hidden=!preparing
  $('grid').hidden=!p;$('emptyRound').hidden=!!p||preparing
  if(!p){
+  trimWarm()
   draft=null
   if(preparing)renderPreparation(state.waiting)
   scheduleWait()
@@ -610,6 +653,7 @@ function round(){
  showFrame(draft.index)
 }
 function showFrame(index){
+ if(handoff?.intent&&draft.index!==index)return
  const {votes,groups,undo}=draft
  const count=votes.length
  if(index<0||index>=count)return
@@ -624,9 +668,12 @@ function showFrame(index){
  $('previous').disabled=index===0
  $('next').disabled=index===count-1
  $('series').value=groups[index]
- $('allDifferent').textContent=undo?'Отменить':'Все разные'
- $('allDifferent').setAttribute('aria-label',undo?'Отменить «Все разные»':'Все разные для всего альбома')
- $('allDifferent').title=undo?'Вернуть прежние съёмки':'Пометить каждое вложение как отдельную съёмку'
+ for(const [id,name,group] of [['allDifferent','Все разные','-'],['allSame','Одна серия','A']]){
+  const revert=undo?.group===group
+  $(id).textContent=revert?'Отменить':name
+  $(id).setAttribute('aria-label',revert?'Отменить «'+name+'»':name+' для всего альбома')
+  $(id).title=revert?'Вернуть прежние съёмки':group==='A'?'Весь альбом в серию A':'Каждое вложение отдельно'
+ }
  $('progress').textContent=count>1?'Осталось оценить '+votes.filter(x=>x===null).length+' из '+count:''
  choices.forEach(b=>b.setAttribute('aria-pressed',votes[index]===Number(b.dataset.vote)))
  for(let i=0;i<count;i++){
@@ -642,6 +689,7 @@ function showFrame(index){
   frame.lastChild.textContent=(i+1)+' · '+(groups[i]==='-'?'—':groups[i])
  }
  if(changed)playSlide(currentSlide())
+ if(currentSlide()?.dataset.ready==='true')prefetch()
 }
 let pendingVote=null,gesture=null,saving=false,loading=0
 $('fast').checked=sessionStorage.getItem('fastReview')!=='off'
@@ -652,27 +700,29 @@ function voteControls(){
  const slide=currentSlide()
  const ready=slide?.dataset.ready==='true'
  const sent=draft.sent||draft.conflict
- const waiting=!!pendingVote
+ const waiting=!!pendingVote||!!handoff?.intent
  for(const b of choices){
   const skipError=slide?.dataset.ready==='failed'&&b.dataset.vote==='0'
   b.disabled=(!ready&&!skipError)||waiting||sent||!!loading||saving
  }
- $('series').disabled=$('allDifferent').disabled=!!sent
- $('cancelVote').hidden=!waiting
- $('voteKeys').hidden=waiting
- $('fast').disabled=waiting||sent
- $('save').hidden=fast&&!draft.failed&&!sent
+ $('series').disabled=$('allSame').disabled=$('allDifferent').disabled=!!sent||!!handoff?.intent
+ $('cancelVote').hidden=!(pendingVote||undoable())
+ $('voteKeys').hidden=!$('cancelVote').hidden
+ $('fast').disabled=waiting||sent||!!handoff
+ $('save').hidden=fast&&!draft.failed&&!draft.deferred&&!sent
  $('save').textContent=draft.conflict?'Обновить сверку':sent?'Загрузить следующий пост':'Сохранить и продолжить'
  const surface=slide?.querySelector('.expand,.screen')
  const hint=draft.conflict?'Сверка изменилась. Обновите пост перед продолжением.':
   sent?'Оценки сохранены. Загрузите следующий пост.':
   saving?'Сохраняем оценки…':
+  handoff?.sending?'Сохраняем предыдущий пост…':
+  handoff?'Предыдущую оценку можно отменить · Esc':
   waiting?'Сохраняем через секунду. Esc — отменить.':
+  draft.deferred?'Ответ в черновике. Проверьте и сохраните пост.':
   draft.failed?'Не удалось сохранить. Проверьте оценки и повторите.':
   slide?.dataset.ready==='failed'?'Повторите загрузку или пропустите вложение.':
   !fast?(surface&&draft.votes.length>1?'Свайп листает кадры. ':'')+'Сохраните оценки вручную.':
-  (surface?'Свайп влево — нет, вправо — да. ':'')+
-   (draft.votes.length===1?'Оценка сохранится автоматически.':'Последняя оценка сохранит весь альбом.')
+  (surface?'Свайп влево — нет, вправо — да.':'')
  if($('voteHint').textContent!==hint)$('voteHint').textContent=hint
 }
 function cancelVote(redraw=true){
@@ -682,15 +732,119 @@ function cancelVote(redraw=true){
  pendingVote=null
  if(redraw)showFrame(draft.index)
 }
-$('cancelVote').onclick=()=>cancelVote()
+// At most one unconfirmed post. Never send a vote for a speculative successor.
+let handoff=null
+function reviewData(){
+ return {id:state.current.id,revision:state.current.revision,round:state.round,
+  votes:[...draft.votes],groups:[...draft.groups]}
+}
+function identity(post){
+ return post&&JSON.stringify([post.id,post.revision,post.items.map(i=>i.key)])
+}
+function repaint(){
+ if(!$('round').hidden){clearMedia();round()}
+}
+function undoable(){
+ return handoff&&!handoff.sending
+}
+function restorePrevious(old){
+ Object.assign(state,old.previous)
+ draft=old.draft
+ handoff=null
+ $('reload').disabled=false
+ repaint()
+}
+function undoTransition(){
+ if(!undoable()){cancelVote();return}
+ const old=handoff
+ clearTimeout(old.timer)
+ old.draft.votes[old.draft.index]=old.was
+ restorePrevious(old)
+}
+function advance(was){
+ const previous={current:state.current,upcoming:state.upcoming}
+ handoff={previous,draft,was,payload:reviewData(),timer:setTimeout(commitPrevious,850)}
+ state.current=state.upcoming[0]
+ state.upcoming=state.upcoming.slice(1)
+ $('reload').disabled=true
+ notice('')
+ repaint()
+}
+function applyRound(fresh){
+ Object.assign(state,{waiting:null,upcoming:[]},fresh)
+ invalidate()
+}
+function countVotes(){
+ $('roundCount').textContent='Проверено постов · '+state.reviewed+' из '+state.round_limit
+ $('roundBar').max=state.round_limit
+ $('roundBar').value=state.reviewed
+}
+async function commitPrevious(){
+ const old=handoff
+ if(!old||old.sending)return
+ clearTimeout(old.timer)
+ old.sending=true
+ voteControls()
+ try{
+  const reply=await request('review',old.payload)
+  old.draft.sent=true
+  const fresh=reply.review_state||await request('state?scope=round')
+  if(fresh.round!==old.payload.round){
+   const full=await request('state')
+   handoff=null
+   showResults(full,'#round')
+   return
+  }
+  const matched=identity(fresh.current)===identity(state.current)
+  handoff=null
+  applyRound(fresh)
+  if(!matched){
+   draft=null
+   repaint()
+   if(!$('round').hidden)notice('Очередь изменилась. Проверьте текущий пост.')
+   return
+  }
+  countVotes()
+  prefetch()
+  voteControls()
+  if(old.intent){
+   const {index,value}=old.intent
+   const choice=choices.find(b=>Number(b.dataset.vote)===value)
+   if(index===draft.index&&!$('round').hidden&&!document.hidden&&!$('zoom').open&&!choice.disabled){
+    rate(value)
+   }else{
+    draft.votes[index]=value
+    draft.deferred=true
+    if(!$('round').hidden)showFrame(draft.index)
+   }
+  }
+ }catch(err){
+  old.draft.failed=true
+  if(!old.draft.sent&&err.status===409)old.draft.conflict=true
+  restorePrevious(old)
+  notice(err.message+(old.intent?' Ответ на следующий пост не отправлен.':''))
+ }finally{
+  $('reload').disabled=!!handoff
+  voteControls()
+ }
+}
+$('cancelVote').onclick=undoTransition
+window.addEventListener('beforeunload',e=>{
+ if(handoff||saving){e.preventDefault();e.returnValue=true}
+})
 document.addEventListener('visibilitychange',()=>{
  if(!draft||$('round').hidden)return
  const v=currentSlide()?.querySelector('video')
  if(document.hidden){
+  trimWarm()
+  if(handoff)commitPrevious()
   resetGesture()
   cancelVote()
   if(v&&!v.paused){v.dataset.resume='1';v.pause()}
- }else if(v?.dataset.resume){delete v.dataset.resume;playSlide(currentSlide())}
+ }else{
+  prefetch()
+  if(v?.dataset.resume){delete v.dataset.resume;playSlide(currentSlide())}
+ }
 })
 $('fast').onchange=()=>{
  sessionStorage.setItem('fastReview',$('fast').checked?'on':'off')
@@ -699,12 +853,19 @@ $('fast').onchange=()=>{
 function rate(value){
  const b=choices.find(b=>Number(b.dataset.vote)===value)
  if(!draft||b.disabled||$('grid').inert||$('round').hidden||$('zoom').open||document.hidden)return
+ if(handoff){
+  handoff.intent={value,index:draft.index}
+  voteControls()
+  commitPrevious()
+  return
+ }
  const {index,votes}=draft
  const was=votes[index]
  votes[index]=value
- if(!$('fast').checked||draft.failed){showFrame(index);return}
+ if(!$('fast').checked||draft.failed||draft.deferred){showFrame(index);return}
  const next=votes.indexOf(null,index+1)
  if(votes.includes(null)){showFrame(next<0?votes.indexOf(null):next);return}
+ if(state.upcoming?.length){advance(was);return}
  showFrame(index)
  pendingVote={index,was,timer:setTimeout(()=>{
   if(document.hidden||location.hash!=='#round'){cancelVote();return}
@@ -724,16 +885,19 @@ $('series').onchange=e=>{
  draft.undo=null
  showFrame(draft.index)
 }
-$('allDifferent').onclick=()=>{
- if(draft.undo){draft.groups=draft.undo;draft.undo=null}
- else{draft.undo=draft.groups;draft.groups=draft.groups.map(()=>'-')}
+function groupAlbum(group){
+ if(draft.undo?.group===group){draft.groups=draft.undo.groups;draft.undo=null}
+ else{draft.undo={groups:draft.groups,group};draft.groups=draft.groups.map(()=>group)}
  showFrame(draft.index)
 }
+$('allDifferent').onclick=()=>groupAlbum('-')
+$('allSame').onclick=()=>groupAlbum('A')
 $('previous').onclick=()=>showFrame(draft.index-1)
 $('next').onclick=()=>showFrame(draft.index+1)
 document.addEventListener('keydown',e=>{
  if(!draft||document.fullscreenElement||$('grid').inert||$('round').hidden||$('zoom').open||e.altKey||e.ctrlKey||e.metaKey||e.shiftKey)return
- if(e.key==='Escape'&&pendingVote){cancelVote();return}
+ if(e.key==='Escape'&&(pendingVote||undoable())){undoTransition();return}
+ if(handoff?.intent)return
  if(e.repeat&&(e.key==='Enter'||e.key===' ')&&e.target.closest('#grid button'))e.preventDefault()
  if(e.target.closest('select,input,textarea,video,dialog,[contenteditable]'))return
  if(e.key==='ArrowRight'||e.key==='ArrowLeft'){
@@ -745,6 +909,7 @@ document.addEventListener('keydown',e=>{
  }
 })
 function resetGesture(){
+ if(gesture)gesture.button.style.removeProperty('transform')
  gesture=null
  delete $('viewer').dataset.swipe
 }
@@ -764,6 +929,11 @@ function bindSwipe(button){
  }
  button.onpointermove=e=>{
   const d=direction(e)
+  if(gesture?.button===button&&dragged&&!matchMedia('(prefers-reduced-motion: reduce)').matches){
+   const dx=Math.max(-140,Math.min(140,e.clientX-gesture.x))
+   const shift=Math.abs(dx)>Math.abs(e.clientY-gesture.y)?dx:0
+   button.style.transform='translateX('+shift*.52+'px) rotate('+shift*.028+'deg)'
+  }
   if(d&&$('fast').checked)$('viewer').dataset.swipe=d>0?'Да':'Нет'
   else delete $('viewer').dataset.swipe
  }
@@ -783,7 +953,7 @@ document.addEventListener('pointerdown',e=>{
  if(!e.isPrimary)resetGesture()
 },true)
 async function saveReview(){
- if(!draft||saving||loading||pendingVote)return
+ if(!draft||saving||loading||pendingVote||handoff)return
  const {votes,groups}=draft
  const missing=votes.indexOf(null)
  if(missing!==-1){
@@ -798,18 +968,18 @@ async function saveReview(){
  notice('')
  voteControls()
  try{
+  let reply
   if(!draft.sent&&!draft.conflict){
-   await request('review',{id:state.current.id,revision:state.current.revision,round:state.round,votes,groups})
+   reply=await request('review',reviewData())
    draft.sent=true
   }
-  const fresh=await request('state?scope=round')
+  const fresh=reply?.review_state||await request('state?scope=round')
   if(fresh.round!==state.round){
    showResults(await request('state'),'#round')
    return
   }
-  Object.assign(state,{waiting:null},fresh)
+  applyRound(fresh)
   draft=null
-  invalidate()
   if(!$('round').hidden){clearMedia();round()}
   $('status').textContent='Сверка обновлена. Публикаций нет.'
  }catch(err){
@@ -829,7 +999,7 @@ $('save').onclick=saveReview
 $('previousRound').querySelector('a').onclick=()=>metrics()
 function showResults(fresh,origin){
  draft=null
- for(const key of ['round_limit','round','panel','current','reviewed','total','waiting','metrics','last_result','versions']){
+ for(const key of ['round_limit','round','panel','current','reviewed','total','waiting','upcoming','metrics','last_result','versions']){
   state[key]=fresh[key]
  }
  modelOptions($('model').value)
@@ -1038,7 +1208,7 @@ $('problems').onclick=e=>{if(e.target.dataset.retry)readFlow({op:'retry',id:+e.t
 $('limitForm').onsubmit=async e=>{
  e.preventDefault()
  const values=Object.fromEntries([...new FormData(e.target)].map(([k,v])=>[k,Math.round(Number(v)*scale(k))]))
- if(loading||saving){notice('Дождитесь сохранения и повторите.');return}
+ if(loading||saving||handoff){notice('Дождитесь сохранения и повторите.');return}
  if(values.round_posts<=state.reviewed&&draft&&!draft.sent&&!draft.conflict&&
     (draft.votes.some(v=>v!==null)||draft.groups.some((g,i)=>g!==state.current?.groups[i]))){
   notice('Этот лимит завершит раунд. Сначала сохраните оценки текущего поста в «Сверке».')
@@ -1055,7 +1225,7 @@ $('limitForm').onsubmit=async e=>{
     showResults(fresh,'#collection')
     return
    }
-   for(const k of ['round_limit','round','panel','current','reviewed','total','waiting'])state[k]=fresh[k]
+   for(const k of ['round_limit','round','panel','current','reviewed','total','waiting','upcoming'])state[k]=fresh[k]
    if(!$('round').hidden){clearMedia();round()}
   }
   $('limitsBox').open=false;notice('');$('status').textContent='Лимиты сохранены'
@@ -1064,6 +1234,8 @@ $('limitForm').onsubmit=async e=>{
 }
 function view(){
  stopWaiting()
+ trimWarm()
+ if(handoff&&location.hash!=='#round')commitPrevious()
  if(!state)return
  const id=location.hash.slice(1)
  if((id==='training')!==training){
@@ -1087,7 +1259,7 @@ function positionReview(){
  }
 }
 async function load(msg=''){
- if(saving||loading)return
+ if(saving||loading||handoff)return
  stopWaiting()
  cancelVote()
  loading++

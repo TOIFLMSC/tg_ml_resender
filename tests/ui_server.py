@@ -43,6 +43,8 @@ async def start():
         raw = b.getvalue()
         key = hashlib.sha256(raw).hexdigest()
         (s.media / key).write_bytes(raw)
+        with Image.open(io.BytesIO(raw)) as image:
+            image.save(s.flow.preview / key, "WEBP")
         data.append(
             {"key": key, "kind": "photo", "pos": i + 1, "bytes": len(raw), "mime": "image/jpeg"}
         )

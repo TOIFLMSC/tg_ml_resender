@@ -115,22 +115,47 @@ input[type=date]:invalid{border-color:#a72e1e}
 #shoot{display:flex;align-items:center;gap:10px;padding:14px 0;border-block:1px solid var(--line);margin-bottom:4px}
 #shoot label{font-weight:600}
 #series{flex:1;min-width:0;background:white;padding-inline:8px}
-#allDifferent{font-size:15px;padding-inline:10px;min-width:112px}
-#grid .votes{gap:8px;touch-action:manipulation}
-#grid .votes button{border-radius:7px;border:1px solid #87938d;font-size:16px;flex:1;min-height:54px}
-#grid .votes [data-vote="0"]{flex:1.35}
-#grid .votes [data-vote="-1"]{color:#89372b;border-color:#bb8177;background:#fff5f2}
-#grid .votes [data-vote="1"]{color:#08634d;border-color:#649c88;background:#e8f5ed}
-#grid .votes button:enabled:hover{box-shadow:inset 0 0 0 1px currentColor}
-#grid .votes [data-vote="-1"][aria-pressed=true]{background:#83362b;color:white}
-#grid .votes [data-vote="1"][aria-pressed=true]{background:var(--accent);color:white}
-#grid .votes [data-vote="0"][aria-pressed=true]{background:#46514e}
-#grid .votes [data-vote="-1"]::before{content:'← ';font-weight:700}
-#grid .votes [data-vote="1"]::after{content:' →';font-weight:700}
+#shoot{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+#series{grid-column:2}
+#shoot button{font-size:15px;padding-inline:6px}
+#allSame{grid-column:1}
+#grid .votes{align-items:end;justify-content:space-between;touch-action:manipulation;gap:6px}
+#grid .votes button{--tone:#414e49;--circle:70px;--tint:#e4e9e6;flex:1;display:grid;justify-items:center;gap:6px;min-width:0;border:0;border-radius:12px;background:transparent;color:var(--tone);font-size:15px;font-weight:600;padding:6px 0}
+#grid .votes button::before,#grid .votes button::after{content:none}
+#grid .votes [data-vote="-1"]{--tone:#b13736;--tint:#f9e1df}
+#grid .votes [data-vote="1"]{--tone:#04684f;--tint:#d5eee2}
+#grid .votes button[aria-pressed=true]{box-shadow:none}
+#grid .votes [data-vote="0"] svg{width:44%;height:44%}
+.votes button span{width:var(--circle);height:var(--circle);border-radius:50%;background:var(--tint);display:grid;place-items:center;box-shadow:inset 0 0 0 1px #18251e14}
+.votes svg{width:52%;height:52%;stroke:currentColor;fill:none;stroke-linecap:round;stroke-linejoin:round;stroke-width:2.65}
+#grid .votes button:is([aria-pressed=true],:active) span{color:white;background:var(--tone)}
+@media(hover:hover){#grid .votes button:enabled:hover span{box-shadow:inset 0 0 0 2px var(--tone)}}
+@media(prefers-reduced-motion:no-preference){
+ .votes button span{transition:transform .12s ease-out}
+ .votes button:enabled:active span{transform:scale(.9)}
+ #viewer>div:not([hidden]) .expand,#viewer>div:not([hidden]) .player{animation:reviewIn .14s ease-out}
+ @keyframes reviewIn{from{opacity:.78}to{opacity:1}}
+}
+#viewer{border-radius:14px;align-self:start;height:clamp(430px,calc(100svh - 247px),850px);min-height:0}
+#grid{align-items:start}
+#round:has(#grid:not([hidden])) .roundLine{margin-bottom:12px}
+#round:has(#grid:not([hidden])) h1{font-size:30px}
+main:has(#grid:not([hidden])){padding-top:14px}
+main:has(#grid:not([hidden])) #status:empty{display:none}
+#grid .decisions{gap:10px}
+#voteHint{line-height:1.4}
+.saveReview{padding-bottom:2px}
+#grid .saveReview .row{min-height:44px}
+#grid #cancelVote{min-height:44px}
+#grid #shoot label{font-size:15px}
+@media(min-width:731px){
+ #grid #viewer:has(.player){background:#1d2220}
+ #grid .player:not(:fullscreen){height:100%;border-radius:0}
+}
 .saveReview label{display:flex;align-items:center;gap:8px;cursor:pointer;font-weight:600;font-size:15px;min-height:42px}
 #fast{width:18px;height:18px;margin:0}
 #cancelVote{padding:4px 12px;min-height:40px;background:white}
-#voteHint{min-height:2.9em}
+#voteHint{min-height:1.5em}
 #save{width:100%;padding:10px 8px;margin-top:6px}
 #browse,.reviewNote{padding-top:10px;border-top:1px solid var(--line)}
 #shoot{border-bottom:0;margin-bottom:0;padding-bottom:0}
@@ -139,8 +164,24 @@ input[type=date]:invalid{border-color:#a72e1e}
 #viewer[data-swipe="Да"]::after{background:var(--accent);left:auto;right:16px}
 @media(max-width:730px){
  #grid{grid-template-columns:minmax(0,1fr);gap:8px}
- #viewer{min-height:clamp(195px,34svh,440px)}
- #grid .votes button{min-height:46px}
+ #viewer{height:clamp(230px,40svh,520px)}
+ #grid .votes button{--circle:56px;font-size:14px;padding:0;gap:3px}
+ #grid .votes [data-vote="0"]{--circle:56px}
+ #grid .decisions{gap:6px}
+ #voteTitle{font-size:16px}
+ #grid #voteHint{min-height:1.45em}
+ #grid #shoot{padding-top:4px}
+ #grid #browse{padding-top:5px}
+ #grid #frames span{height:clamp(40px,6svh,58px)}
+ #grid #shoot{grid-template-columns:1fr 1fr 1fr;gap:5px}
+ #grid #shoot label{position:absolute;width:1px;height:1px;clip-path:inset(50%);overflow:hidden}
+ #grid #shoot button,#grid #series{font-size:13px;min-width:0;padding:0 3px;grid-column:auto;width:100%}
+ #grid .saveReview{display:contents}
+ #grid #save{order:1}
+ #grid .reviewNote{order:2}
+ #grid #voteHint{line-height:1.25}
+ #grid #viewer{height:clamp(244px,min(44svh,calc(100svh - 475px)),520px)}
+ #grid:has(#frames button:nth-child(6)):has(#fast:not(:checked)) #viewer{height:clamp(200px,calc(100svh - 526px),440px)}
  .decisions{gap:8px}
  #frames{gap:7px;margin-bottom:2px}
  #frames small{font-size:12px;line-height:19px}
@@ -161,8 +202,7 @@ input[type=date]:invalid{border-color:#a72e1e}
 
 #round button:disabled{cursor:default;opacity:.55}
 #frames .sameShoot{box-shadow:0 0 0 2px #f6f6f2,0 0 0 4px #6c9588}
-#grid .votes [data-vote="1"][aria-pressed=true]::before{content:none}
-#grid .votes [data-vote="0"][aria-pressed=true]::before{content:'» '}
+
 #grid{scroll-margin-block:12px}
 @media(max-width:730px){
  #progress{font-size:13px}

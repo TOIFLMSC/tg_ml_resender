@@ -67,9 +67,9 @@
  <div class="decisions">
   <div class="row"><strong id="voteTitle">Нравится?</strong><small id="progress" role="status"></small></div>
   <div class="votes" role="group" aria-labelledby="voteTitle">
-   <button data-vote="-1" aria-keyshortcuts="1">Нет</button>
-   <button data-vote="0" aria-keyshortcuts="2">Пропустить</button>
-   <button data-vote="1" aria-keyshortcuts="3">Да</button>
+   <button data-vote="-1" aria-keyshortcuts="1" title="Нет (1)"><span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></span>Нет</button>
+   <button data-vote="0" aria-keyshortcuts="2" title="Пропустить (2)"><span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 6 6-6 6m7-12 6 6-6 6"/></svg></span>Пропустить</button>
+   <button data-vote="1" aria-keyshortcuts="3" title="Да (3)"><span><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" stroke="none" d="M12 21C10 19 2 14 2 8.5A5.5 5.5 0 0 1 12 5.3 5.5 5.5 0 0 1 22 8.5C22 14 14 19 12 21Z"/></svg></span>Да</button>
   </div>
   <div class="saveReview">
    <div class="row">
@@ -91,9 +91,10 @@
   <div id="shoot">
    <label for="series">Съёмка</label>
    <select id="series"></select>
+   <button id="allSame" title="Отметить весь альбом как серию A">Одна серия</button>
    <button id="allDifferent" title="Пометить каждое вложение как отдельную съёмку">Все разные</button>
   </div>
-  <small class="reviewNote">Только для обучения. Без публикации в Telegram.</small>
+  <small class="reviewNote">Оценки идут в обучение. Публикаций нет.</small>
  </div>
 </div></section>
 <section id="quality" hidden>

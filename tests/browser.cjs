@@ -306,6 +306,89 @@ await click('#save')
 await page.waitForFunction(()=>state.current?.id==='fixture')
 assert.equal(saved.length,5)
 await page.unroute('**/api/review')
+// Previews are available before the previous review reaches the server.
+const deck=waitingFixture.items.map((item,i)=>({id:'deck'+i,items:[item],revision:0,groups:['-']}))
+const deckState=i=>({round:1,round_limit:50,reviewed:i,panel:['fixture-cpu'],total:4,
+ current:deck[i],upcoming:deck.slice(i+1,i+3)})
+const fixtureState=await page.evaluate(()=>({current:state.current,upcoming:state.upcoming,reviewed:state.reviewed,total:state.total}))
+const coldRequests=[],deckWrites=[]
+const trackDeck=r=>{coldRequests.push(r.request().url());return r.continue()}
+await page.route('**/api/media/**',trackDeck)
+let releaseFirst
+const stalled=new Promise(r=>{releaseFirst=r})
+await page.route('**/api/review',async route=>{
+ const payload=route.request().postDataJSON()
+ deckWrites.push(payload)
+ if(deckWrites.length===1)await stalled
+ if(deckWrites.length===3){await route.fulfill({status:503});return}
+ await route.fulfill({json:{ok:true,review_state:deckState(deckWrites.length)}})
+})
+await page.check('#fast')
+await page.evaluate(s=>{Object.assign(state,s);view()},deckState(0))
+const warmReady=async()=>{
+ await page.waitForFunction(()=>warmMedia.size===2)
+ assert(await page.evaluate(async()=>(await Promise.all([...warmMedia.values()].map(e=>e.blob))).every(b=>b&&b.size>0)))
+}
+await warmReady()
+assert.equal(coldRequests.filter(s=>s.includes('?warm=1')).length,2,JSON.stringify(coldRequests))
+await vote(1)
+await page.waitForFunction(()=>state.current.id==='deck1'&&currentSlide()?.dataset.ready==='true')
+assert.equal(deckWrites.length,0)
+await click('#cancelVote')
+assert.equal(await page.evaluate(()=>state.current.id),'deck0')
+assert.equal(await page.locator('#grid [aria-pressed=true]').count(),0)
+await warmReady()
+await vote(-1)
+await page.waitForFunction(()=>state.current.id==='deck1'&&currentSlide()?.dataset.ready==='true')
+await vote(0)
+await page.waitForFunction(()=>handoff?.sending)
+releaseFirst()
+await page.waitForFunction(()=>state.current.id==='deck2'&&currentSlide()?.dataset.ready==='true')
+assert.equal(coldRequests.filter(s=>s.endsWith(deck[1].items[0].key)).length,0)
+await page.waitForFunction(()=>state.reviewed===2&&!handoff)
+assert.deepEqual(deckWrites.map(p=>[p.id,p.votes]),[['deck0',[-1]],['deck1',[0]]])
+await vote(1)
+await page.waitForFunction(()=>state.current.id==='deck3')
+await page.waitForSelector('#alert:visible')
+assert.equal(await page.evaluate(()=>state.current.id),'deck2')
+assert.equal(await text('#grid [aria-pressed=true]'),'Да')
+assert(await page.locator('#save').isVisible())
+await page.unroute('**/api/review')
+// A queued decision survives zoom as a draft and cannot spill onto a reordered post.
+for(const successor of [1,2]){
+ let release
+ const held=new Promise(r=>{release=r})
+ await page.route('**/api/review',async route=>{
+  await held
+  await route.fulfill({json:{ok:true,review_state:deckState(successor)}})
+ })
+ await page.evaluate(s=>{draft=null;Object.assign(state,s);view()},deckState(0))
+ await vote(1)
+ await page.waitForFunction(()=>state.current.id==='deck1'&&currentSlide()?.dataset.ready==='true')
+ await vote(-1)
+ await page.waitForFunction(()=>handoff?.sending&&handoff.intent)
+ if(successor===1)await click('#viewer .expand:visible')
+ release()
+ await page.waitForFunction(()=>!handoff)
+ assert.equal(await page.evaluate(()=>state.current.id),'deck'+successor)
+ if(successor===1){
+  await page.keyboard.press('Escape')
+  assert.equal(await text('#grid [aria-pressed=true]'),'Нет')
+  assert(await page.locator('#save').isVisible())
+ }else{
+  assert.equal(await page.locator('#grid [aria-pressed=true]').count(),0)
+  assert.match(await text('#alert'),/Очередь изменилась/)
+ }
+ await page.unroute('**/api/review')
+}
+await page.unroute('**/api/media/**',trackDeck)
+await page.evaluate(s=>{Object.assign(state,s);view()},fixtureState)
+await page.waitForSelector('#grid [data-vote="1"]:enabled')
+await click('#allSame')
+assert.equal(await page.locator('#frames button[aria-label*="Серия A"]').count(),4)
+await click('#allSame')
+assert.equal(await page.locator('#frames button[aria-label*="Серия A"]').count(),2)
+await page.uncheck('#fast')
 let closeCalls=0
 page.on('request',r=>{if(r.url().endsWith('/api/close'))closeCalls++})
 page.on('dialog',d=>d.accept())
