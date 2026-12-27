@@ -300,6 +300,8 @@ async function reloadCatalog(message){
  await load(message)
 }
 function clearMedia(){
+ closeShootMenu()
+ clearTimeout(zoomTimer)
  cancelVote(false)
  resetGesture()
  generation++
@@ -604,14 +606,45 @@ async function media(item,container,{thumb,zoom=false}={}){
    const b=document.createElement('button');b.className='expand';b.append(element)
    b.setAttribute('aria-label','Увеличить фото')
    bindSwipe(b)
-   b.onclick=()=>{cancelVote();$('large').replaceChildren(element.cloneNode());$('zoom').showModal()}
+   if(thumb)bindShoot(b,[...$('viewer').children].indexOf(container))
+   b.onclick=e=>{
+    if(thumb&&pendingVote)return
+    const enlarge=()=>{
+     if(!b.isConnected||container.hidden||$('grid').inert)return
+     cancelVote()
+     $('large').replaceChildren(element.cloneNode())
+     $('zoom').showModal()
+    }
+    // Only an album photo needs time to distinguish a mouse double-click.
+    clearTimeout(zoomTimer)
+    if(!thumb||!e.detail)enlarge()
+    else if(e.detail===1)zoomTimer=setTimeout(enlarge,400)
+   }
    label.replaceWith(b)
   }else label.replaceWith(element)
  }catch{failed()}
 }
 $('close').onclick=()=>$('zoom').close()
 const shootName=x=>x==='?'?'Неясно':x==='-'?'Отдельно':'Серия '+x
-for(const x of ['?','-',...'ABCDEFGHIJ'])$('series').add(new Option(shootName(x),x))
+const shootModes=['?','-',...'ABCDEFGHIJ']
+const shootMenu=$('shootMenu')
+let zoomTimer,shootTarget
+for(const x of shootModes){
+ $('series').add(new Option(shootName(x),x))
+ const option=document.createElement('button')
+ option.type='button'
+ option.tabIndex=-1
+ option.value=x
+ option.textContent=shootName(x)
+ option.setAttribute('role','menuitemradio')
+ option.onclick=()=>{
+  if(!shootTarget)return
+  const {index}=shootTarget
+  closeShootMenu(true)
+  setShoot(index,x)
+ }
+ shootMenu.append(option)
+}
 const choices=[...document.querySelectorAll('#grid [data-vote]')]
 let draft
 let waitTimer,waitRequest
@@ -765,7 +798,8 @@ function round(){
    frame.innerHTML='<span aria-hidden="true"></span><small aria-hidden="true"></small>'
    thumb=frame.firstChild
    if(item.kind!=='photo')frame.className='motion'
-   frame.onclick=()=>showFrame(i)
+   frame.onclick=()=>{if(!pendingVote)showFrame(i)}
+   bindShoot(frame,i)
    $('frames').append(frame)
   }
   media(item,slide,{thumb,zoom:true})
@@ -773,6 +807,8 @@ function round(){
  showFrame(draft.index)
 }
 function showFrame(index){
+ clearTimeout(zoomTimer)
+ closeShootMenu()
  if(lastReview()?.intent&&draft.index!==index)return
  const {votes,groups,undo}=draft
  const count=votes.length
@@ -785,8 +821,6 @@ function showFrame(index){
  voteControls()
  const kind=state.current.items[index].kind
  $('position').textContent=({photo:'Фото',video:'Видео',animation:'GIF'}[kind]||'Вложение')+' '+(index+1)+' из '+count
- $('previous').disabled=index===0
- $('next').disabled=index===count-1
  $('series').value=groups[index]
  for(const [id,name,group] of [['allDifferent','Все разные','-'],['allSame','Одна серия','A']]){
   const revert=undo?.group===group
@@ -803,7 +837,7 @@ function showFrame(index){
   const vote=v===null?'Без оценки':v===1?'Да':v===-1?'Нет':'Пропуск'
   frame.setAttribute('aria-current',i===index)
   frame.setAttribute('aria-label','Вложение '+(i+1)+', '+shootName(groups[i])+', '+vote)
-  frame.title=frame.getAttribute('aria-label')
+  frame.title=frame.getAttribute('aria-label')+'\nПравая кнопка — выбрать съёмку. Двойной клик — следующая.'
   frame.classList.toggle('sameShoot',i!==index&&groups[i]===groups[index]&&/^[A-J]$/.test(groups[i]))
   frame.dataset.mark=v
   frame.lastChild.textContent=(i+1)+' · '+(groups[i]==='-'?'—':groups[i])
@@ -825,7 +859,7 @@ function voteControls(){
   const skipError=slide?.dataset.ready==='failed'&&b.dataset.vote==='0'
   b.disabled=(!ready&&!skipError)||waiting||sent||!!loading||saving
  }
- $('series').disabled=$('allSame').disabled=$('allDifferent').disabled=!!sent||!!lastReview()?.intent
+ $('series').disabled=$('allSame').disabled=$('allDifferent').disabled=!!sent||waiting
  $('cancelVote').hidden=!(pendingVote||undoable())
  $('voteKeys').hidden=!$('cancelVote').hidden
  $('fast').disabled=waiting||sent||!!lastReview()
@@ -1046,11 +1080,65 @@ for(const b of choices)b.onclick=e=>{
  lastPress=e.timeStamp
  rate(Number(b.dataset.vote))
 }
-$('series').onchange=e=>{
- draft.groups[draft.index]=e.target.value
+function setShoot(index,value){
+ if(!draft||$('series').disabled||$('grid').inert||draft.groups.length<2)return
+ draft.groups[index]=value
  draft.undo=null
  showFrame(draft.index)
 }
+$('series').onchange=e=>setShoot(draft.index,e.target.value)
+function closeShootMenu(restore=false){
+ if(!shootTarget)return
+ const {button}=shootTarget
+ shootMenu.hidePopover()
+ if(restore)button.focus({preventScroll:true})
+}
+shootMenu.onbeforetoggle=e=>{
+ if(e.newState==='closed')shootTarget=null
+}
+function bindShoot(button,index){
+ button.setAttribute('aria-haspopup','menu')
+ button.oncontextmenu=e=>{
+  e.preventDefault()
+  if($('series').disabled||$('grid').inert)return
+  clearTimeout(zoomTimer)
+  closeShootMenu()
+  shootTarget={button,index}
+  $('shootTitle').textContent='Съёмка · Вложение '+(index+1)
+  for(const opt of shootMenu.querySelectorAll('button')){
+   opt.setAttribute('aria-checked',opt.value===draft.groups[index])
+  }
+  shootMenu.showPopover()
+  const rect=button.getBoundingClientRect()
+  const x=e.clientX||rect.left,y=e.clientY||rect.bottom
+  const {offsetWidth:w,offsetHeight:h}=shootMenu
+  shootMenu.style.left=Math.max(8,Math.min(x,innerWidth-w-8))+'px'
+  shootMenu.style.top=Math.max(8,Math.min(y,innerHeight-h-8))+'px'
+  shootMenu.querySelector('[aria-checked=true]').focus({preventScroll:true})
+ }
+ button.ondblclick=e=>{
+  if(e.button!==0)return
+  clearTimeout(zoomTimer)
+  const next=shootModes.indexOf(draft.groups[index])+1
+  setShoot(index,shootModes[next%shootModes.length])
+ }
+}
+shootMenu.onkeydown=e=>{
+ e.stopPropagation()
+ if(e.key==='Tab'||e.key==='Escape'){
+  if(e.key==='Escape')e.preventDefault()
+  closeShootMenu(true)
+  return
+ }
+ const options=[...shootMenu.querySelectorAll('button')]
+ const i=options.indexOf(e.target),n=options.length
+ const step={ArrowLeft:-1,ArrowRight:1,ArrowUp:-2,ArrowDown:2,Home:-i,End:n-i-1}[e.key]
+ if(typeof step==='number'){
+  e.preventDefault()
+  options[(i+step+n)%n].focus()
+ }
+}
+window.addEventListener('resize',()=>closeShootMenu())
 function groupAlbum(group){
  if(draft.undo?.group===group){draft.groups=draft.undo.groups;draft.undo=null}
  else{draft.undo={groups:draft.groups,group};draft.groups=draft.groups.map(()=>group)}
@@ -1058,12 +1146,10 @@ function groupAlbum(group){
 }
 $('allDifferent').onclick=()=>groupAlbum('-')
 $('allSame').onclick=()=>groupAlbum('A')
-$('previous').onclick=()=>showFrame(draft.index-1)
-$('next').onclick=()=>showFrame(draft.index+1)
 document.addEventListener('keydown',e=>{
  if(!draft||document.fullscreenElement||$('grid').inert||$('round').hidden||$('zoom').open||e.altKey||e.ctrlKey||e.metaKey||e.shiftKey)return
  if(e.key==='Escape'&&(pendingVote||undoable())){undoTransition();return}
- if(lastReview()?.intent)return
+ if(lastReview()?.intent||pendingVote)return
  if(e.repeat&&(e.key==='Enter'||e.key===' ')&&e.target.closest('#grid button'))e.preventDefault()
  if(e.target.closest('select,input,textarea,video,dialog,[contenteditable]'))return
  if(e.key==='ArrowRight'||e.key==='ArrowLeft'){
@@ -1116,6 +1202,7 @@ function bindSwipe(button){
  },true)
 }
 document.addEventListener('pointerdown',e=>{
+ clearTimeout(zoomTimer)
  if(!e.isPrimary)resetGesture()
 },true)
 async function saveReview(){
