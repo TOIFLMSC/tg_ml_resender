@@ -881,6 +881,10 @@ await page.evaluate(()=>readFlow())
 assert(await page.locator('#waitInfo').evaluate(el=>el.open))
 await page.evaluate(()=>{
  const f=lastFlow
+ renderFlow({...f,issues:[{post:'example',id:55,slot:1,issue:'fetch:Изменился состав альбома <test>',size:120,tries:2,stage:'retry'}]})
+ const problems=document.querySelector('#problems')
+ if(!problems.textContent.includes('Загрузка из Telegram · Изменился состав альбома <test>')||
+    problems.querySelector('test')||!problems.querySelector('button[data-retry="55"]'))throw Error('fetch reason')
  renderFlow({...f,online:false})
  if(!document.querySelector('#waitInfo').hidden||document.querySelector('#waitStatus').textContent)throw Error('stale wait')
  renderFlow({...f,mode:'paused'})

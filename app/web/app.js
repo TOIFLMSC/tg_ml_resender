@@ -1534,8 +1534,9 @@ function renderFlow(f){
  updateHTML('disks',disk('VPS',f.used,l.vps,f.free,l.server_reserve)+(pc&&online?disk('ПК',pc.used,l.pc,pc.free,l.pc_reserve):line('ПК','Нет свежих данных','Лимит '+bytes(l.pc))))
  $('problemsTitle').textContent='Проблемные вложения · '+stages('failed','retry','oversize')
  $('retryAll').hidden=!f.issues.some(x=>x.stage!=='oversize')
+ const problem=r=>String(r.issue||'').replace(/^fetch:/,'Загрузка из Telegram · ')
  updateHTML('problems',(f.overdue?line('Более 72 часов',f.overdue,'Нужно ваше решение'):'')+
- f.issues.map(r=>'<div class="line"><b>'+safe(r.post)+' · № '+r.slot+'</b><span>'+safe(r.issue)+' · '+bytes(r.size)+'</span>'+(r.stage==='oversize'?'<small>Отложено</small>':'<button data-retry="'+r.id+'">Повторить · '+r.tries+' из '+l.attempts+'</button>')+'</div>').join('')+
+ f.issues.map(r=>'<div class="line"><b>'+safe(r.post)+' · № '+r.slot+'</b><span>'+safe(problem(r))+' · '+bytes(r.size)+'</span>'+(r.stage==='oversize'?'<small>Отложено</small>':'<button data-retry="'+r.id+'">Повторить · '+r.tries+' из '+l.attempts+'</button>')+'</div>').join('')+
  (f.issues.length?'':'<p class="dim">Ошибок нет</p>'))
  if(!$('fields').children.length)$('fields').innerHTML=Object.entries(flowFields).map(([k,title])=>'<label>'+title+'<input name="'+k+'" type="number" required min="'+(scale(k)>1?0.01:1)+'" step="'+(scale(k)>1?0.01:1)+'" max="'+f.maxima[k]/scale(k)+'" value="'+l[k]/scale(k)+'"></label>').join('')
  updateHTML('composition',[1,0].map(h=>line(h?'Обучение':'Новые посты',fmt(count('n',r=>r.history===h))+' вложений',bytes(count('bytes',r=>r.history===h)))).join('')+

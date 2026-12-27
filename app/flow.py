@@ -132,17 +132,16 @@ class Flow:
             else:
                 raise Conflict("Неизвестная операция")
 
+    def size_issue(self, size):
+        if not size or size < 0:
+            return "Размер неизвестен"
+        return "Превышен лимит файла" if size > self.limits["file"] else None
+
     def register(self, post, source, version, history, doc, items):
         accepted = False
         for it in items:
             size = it["bytes"]
-            issue = (
-                "Размер неизвестен"
-                if not size
-                else "Превышен лимит файла"
-                if size > self.limits["file"]
-                else None
-            )
+            issue = self.size_issue(size)
             inserted = self.db.execute(
                 """INSERT OR IGNORE INTO parts(post,source,version,history,slot,doc,size,stage,issue,at)
                 VALUES(?,?,?,?,?,?,?,?,?,?)""",
@@ -578,11 +577,23 @@ class Flow:
                     elif folder == self.s.media and KEY.fullmatch(path.name):
                         self.drop(path.name)
 
+    def part_status(self, part_id):
+        if not 0 < part_id < 2**63:
+            raise Conflict("Некорректный номер вложения")
+        row = self.db.execute(
+            """SELECT id,post,slot,issue,stage,tries,size,at,retry,hold,
+                json_extract(doc,'$.item.kind') kind, json_extract(doc,'$.refresh') refresh
+               FROM parts WHERE id=?""", (part_id,)
+        ).fetchone()
+        if not row:
+            raise Conflict("Вложение не найдено")
+        return {**row, "refresh": json.loads(row["refresh"]) if row["refresh"] else None}
+
     def status(self):
         used, free, room = self.space()
         issues = [
             dict(x)
-            for x in self.db.execute("""SELECT id,post,slot,issue,stage,tries,size,at,retry FROM parts
+            for x in self.db.execute("""SELECT id,post,slot,issue,stage,tries,size,at,retry,json_extract(doc,'$.item.kind') kind FROM parts
             WHERE stage IN ('retry','failed','oversize') ORDER BY at DESC LIMIT 100""")
         ]
         totals = [

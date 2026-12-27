@@ -141,13 +141,49 @@ def channels(dialogs, filters, blocked):
     return {"folders": folders, "channels": rows}
 
 
+class FetchError(ValueError):
+    """Only fixed messages and numeric diagnostics may be shown in Agent Hub."""
+
+
+def fetch_reason(exc, phase):
+    if isinstance(exc, FetchError):
+        return str(exc)
+    if isinstance(exc, ValueError) and str(exc).startswith("Could not find the input entity"):
+        return "Telegram не нашёл канал в текущей сессии"
+    if isinstance(exc, OSError) and exc.errno:
+        return f"{phase} · системная ошибка {exc.errno}"
+    return f"{phase} · {type(exc).__name__}"
+
+
+def web_document(m):
+    # Telethon's Message.file prefers the cover, but download_media prefers the document.
+    return getattr(getattr(m, "web_preview", None), "document", None)
+
+
 def kind(m):
+    doc = web_document(m)
+    if doc:
+        mime = getattr(doc, "mime_type", "") or ""
+        if m.gif or mime == "image/gif":
+            return "animation"
+        if m.video or mime.startswith("video/"):
+            return "video"
+        return None
     if m.photo:
         return "photo"
     if m.gif:
         return "animation"
     if m.video:
         return "video"
+
+
+def check_origin(part, origin):
+    if not part or not all(part):
+        raise FetchError("Сообщение удалено или недоступно в Telegram")
+    if any(getattr(m, "noforwards", False) for m in part):
+        raise FetchError("Публикация защищена от копирования")
+    if [m.id for m in part] != origin or len({m.grouped_id for m in part}) != 1:
+        raise FetchError("Изменился состав или порядок сообщений альбома")
 
 
 def entities(m):
@@ -193,7 +229,7 @@ def fingerprint(part):
                 [
                     m.id,
                     m.grouped_id,
-                    getattr(m.photo or m.document, "id", None),
+                    getattr(web_document(m) or m.photo or m.document, "id", None),
                     str(m.edit_date),
                     m.message,
                     entities(m),
@@ -475,13 +511,40 @@ class Reader:
                 budget -= 1
             queue.append((source, iterator))
 
-    async def ingest(self, source, part, history, version=None):
-        s = self.s
+    def inventory(self, part):
         if len(part) > 10:
             raise MediaSkipped("Album too large")
         if not all(kind(m) for m in part):
-            if len(part) > 1:
-                raise MediaSkipped("Unsupported album item")
+            raise MediaSkipped("Unsupported album item")
+        files = [web_document(m) or m.file for m in part]
+        if self.cfg.get("max_bytes") and any(
+            (f.size or 0) > self.cfg["max_bytes"] for f in files
+        ):
+            raise MediaSkipped("Configured legacy limit")
+        caption = next((m for m in part if m.message), part[0])
+        doc = {
+            "stamp": int(part[0].date.timestamp()),
+            "caption": caption.message or "",
+            "entities": entities(caption),
+        }
+        signature = fingerprint(part)
+        items = [
+            {
+                "kind": kind(m),
+                "pos": i + 1,
+                "origin": [a.id for a in part],
+                "fingerprint": signature,
+                "media_id": getattr(web_document(m) or m.photo or m.document, "id", None),
+                "bytes": f.size or 0,
+                "mime": f.mime_type or "application/octet-stream",
+            }
+            for i, (m, f) in enumerate(zip(part, files, strict=True))
+        ]
+        return doc, items
+
+    async def ingest(self, source, part, history, version=None):
+        s = self.s
+        if len(part) == 1 and not kind(part[0]):
             return
         if history and s.get("training", {}).get(source) != version:
             return
@@ -489,36 +552,76 @@ class Reader:
             version = s.get("sources", {}).get(source)
             if version is None:
                 return
-        if any(
-            (m.file.size or 0) > self.cfg.get("max_bytes", 2_000_000_000) for m in part
-        ) and self.cfg.get("max_bytes"):
-            raise MediaSkipped("Configured legacy limit")
-        caption = next((m for m in part if m.message), part[0])
+        doc, items = self.inventory(part)
         generation = s.get("source_starts", {}).get(source, {}).get("generation")
         prefix = f"history:{version}:" if history else (f"new:{generation}:" if generation else "")
         post = prefix + f"{source}:{part[0].id}"
-        doc = {
-            "stamp": int(part[0].date.timestamp()),
-            "caption": caption.message or "",
-            "entities": entities(caption),
-        }
-        items = [
-            {
-                "kind": kind(m),
-                "pos": i + 1,
-                "origin": [a.id for a in part],
-                "fingerprint": fingerprint(part),
-                "bytes": m.file.size or 0,
-                "mime": m.file.mime_type or "application/octet-stream",
-            }
-            for i, m in enumerate(part)
-        ]
         with s.db:
             accepted = s.flow.register(post, source, version, history, doc, items)
             if accepted and not history:
                 s.put("cursor:" + source, part[-1].id)
                 s.put("last_collected_source", source)
         return accepted
+
+    def refresh_inventory(self, r, part):
+        """Refresh an unassembled post atomically, then let the planner budget it again."""
+        flow = self.s.flow
+        try:
+            doc, items = self.inventory(part)
+        except MediaSkipped as exc:
+            if str(exc) == "Configured legacy limit":
+                raise FetchError("Обновлённый файл превышает лимит конфигурации") from exc
+            raise FetchError("Тип вложения изменился и больше не поддерживается") from exc
+        rows = self.s.db.execute(
+            "SELECT * FROM parts WHERE post=? ORDER BY slot", (r["post"],)
+        ).fetchall()
+        if len(rows) != len(items) or any(
+            old["slot"] != item["pos"] or not flow.current(old)
+            for old, item in zip(rows, items)
+        ):
+            raise FetchError("Изменился состав альбома или источник отключён")
+        docs = [json.loads(old["doc"]) for old in rows]
+        changes = []
+        for old, data, item in zip(rows, docs, items, strict=True):
+            prior = data["item"]
+            if prior["origin"] != item["origin"]:
+                raise FetchError("Изменился состав исходного альбома")
+            if any(prior[k] != item[k] for k in ("bytes", "kind", "mime")):
+                changes.append("Изменились тип или размер файла")
+            elif prior["fingerprint"] != item["fingerprint"]:
+                changes.append("Изменились данные сообщения в Telegram")
+        if not changes:
+            return False
+        if self.s.db.execute("SELECT 1 FROM posts WHERE id=?", (r["post"],)).fetchone():
+            raise FetchError("Исходная публикация изменилась после обработки")
+        for old, data, item in zip(rows, docs, items, strict=True):
+            prior = data["item"]
+            if (old["key"] or old["hold"]) and (
+                not prior.get("media_id") or
+                any(prior[k] != item[k] for k in ("media_id", "kind", "bytes", "mime"))
+            ):
+                raise FetchError("Изменился уже скачанный файл альбома")
+        with self.s.db:
+            for old, data, item in zip(rows, docs, items, strict=True):
+                size = item["bytes"]
+                stage, issue = old["stage"], old["issue"]
+                if not old["key"] and size != old["size"] and stage in (
+                    "waiting", "retry", "failed", "oversize"
+                ):
+                    if size_error := flow.size_issue(size):
+                        stage, issue = "oversize", size_error
+                    elif stage == "oversize":
+                        stage, issue = "waiting", None
+                refresh = {"reason": changes[0], "from_kind": data["item"]["kind"],
+                           "from_bytes": old["size"], "at": int(time.time())}
+                updated = {**data, **doc, "item": item, "refresh": refresh}
+                self.s.db.execute(
+                    "UPDATE parts SET doc=?,size=?,stage=?,issue=? WHERE id=?",
+                    (dump(updated), size, stage, issue, old["id"]),
+                )
+        # The last outstanding item may have become oversize.
+        flow.assemble(r["post"])
+        return True
 
     @cached_property
     def download_lock(self):
@@ -529,19 +632,16 @@ class Reader:
             flow = self.s.flow
             size = item["bytes"]
             if size <= 0 or size > flow.limits["file"]:
-                raise ValueError("File limit")
+                raise FetchError("Недопустимый размер файла")
             if size > flow.space()[2]:
                 raise BufferError("Buffer full")
             if source not in self.allowed:
-                raise ValueError("Channel inaccessible")
+                raise FetchError("Канал недоступен в текущей сессии")
             if part is None:
                 part = await self.client.get_messages(int(source), ids=item["origin"])
-            if (
-                not part
-                or not all(m and not getattr(m, "noforwards", False) for m in part)
-                or fingerprint(part) != item["fingerprint"]
-            ):
-                raise ValueError("Source changed")
+            check_origin(part, item["origin"])
+            if fingerprint(part) != item["fingerprint"]:
+                raise FetchError("Исходная публикация изменилась после обработки")
             m = part[item["pos"] - 1]
             tmp = self.s.media / "incoming.part"
             start = time.monotonic()
@@ -552,7 +652,7 @@ class Reader:
             async def progress(done, total):
                 flow.reserved = max(0, size - done)
                 if done > size:
-                    raise ValueError("Declared size exceeded")
+                    raise FetchError(f"Размер больше заявленного · получено {done} из {size} байт")
                 if shutil.disk_usage(tmp.parent).free < flow.limits["server_reserve"]:
                     raise BufferError("Reserve")
                 if not expected and flow.mode != "running":
@@ -563,10 +663,10 @@ class Reader:
                     not await m.download_media(file=str(tmp), progress_callback=progress)
                     or tmp.stat().st_size != size
                 ):
-                    raise OSError("Incomplete file")
+                    raise FetchError("Telegram передал неполный файл")
                 key = await asyncio.to_thread(digest, tmp)
                 if expected and key != expected:
-                    raise ValueError("Hash mismatch")
+                    raise FetchError("Контрольная сумма отличается от сохранённой")
                 tmp.replace(self.s.media / key)
                 with self.s.db:
                     self.s.put("server_speed", int(size / max(0.01, time.monotonic() - start)))
@@ -592,16 +692,27 @@ class Reader:
             )
         part = None
         current = None
+        replanned = set()
         for r in rows:
             if flow.mode != "running":
                 break
-            if not flow.current(r):
+            if r["post"] in replanned or not flow.current(r):
                 continue
+            phase = "Чтение сообщения"
             item = json.loads(r["doc"])["item"]
             try:
                 if r["post"] != current:
+                    current = None
                     part = await self.client.get_messages(int(r["source"]), ids=item["origin"])
+                    if not flow.current(r) or flow.mode != "running":
+                        continue
+                    check_origin(part, item["origin"])
+                    phase = "Обновление метаданных"
+                    if self.refresh_inventory(r, part):
+                        replanned.add(r["post"])
+                        continue
                     current = r["post"]
+                phase = "Скачивание файла"
                 with self.s.db:
                     self.s.put(
                         "active_download",
@@ -615,7 +726,8 @@ class Reader:
             except (FloodWaitError, UnauthorizedError, AuthKeyError):
                 raise
             except (RPCError, OSError, ValueError, IndexError) as exc:
-                flow.failed(r, type(exc).__name__)
+                if flow.current(r):
+                    flow.failed(r, fetch_reason(exc, phase))
 
     async def album_thumbs(self, post, positions):
         """Only small Telegram thumbnails for videos and expired photo previews."""

@@ -169,6 +169,8 @@ def make_app(root, cfg):
         return web.FileResponse(db.media / key)
 
     async def pipeline(req):
+        if req.method == "GET" and "part" in req.query:
+            return web.json_response(db.flow.part_status(int(req.query["part"])))
         if req.method == "POST":
             data = await req.json()
             if req.path.startswith("/api/worker/"):
