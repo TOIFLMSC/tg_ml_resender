@@ -359,6 +359,12 @@ def samples(posts, features, kind):
     y = []
     w = []
     used = set()
+    # A confirmed edit overrides weaker labels for the same media, even on a prior post.
+    edits = {
+        key: (p["id"], vote)
+        for p in posts
+        for key, vote in p.get("telegram", {}).get("votes", {}).items()
+    }
     newest = max(p["stamp"] for p in posts if p["history"] or p.get("review") or p.get("telegram"))
     for p in posts:
         votes = (p.get("review") or {}).get("votes", [])
@@ -369,7 +375,11 @@ def samples(posts, features, kind):
             key = item["key"]
             label = 1 if p["history"] else votes[i] if votes else 0
             weight = (1.15 if newest - p["stamp"] < 30 * 86400 else 1) / len(p["items"])
-            if key in tg.get("keys", []) and (len(tg["keys"]) == 1 or not label):
+            if key in edits:
+                source, label = edits[key]
+                if p["id"] != source:
+                    continue
+            elif key in tg.get("keys", []) and (len(tg["keys"]) == 1 or not label):
                 label = tg["vote"]
                 weight /= len(tg["keys"])
             if not label or key in used:

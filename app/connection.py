@@ -61,6 +61,9 @@ class TelegramConnection:
     def ready(self):
         return self.connected and self.reader.ready and self.reader.client.is_connected()
 
+    async def album_thumbs(self, post, positions):
+        return await self.reader.album_thumbs(post, positions) if self.ready else {}
+
     async def restore_item(self, post, item):
         if not self.ready:
             raise OSError("Reader offline")

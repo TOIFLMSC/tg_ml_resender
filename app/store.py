@@ -30,6 +30,10 @@ def dump(x):
     return json.dumps(x, ensure_ascii=False, sort_keys=True, allow_nan=False)
 
 
+def upload_limit(item):
+    return (10 if item["kind"] == "photo" else 50) * 1024 * 1024
+
+
 class Store:
     def __init__(self, root, route=None):
         self.route = route
@@ -433,11 +437,7 @@ class Store:
         if not isinstance(threshold, int) or not 0 <= threshold <= 100:
             raise Conflict("Порог 0–100")
         rows = []
-        seen = set()
-        for r in self.db.execute(
-            "SELECT items FROM posts WHERE history=1 AND invalid=0 UNION ALL SELECT items FROM offers"
-        ):
-            seen.update(i["key"] for i in json.loads(r[0]))
+        seen = self.reserved_keys()
         for row in self.db.execute(
             """SELECT p.id,scores FROM posts p JOIN predictions m ON m.post=p.id
           LEFT JOIN offers o ON o.post=p.id WHERE p.history=0 AND p.invalid=0 AND o.id IS NULL AND m.version=?
@@ -518,24 +518,98 @@ class Store:
                 self.event(p, "offer", row)
             return len(batch["rows"])
 
-    def vote(self, oid, control, positive):
+    def reserved_keys(self, exclude=""):
+        seen = set()
+        for row in self.db.execute(
+            """SELECT items, NULL FROM posts WHERE history=1 AND invalid=0
+            UNION ALL SELECT items, json_extract(payload,'$.removed') FROM offers WHERE id!=?""",
+            (exclude,),
+        ):
+            seen.update(i["key"] for i in json.loads(row[0]))
+            if row[1]:
+                seen.update(json.loads(row[1]))
+        return seen
+
+    def pending_offer(self, oid, control):
+        row = self.db.execute(
+            "SELECT * FROM offers WHERE id=? AND control=? AND state='pending'", (oid, control)
+        ).fetchone()
+        if not row or self.get("mode", "closed") == "closed":
+            raise Conflict("Предложение недоступно")
+        payload = json.loads(row["payload"])
+        post = self.post(row["post"])
+        if (
+            payload.get("route") != self.route
+            or payload["epoch"] != self.get("epoch", 0)
+            or post["history"]
+            or post["source"] not in self.get("sources", {})
+        ):
+            raise Conflict("Предложение недоступно")
+        return post, [x["key"] for x in json.loads(row["items"])], payload
+
+    def compose(self, oid, control, action, rev):
+        """One version per displayed selection. Ignore stale decisions, redraw current state."""
         with self.db:
-            existing = self.db.execute("SELECT payload FROM offers WHERE id=?", (oid,)).fetchone()
-            if not existing or json.loads(existing[0]).get("route") != self.route:
-                return False
-            vote = 1 if positive else -1
-            row = self.db.execute(
-                """UPDATE offers SET vote=?,state=?,updated=? WHERE id=? AND control=? AND state='pending'
-            AND post IN(SELECT id FROM posts WHERE invalid=0 AND history=0) RETURNING post,items""",
-                (vote, "approved" if positive else "rejected", int(time.time()), oid, control),
-            ).fetchone()
-            if row:
-                self.event(
-                    row[0],
-                    "telegram",
-                    {"vote": vote, "keys": [i["key"] for i in json.loads(row[1])]},
-                )
-            return bool(row)
+            post, original, payload = self.pending_offer(oid, control)
+            items = post["items"]
+            keys = [x["key"] for x in items]
+            current = payload.get("edit_rev", 0)
+            draft = payload.get("draft")
+            if rev != str(current):
+                return post, original, payload, "Состав уже изменился. Проверьте выбор."
+            if action in ("yes", "no") and draft is None:
+                vote = 1 if action == "yes" else -1
+                feedback = {"vote": vote, "keys": original}
+                chosen = original
+            elif len(items) < 2:
+                raise Conflict("Это одиночный пост")
+            elif action == "publish" and draft:
+                chosen = draft
+                removed = [key for key in original if key not in chosen]
+                added = set(chosen).difference(original)
+                if added and added.intersection(self.reserved_keys(oid)):
+                    raise Conflict("Вложение уже отобрано. Снимите отметку с повтора.")
+                feedback = {"votes": {key: 1 if key in chosen else -1 for key in chosen + removed}}
+                vote = 1
+                payload["removed"] = removed
+                payload.pop("draft")
+                # Never add unseen source text when expanding a footer-only proposal.
+                if chosen != original and len(original) == len(items):
+                    payload.pop("caption", None)
+                    payload.pop("entities", None)
+            else:
+                if action == "edit" and draft is None:
+                    payload["draft"] = original
+                elif action == "cancel" and draft is not None:
+                    payload.pop("draft")
+                elif draft is not None and action in {f"pick{i['pos']}" for i in items}:
+                    item = next(i for i in items if action == f"pick{i['pos']}")
+                    key = item["key"]
+                    if key not in draft and key not in original:
+                        if item["bytes"] > upload_limit(item):
+                            raise Conflict("Файл превышает лимит отправки бота")
+                        if key in self.reserved_keys(oid):
+                            raise Conflict("Вложение уже есть в истории или другом предложении")
+                    selected = set(draft) ^ {key}
+                    payload["draft"] = [key for key in keys if key in selected]
+                else:
+                    raise Conflict("Проверьте выбранные вложения")
+                payload["edit_rev"] = current + 1
+                self.db.execute("UPDATE offers SET payload=? WHERE id=?", (dump(payload), oid))
+                return post, original, payload, ""
+            self.db.execute(
+                "UPDATE offers SET vote=?,state=?,updated=?,items=?,payload=? WHERE id=?",
+                (vote, "approved" if vote == 1 else "rejected", int(time.time()),
+                 dump([x for x in items if x["key"] in chosen]), dump(payload), oid),
+            )
+            self.event(post["id"], "telegram", feedback)
+            return None
+
+    def vote(self, oid, control, positive):
+        try:
+            return self.compose(oid, control, "yes" if positive else "no", "0") is None
+        except Conflict:
+            return False
 
     def claim(self):
         with self.db:

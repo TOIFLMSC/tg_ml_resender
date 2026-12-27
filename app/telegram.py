@@ -16,18 +16,18 @@ from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 from aiogram.types import (
     FSInputFile,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
+    InaccessibleMessage,
     InputMediaPhoto,
     InputMediaVideo,
 )
 from telethon import TelegramClient, functions, utils
 from telethon.errors import AuthKeyError, FloodWaitError, RPCError, UnauthorizedError
 
+from app.album import display, keyboard
 from app.models.config_models import CleanerConfig
 from app.models.domain import TextEntity
 from app.services.text_cleaner import TextCleaner
-from app.store import Conflict, dump, history_start
+from app.store import Conflict, dump, history_start, upload_limit
 from app.utils.entities import domain_entities_to_aiogram, utf16_len
 
 
@@ -226,12 +226,16 @@ class Reader:
     def avatars(self):
         return AvatarCache(self.s.root)
 
-    async def wait_flood(self, exc):
+    def note_flood(self, exc):
         seconds = max(1, exc.seconds) + 1
         with self.s.db:
-            self.s.put("reader_retry_at", int(time.time()) + seconds)
+            until = max(self.s.get("reader_retry_at", 0), int(time.time()) + seconds)
+            self.s.put("reader_retry_at", until)
             self.s.put("reader", "FloodWaitError")
-        await asyncio.sleep(seconds)
+        return seconds
+
+    async def wait_flood(self, exc):
+        await asyncio.sleep(self.note_flood(exc))
         with self.s.db:
             self.s.put("reader_retry_at", 0)
             self.s.put("reader", "loading")
@@ -613,6 +617,37 @@ class Reader:
             except (RPCError, OSError, ValueError, IndexError) as exc:
                 flow.failed(r, type(exc).__name__)
 
+    async def album_thumbs(self, post, positions):
+        """Only small Telegram thumbnails for videos and expired photo previews."""
+        result = {}
+        try:
+            async with asyncio.timeout(6), self.download_lock:
+                if self.s.get("reader_retry_at", 0) > time.time():
+                    return {}
+                first = post["items"][0]
+                part = await self.client.get_messages(int(post["source"]), ids=first["origin"])
+                if (not all(part) or any(getattr(m, "noforwards", False) for m in part)
+                        or fingerprint(part) != first["fingerprint"]):
+                    return {}
+                for position in positions:
+                    m = part[position - 1]
+                    sizes = m.photo.sizes if m.photo else getattr(m.document, "thumbs", None)
+                    candidates = [
+                        size for size in sizes or []
+                        if 0 < getattr(size, "w", 0) <= 640 and 0 < getattr(size, "h", 0) <= 640
+                        and 0 < getattr(size, "size", 0) <= 512_000
+                    ]
+                    if candidates:
+                        thumb = max(candidates, key=lambda s: s.w * s.h)
+                        data = await m.download_media(file=bytes, thumb=thumb)
+                        if data and len(data) <= 512_000:
+                            result[position] = data
+        except FloodWaitError as exc:
+            self.note_flood(exc)
+        except (OSError, RPCError, ValueError, IndexError):
+            pass  # Original album link remains available.
+        return result
+
     async def verify(self, post):
         source = int(post["source"])
         first = post["items"][0]
@@ -663,17 +698,6 @@ class Reader:
             await self.client.disconnect()
 
 
-def keyboard(oid):
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text=t, callback_data=f"{k}:{oid}")
-                for t, k in [("👍 В канал", "yes"), ("👎 Отклонить", "no")]
-            ]
-        ]
-    )
-
-
 def format_post(post, items, footer, only):
     cleaner = TextCleaner(CleanerConfig())
     raw = "" if only or len(items) != len(post["items"]) else post["caption"]
@@ -695,19 +719,31 @@ class Publisher:
         if (
             self.route != self.s.route
             or not msg
+            or isinstance(msg, InaccessibleMessage)
             or q.from_user.id != self.cfg["owner"]
             or msg.chat.id != self.cfg["review"]
             or not self.cfg.get("delivery_enabled")
         ):
             await q.answer("Недоступно")
             return
-        action, _, oid = (q.data or "").partition(":")
-        yes = action == "yes"
-        ok = action in ("yes", "no") and self.s.vote(oid, msg.message_id, yes)
-        await q.answer(
-            ("В очереди" if yes else "Отклонено") if ok else "Уже обработано или недоступно"
-        )
-        if ok:
+        action, _, ref = (q.data or "").partition(":")
+        oid, sep, rev = ref.partition(":")
+        try:
+            view = self.s.compose(oid, msg.message_id, action, rev if sep else "0")
+        except Conflict as exc:
+            await q.answer(str(exc), show_alert=True)
+            return
+        if view:
+            post, original, payload, notice = view
+            await q.answer(notice or None)
+            await display(msg, oid, post, original, payload, self.s.flow.preview, self.reader)
+            return
+        await q.answer("Отклонено" if action == "no" else "В очереди")
+        if action == "publish":
+            row = self.s.db.execute("SELECT items FROM offers WHERE id=?", (oid,)).fetchone()
+            positions = ", ".join(str(i["pos"]) for i in json.loads(row[0]))
+            await msg.edit_caption(caption=f"В очереди на публикацию · № {positions}", reply_markup=None)
+        else:
             await msg.edit_reply_markup(reply_markup=None)
 
     async def poll(self):
@@ -732,6 +768,14 @@ class Publisher:
                 await asyncio.sleep(10)
 
     async def send(self, row):
+        restored = set()
+        try:
+            await self._send(row, restored)
+        finally:
+            for key in restored:
+                self.s.flow.drop(key)
+
+    async def _send(self, row, restored):
         final = row["state"] == "publishing"
         if final and row["vote"] != 1:
             raise ValueError("Missing owner vote")
@@ -761,7 +805,8 @@ class Publisher:
         if utf16_len(text) > 4096:
             raise ValueError("Caption too long")
         overflow = utf16_len(text) > 1024
-        mark = None if final else keyboard(oid)
+        album = len(post["items"]) > 1
+        mark = None if final else keyboard(oid, album)
 
         def archive(step, msgs, group=None):
             if group and not final and len(msgs) == len(group):
@@ -782,7 +827,7 @@ class Publisher:
             if item["key"] in ids:
                 continue
             size = item["bytes"]
-            if size > (10 if item["kind"] == "photo" else 50) * 1024 * 1024:
+            if size > upload_limit(item):
                 if not final:
                     with self.s.db:
                         self.s.db.execute(
@@ -793,12 +838,13 @@ class Publisher:
                     return
                 raise ValueError("Telegram file limit")
             if item.get("transfer") and not (self.s.media / item["key"]).is_file():
+                restored.add(item["key"])
                 await self.reader.restore_item(post, item)
         parts = []
         for k, seq in groupby(items, lambda x: x["kind"] == "animation"):
             group = list(seq)
             parts.extend([[x] for x in group] if k else [group])
-        single = len(items) == 1 and not overflow
+        single = not album and not overflow
         last = None
 
         def check_active():
@@ -845,6 +891,11 @@ class Publisher:
             and any(item["key"] not in payload.get("file_ids", {}) for item in items)
         ):
             raise ValueError("Missing Telegram media receipt")
+        if overflow and not final and album:
+            check_active()
+            caption = await self.bot.send_message(chat, text, entities=ent)
+            archive("sendingcaption", [caption])
+            overflow = False
         if overflow or (not final and not single):
             check_active()
             last = await self.bot.send_message(
@@ -868,7 +919,7 @@ class Publisher:
 
         self.s.flow.decision(row["post"])
         for item in items:
-            if item.get("transfer"):
+            if item.get("transfer") and item["key"] not in restored:
                 self.s.flow.drop(item["key"])
 
     async def run(self):
