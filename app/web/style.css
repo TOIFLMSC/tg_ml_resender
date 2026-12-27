@@ -252,3 +252,19 @@ input[type=date]:invalid{border-color:#a72e1e}
  .prepRefresh{gap:0 8px}
  #roundWait label,.prepQueue{font-size:14px}
 }
+
+.resultHead,.resultControls,#resultVotes{display:flex;align-items:center;flex-wrap:wrap;gap:10px 20px}
+#continueRound{color:var(--accent);font-weight:600;text-underline-offset:4px;padding:10px 0}
+#resultTitle:focus-visible{outline:2px solid currentColor;outline-offset:4px}
+#resultVotes{max-width:none;margin:16px 0;font-variant-numeric:tabular-nums}
+#resultVotes span{white-space:nowrap}
+.resultControls{padding:16px 0;border-block:1px solid var(--line);margin:12px 0 24px}
+#resultScope{background:white}
+#filters{margin:0}
+#scores .line{grid-template-columns:minmax(0,1.45fr) minmax(0,1fr) minmax(0,.8fr);overflow-wrap:anywhere}
+#quality h2{margin-bottom:4px}
+@media(max-width:800px){
+ #scores .line{grid-template-columns:1fr;gap:6px;padding-block:14px}
+ #resultVotes{gap:6px 14px;font-size:15px}
+ .resultHead{gap:3px 14px}
+}

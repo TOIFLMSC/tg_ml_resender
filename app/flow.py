@@ -111,6 +111,7 @@ class Flow:
                 ] <= min(limits["vps"], limits["pc"]):
                     raise Conflict("Проверьте размер файла, батча и буфера")
                 self.s.put("limits", limits)
+                self.s.finish_round()
             elif op == "retry":
                 self.db.execute(
                     """UPDATE parts SET stage=CASE WHEN hold THEN 'downloaded' WHEN key IS NULL OR issue LIKE 'fetch:%' THEN 'waiting' ELSE 'verified' END,
@@ -661,9 +662,7 @@ class Flow:
         tune = count // cal > last.get("calibrated", 0) // cal
         if not compare and not tune:
             return None
-        if self.db.execute(
-            "SELECT 1 FROM posts WHERE round=? AND review IS NOT NULL", (self.s.get("round", 1),)
-        ).fetchone():
+        if self.s.reviewed():
             return None
         return {
             "count": count,

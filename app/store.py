@@ -273,13 +273,25 @@ class Store:
 
     def reviewed(self):
         return self.db.execute(
-            "SELECT count(*) FROM posts WHERE round=?", (self.get("round", 1),)
+            "SELECT count(*) FROM posts WHERE round=? AND invalid=0 AND review IS NOT NULL",
+            (self.get("round", 1),),
         ).fetchone()[0]
+
+    def finish_round(self, *, early=False):
+        """Archive the panel in the caller's transaction, after recording the last vote."""
+        count = self.reviewed()
+        if not count or (not early and count < self.flow.limits["round_posts"]):
+            return False
+        number = self.get("round", 1)
+        self.put(f"panel:{number}", self.get("panel", []))
+        self.put("panel", [])
+        self.put("round", number + 1)
+        return True
 
     def review(self, p, revision, votes, groups):
         with self.db:
             if self.reviewed() >= self.flow.limits["round_posts"]:
-                raise Conflict("Лимит постов достигнут. Завершите раунд.")
+                raise Conflict("Раунд заполнен. Обновите сверку.")
             r = self.post(p)
             if (
                 r["history"]
@@ -304,6 +316,7 @@ class Store:
             )
             self.put("last_reviewed_source", r["source"])
             self.event(p, "review", {**data, "round": self.get("round", 1)})
+            self.finish_round()
 
     def predict(self, p, version, scores, groups):
         with self.db:
@@ -339,14 +352,15 @@ class Store:
                 ),
             )
 
-    def metrics(self):
+    def metrics(self, *, latest=False):
         results = {}
         used = set()
         current = self.get("round", 1)
         for r in self.db.execute(
             """SELECT version,scores,items,review,round FROM predictions JOIN posts ON post=id
-            WHERE blind=1 AND invalid=0 AND round<? AND review IS NOT NULL ORDER BY round,post""",
-            (current,),
+            WHERE blind=1 AND invalid=0 AND round>=? AND round<?
+            AND review IS NOT NULL ORDER BY round,post""",
+            (current - 1 if latest else 1, current),
         ):
             panel = self.get("panel:" + str(r["round"]), [])
             if panel and r["version"] not in panel:

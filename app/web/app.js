@@ -579,13 +579,12 @@ function round(){
  $('roundBar').value=state.reviewed
  const preparing=!p&&!full&&!!state.waiting
  $('roundWait').hidden=!preparing
- $('closeRound').hidden=preparing&&!state.reviewed
- $('grid').hidden=!p;$('emptyRound').hidden=!!p||preparing;$('closeRound').disabled=saving||!state.reviewed
+ $('grid').hidden=!p;$('emptyRound').hidden=!!p||preparing
  if(!p){
   draft=null
   if(preparing)renderPreparation(state.waiting)
   scheduleWait()
-  $('emptyRound').textContent=full?'Все посты проверены. Нажмите «Завершить раунд», чтобы сравнить модели и перейти к следующему раунду.':state.total&&!state.panel.length?'Ждём прогнозы всех моделей для этого раунда.':'Нет новых работ для сверки.'
+  $('emptyRound').textContent='Нет новых работ для сверки.'
   return
  }
  const solo=p.items.length===1
@@ -664,7 +663,6 @@ function voteControls(){
  $('fast').disabled=waiting||sent
  $('save').hidden=fast&&!draft.failed&&!sent
  $('save').textContent=draft.conflict?'Обновить сверку':sent?'Загрузить следующий пост':'Сохранить и продолжить'
- $('closeRound').disabled=waiting||saving||!!loading||!state.reviewed
  const surface=slide?.querySelector('.expand,.screen')
  const hint=draft.conflict?'Сверка изменилась. Обновите пост перед продолжением.':
   sent?'Оценки сохранены. Загрузите следующий пост.':
@@ -805,6 +803,10 @@ async function saveReview(){
    draft.sent=true
   }
   const fresh=await request('state?scope=round')
+  if(fresh.round!==state.round){
+   showResults(await request('state'),'#round')
+   return
+  }
   Object.assign(state,{waiting:null},fresh)
   draft=null
   invalidate()
@@ -820,29 +822,63 @@ async function saveReview(){
   saving=false
   $('grid').inert=false
   $('reload').disabled=false
-  $('closeRound').disabled=!state.reviewed
   voteControls()
  }
 }
 $('save').onclick=saveReview
-action('closeRound',async()=>{
- if(!confirm('Завершить раунд по сохранённым оценкам?'))return
- stopWaiting()
- try{await request('close',{round:state.round});await load()}
- finally{scheduleWait()}
-})
-function metrics(kind=''){
- $('filters').replaceChildren()
- for(const [k,label] of [['','Все'],['photo','Фото'],['video','Видео'],['animation','GIF']]){
-  let b=document.createElement('button');b.textContent=label;b.setAttribute('aria-pressed',kind===k);b.onclick=()=>metrics(k);$('filters').append(b)
+$('previousRound').querySelector('a').onclick=()=>metrics()
+function showResults(fresh,origin){
+ draft=null
+ for(const key of ['round_limit','round','panel','current','reviewed','total','waiting','metrics','last_result','versions']){
+  state[key]=fresh[key]
  }
- const scores=Object.entries(state.metrics).map(([version,rows])=>{
- const all=rows.filter(x=>!kind||x[2]===kind).sort((a,b)=>b[0]-a[0])
- const total=all.filter(x=>x[1]>0).length,k=Math.min(25,Math.ceil(all.length/2)),found=all.slice(0,k).filter(x=>x[1]>0).length
- const picked=all.filter(x=>x[0]*100>=state.threshold),hits=picked.filter(x=>x[1]>0).length
- const pct=(a,b)=>b?Math.round(100*a/b)+'%':'—'
- return '<div class="line"><b>'+safe(version)+'<small>Порог '+state.threshold+' · Полнота '+pct(hits,total)+' · Точность '+pct(hits,picked.length)+'</small>'+'</b><span>В топ-'+k+' найдено '+found+' из '+total+' понравившихся</span><span>Пропущено · '+(total-found)+'<small>Размечено вложений · '+all.length+'</small></span></div>'
- });$('scores').innerHTML=scores.join('')||'Для сравнения нужны прогнозы до сверки и завершённый раунд.'
+ modelOptions($('model').value)
+ metrics()
+ invalidate()
+ if(location.hash!==origin){
+  if(!$('round').hidden){clearMedia();round()}
+  return
+ }
+ history.replaceState(null,'','#quality')
+ view()
+ $('resultTitle').focus({preventScroll:true})
+}
+function metrics(){
+ const last=state.last_result
+ const summary=last?.summary
+ $('resultScope').hidden=!summary
+ $('resultScope').replaceChildren(new Option('Последний раунд','last'),new Option('Все раунды','all'))
+ $('continueRound').textContent='К сверке · Раунд '+state.round+' →'
+ $('filters').replaceChildren()
+ let kind=''
+ function draw(){
+  const latest=summary&&$('resultScope').value==='last'
+  $('resultTitle').textContent=latest?'Итоги раунда '+summary.round:'Сравнение моделей'
+  $('resultVotes').hidden=!latest
+  if(latest){
+   $('resultVotes').replaceChildren(...['Постов · '+summary.posts,'Вложений · '+(summary.yes+summary.no+summary.skip),
+    'Понравилось · '+summary.yes,'Не понравилось · '+summary.no,'Пропущено · '+summary.skip].map(label=>{
+    const span=document.createElement('span');span.textContent=label;return span
+   }))
+  }
+  const data=latest?last.metrics:state.metrics
+  for(const b of $('filters').children)b.setAttribute('aria-pressed',b.value===kind)
+  const scores=Object.entries(data).map(([version,rows])=>{
+   const all=rows.filter(x=>!kind||x[2]===kind).sort((a,b)=>b[0]-a[0])
+   if(!all.length)return null
+   const total=all.filter(x=>x[1]>0).length,k=Math.min(25,Math.ceil(all.length/2)),found=all.slice(0,k).filter(x=>x[1]>0).length
+   const picked=all.filter(x=>x[0]*100>=state.threshold),hits=picked.filter(x=>x[1]>0).length
+   const pct=(a,b)=>b?Math.round(100*a/b)+'%':'—'
+   return '<div class="line"><b>'+safe(version)+'<small>Порог '+state.threshold+' · Полнота '+pct(hits,total)+' · Точность '+pct(hits,picked.length)+'</small></b><span>В топ-'+k+' найдено '+found+' из '+total+' понравившихся</span><span>Вне топа · '+(total-found)+'<small>Размечено вложений · '+all.length+'</small></span></div>'
+  })
+  $('scores').innerHTML=scores.join('')||(kind?'Нет оценок для этого типа медиа.':'Для сравнения нужны прогнозы до сверки и завершённый раунд.')
+ }
+ for(const [k,label] of [['','Все'],['photo','Фото'],['video','Видео'],['animation','GIF']]){
+  const b=document.createElement('button')
+  b.textContent=label;b.value=k;b.onclick=()=>{kind=k;draw()};$('filters').append(b)
+ }
+ $('resultScope').onchange=draw
+ draw()
 }
 function invalidate(){tag='';$('release').disabled=true;$('count').textContent='';$('preview').replaceChildren();$('thr').textContent=$('threshold').value}
 $('threshold').oninput=$('recheck').onchange=invalidate
@@ -865,6 +901,10 @@ action('release',async()=>{
  const b=await request('release',{...params(),tag});invalidate();await load('В очереди на проверку · '+b.count)
 })
 const labels={queued:'В очереди',sending:'Отправляем на проверку',pending:'Ждёт решения',approved:'Одобрено',publishing:'Публикуем',sent:'Опубликовано',unsupported:'Превышен лимит отправки ботом',uncertain:'Проверить доставку вручную',revoked:'Снято с проверки',rejected:'Отклонено'}
+function modelOptions(selected){
+ $('model').replaceChildren(new Option('Выберите версию',''),...state.versions.map(v=>new Option(v,v)))
+ $('model').value=selected||''
+}
 function stream(){
  const starts=new Set(state.training.map(id=>state.training_dates[id]||state.default_day))
  const first=[...starts][0]
@@ -872,8 +912,8 @@ function stream(){
  $('total').textContent='Постов в истории · '+state.history+' / Новых · '+state.total+' / Пропущено · '+state.skipped+(state.issues.length?' / Ошибки · '+state.issues.join(', '):'')
  $('worker').textContent=state.worker?'Последняя связь · '+new Date(state.worker*1000).toLocaleString('ru'):'Нет связи'
  $('mode').value=state.mode;$('only').checked=state.footer_only
- $('model').replaceChildren(new Option('Выберите версию',''),...state.versions.map(v=>new Option(v,v)))
- $('model').value=state.model||'';$('threshold').value=$('autoThreshold').value=state.threshold
+ modelOptions(state.model)
+ $('threshold').value=$('autoThreshold').value=state.threshold
  $('autoThreshold').oninput=()=>$('autoValue').textContent=$('autoThreshold').value;$('autoThreshold').oninput()
  $('connection').textContent=state.can_send?'Бот подключён к очереди':'Отправка отключена на сервере'
  $('offers').innerHTML=state.offers.map(o=>'<div class="line"><b>'+safe(labels[o.state])+'</b><span>'+new Date(o.updated*1000).toLocaleString('ru')+'</span><small>'+safe(o.error||o.id)+'</small></div>').join('')||'Предложения ещё не отправлялись.'
@@ -998,15 +1038,29 @@ $('problems').onclick=e=>{if(e.target.dataset.retry)readFlow({op:'retry',id:+e.t
 $('limitForm').onsubmit=async e=>{
  e.preventDefault()
  const values=Object.fromEntries([...new FormData(e.target)].map(([k,v])=>[k,Math.round(Number(v)*scale(k))]))
+ if(loading||saving){notice('Дождитесь сохранения и повторите.');return}
+ if(values.round_posts<=state.reviewed&&draft&&!draft.sent&&!draft.conflict&&
+    (draft.votes.some(v=>v!==null)||draft.groups.some((g,i)=>g!==state.current?.groups[i]))){
+  notice('Этот лимит завершит раунд. Сначала сохраните оценки текущего поста в «Сверке».')
+  return
+ }
+ loading++
+ $('grid').inert=true
  try{
   await readFlow({op:'limits',values})
   if(values.round_posts!==state.round_limit){
    const fresh=await request('state')
+   if(fresh.round!==state.round){
+    $('limitsBox').open=false
+    showResults(fresh,'#collection')
+    return
+   }
    for(const k of ['round_limit','round','panel','current','reviewed','total','waiting'])state[k]=fresh[k]
    if(!$('round').hidden){clearMedia();round()}
   }
   $('limitsBox').open=false;notice('');$('status').textContent='Лимиты сохранены'
  }catch(err){notice(err.message)}
+ finally{loading--;$('grid').inert=false;voteControls()}
 }
 function view(){
  stopWaiting()

@@ -69,6 +69,8 @@ def make_app(root, cfg):
     db = Store(root, [cfg.get(k) for k in ("owner", "review", "target")])
     sql = db.db
     db.flow.recover()
+    with sql:
+        db.finish_round()  # A previous release may have stopped at the limit.
     if not cfg.get("collection_allowed", cfg.get("processing_enabled")):
         db.flow.control("paused", {})
     connection = TelegramConnection(db, cfg)
@@ -174,7 +176,7 @@ def make_app(root, cfg):
             if not auto or db.get("audit:" + row[0]):
                 yield row[0]
 
-    def round_wait(panel, remaining):
+    def last_summary():
         number = db.get("round", 1)
         previous = None
         if number > 1:
@@ -188,6 +190,11 @@ def make_app(root, cfg):
                 previous["yes"] += votes.count(1)
                 previous["no"] += votes.count(-1)
                 previous["skip"] += votes.count(0)
+        return previous
+
+    def round_wait(panel, remaining):
+        number = db.get("round", 1)
+        previous = last_summary()
 
         # Milestones describe fitted weights. Only sync() can pin a panel for review.
         pc = db.get("pc_status") or {}
@@ -344,6 +351,9 @@ def make_app(root, cfg):
                 "threshold": db.get("threshold", 70),
                 "can_send": bool(cfg.get("delivery_enabled")),
                 "metrics": db.metrics(),
+                "last_result": {"summary": summary, "metrics": db.metrics(latest=True)}
+                if (summary := last_summary())
+                else None,
                 "account": connection.connected,
                 "offers": [
                     dict(x)
@@ -405,16 +415,10 @@ def make_app(root, cfg):
                 raise Conflict("Ожидаем прогнозы моделей")
             db.review(data["id"], data["revision"], data["votes"], data["groups"])
         elif name == "close":
-            n = db.get("round", 1)
-            if (
-                data["round"] != n
-                or not sql.execute("SELECT 1 FROM posts WHERE round=?", (n,)).fetchone()
-            ):
-                raise Conflict("Нет решений")
+            # Retain explicit early close for older API clients.
             with sql:
-                db.put("panel:" + str(n), db.get("panel", []))
-                db.put("panel", [])
-                db.put("round", n + 1)
+                if data["round"] != db.get("round", 1) or not db.finish_round(early=True):
+                    raise Conflict("Нет решений")
         elif name == "settings":
             model = data.get("model")
             mode = data["mode"]

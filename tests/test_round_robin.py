@@ -291,7 +291,7 @@ async def test_waiting_summary_tracks_only_closed_labels_and_eligible_posts(tmp_
     s.predict("3", "new", [0.8], ["-"])
     stamp = int(time.time())
     with s.db:
-        s.put("round", 2)
+        assert s.get("round") == 2
         s.put("collection", "running")
         s.put("worker", stamp)
         s.put("pc_reported", stamp)

@@ -123,10 +123,12 @@ async def test_review_limit_and_resume(tmp_path):
     s.db.close()
     async with TestClient(TestServer(make_app(tmp_path, CFG)), headers=HEADERS) as c:
         state = await (await c.get("/api/state")).json()
-        assert state["reviewed"] == 50 and state["current"] is None
+        assert state["reviewed"] == 0 and state["round"] == 2
+        assert state["last_result"]["summary"]["posts"] == 50
+        assert state["last_result"]["summary"]["yes"] == 50
         vote = {"id": "50", "revision": 0, "round": 1, "votes": [1], "groups": ["-"]}
         assert (await c.post("/api/review", json=vote)).status == 409
-        assert (await c.post("/api/close", json={"round": 1})).status == 200
+        assert (await c.post("/api/close", json={"round": 1})).status == 409
         state = await (await c.get("/api/state")).json()
         assert state["reviewed"] == 0 and state["current"]["id"] == "50"
 
@@ -205,9 +207,11 @@ def test_unsupported_and_nonblind_posts_do_not_block_round(tmp_path):
     assert s.flow.round_room() == 0
     s.predict("photo", "cpu", [0.9], ["-"])
     s.review("photo", 0, [1], ["-"])
-    assert s.flow.round_room() == 0
+    assert s.get("round") == 2
+    assert s.get("panel:1") == ["cpu"]
+    assert not s.get("panel")
     with s.db:
-        s.put("round", 2)
+        s.put("panel", ["cpu"])  # Worker confirms versions for the new round.
     assert s.flow.round_room() == 1
 
 
