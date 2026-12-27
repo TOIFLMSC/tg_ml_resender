@@ -2,6 +2,7 @@ import asyncio
 import base64
 import hashlib
 import io
+import subprocess
 import sys
 
 from aiohttp import web
@@ -55,6 +56,42 @@ async def start():
         s.put("catalog", catalog)
     s.add("fixture", "0", 123, False, data)
     s.predict("fixture", "fixture-cpu", [0.9, 0.5, 0.88, 0.77], ["A", "A", "-", "?"])
+    name = "f" * 64
+    movie = s.flow.preview / (name + ".mp4")
+    await asyncio.to_thread(
+        subprocess.run,
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-nostdin",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=160x90:r=10:d=300",
+            "-threads",
+            "2",
+            "-preset",
+            "ultrafast",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "20",
+            "-movflags",
+            "+faststart",
+            str(movie),
+        ],
+        check=True,
+        timeout=45,
+    )
+    with s.db:
+        s.db.execute(
+            "INSERT INTO review_clips VALUES(?,?,?,?,?,?)",
+            (name, "test", movie.stat().st_size, 300, 317, 2000000000),
+        )
     s.db.close()
     import time
 
@@ -92,4 +129,6 @@ async def start():
 
 
 if __name__ == "__main__":
-    asyncio.run(start())
+    # Exercise the same selector-based HTTP cancellation path as the Linux
+    # service when Chrome abandons the video socket during a slide change.
+    asyncio.run(start(), loop_factory=asyncio.SelectorEventLoop)

@@ -6,6 +6,7 @@ import re
 import shutil
 import time
 
+from . import clips
 from .store import Conflict, dump
 
 GB = 10**9
@@ -13,6 +14,7 @@ CHUNK = 8 * 1024**2
 LIMITS = {
     "round_posts": 50,
     "preview_seconds": 20,
+    "video_seconds": 300,
     "target": 5,
     "maximum": 15,
     "batch": 10 * GB,
@@ -39,6 +41,8 @@ CREATE TABLE IF NOT EXISTS parts(
 CREATE INDEX IF NOT EXISTS pending_parts ON parts(stage,retry,history,id);
 CREATE INDEX IF NOT EXISTS shared_parts ON parts(key,hold);
 CREATE TABLE IF NOT EXISTS previews(key TEXT PRIMARY KEY,expires INTEGER);
+CREATE TABLE IF NOT EXISTS review_clips(key TEXT PRIMARY KEY,digest TEXT,size INTEGER,
+ seconds REAL,source_seconds REAL,created INTEGER);
 """
 
 
@@ -80,6 +84,7 @@ class Flow:
         self.active = set()
         self.warned = False
         self.reserved = 0
+        self.next_clip_check = 0
 
     @property
     def limits(self):
@@ -219,7 +224,10 @@ class Flow:
                     stage='failed'
                     OR (stage IN ('waiting','retry','downloaded') AND size>:file)
                     OR (stage='verified' AND size>:batch)
-                    OR (stage='waiting' AND size>:download)
+                    OR (json_extract(doc,'$.item.kind')='video'
+                        AND stage IN ('waiting','downloaded','verified','retry') AND size>:video_room)
+                    OR (stage='waiting' AND size+CASE WHEN json_extract(doc,'$.item.kind')='video'
+                        THEN :clip ELSE 0 END>:download)
                 )
             )
             SELECT id FROM (
@@ -245,6 +253,8 @@ class Flow:
                 "file": limits["file"],
                 "batch": limits["batch"],
                 "download": limits["vps"] - self.preview_reserve(),
+                "clip": clips.MAX_VIDEO,
+                "video_room": limits["pc"] - clips.MAX_VIDEO,
             },
         )
         return (row[0] for row in pending)
@@ -255,7 +265,12 @@ class Flow:
             reserved = self.db.execute(
                 "SELECT count(*) FROM parts WHERE history=0 AND hold=1 AND stage IN ('downloaded','verified','retry')"
             ).fetchone()[0]
-            available = max(0, available - self.preview_reserve(reserved))
+            videos = self.db.execute("""SELECT count(*) FROM parts WHERE history=0
+                AND hold=1 AND stage IN ('downloaded','verified','retry')
+                AND json_extract(doc,'$.item.kind')='video'""").fetchone()[0]
+            available = max(
+                0, available - self.preview_reserve(reserved) - clips.MAX_VIDEO * videos
+            )
         # Rank post IDs before applying the file window: one channel may already
         # have hundreds of waiting files. Resume a split album before rotating.
         last = self.s.get("last_download", {})
@@ -267,6 +282,7 @@ class Flow:
               JOIN json_each(s.value) j ON j.key=r.source AND j.value=r.version
               WHERE (r.stage='waiting' OR (r.stage='retry' AND (r.key IS NULL OR r.issue LIKE 'fetch:%')))
                 AND r.retry<=:now AND r.size<=:capacity
+                AND (r.history=1 OR json_extract(r.doc,'$.item.kind') IS NOT 'video' OR r.size<=:video_room)
             ), turns AS (
               SELECT post, row_number() OVER (
                 PARTITION BY source,post=:tail ORDER BY min(id)
@@ -281,9 +297,19 @@ class Flow:
                 "tail": last.get("post", ""),
                 "last": last.get("source", ""),
                 "capacity": min(available, self.limits["batch"], self.limits["file"]),
+                "video_room": min(available, self.limits["pc"]) - clips.MAX_VIDEO,
             },
         )
-        return plan(rows, available, self.limits)
+        selected = plan(rows, available, self.limits)
+        # Reserve all additional video copies before downloading this batch.
+        extra = 0
+        for index, row in enumerate(selected):
+            if not row["history"] and json.loads(row["doc"]).get("item", {}).get("kind") == "video":
+                extra += clips.MAX_VIDEO
+            available -= row["size"]
+            if available < extra:
+                return selected[:index]
+        return selected
 
     def failed(self, r, issue):
         if r["stage"] == "waiting" or (r["issue"] or "").startswith("fetch:"):
@@ -390,6 +416,7 @@ class Flow:
             jobs.append(
                 {k: r[k] for k in ("post", "id", "key", "size", "stage", "history", "hold")}
                 | {"item": json.loads(r["doc"])["item"]}
+                | ({"clip_only": True} if json.loads(r["doc"]).get("clip_only") else {})
             )
         return plan(jobs, self.limits["batch"], self.limits)
 
@@ -453,7 +480,7 @@ class Flow:
                         "INSERT OR REPLACE INTO previews VALUES(?,?)", (key, now() + 7 * 86400)
                     )
                 self.db.execute(
-                    "UPDATE parts SET stage='extracted',issue=NULL,at=? WHERE id=?",
+                    "UPDATE parts SET stage='extracted',doc=json_remove(doc,'$.clip_only'),issue=NULL,at=? WHERE id=?",
                     (now(), r["id"]),
                 )
             if not r["history"]:
@@ -489,6 +516,7 @@ class Flow:
         if now() - self.last_clean < 600:
             return
         self.last_clean = now()
+        clips.cleanup(self, self.warned)
         with self.db:
             self.db.execute("""UPDATE parts SET stage='retired',hold=0 WHERE stage!='retired' AND
                 NOT EXISTS(SELECT 1 FROM settings s,json_each(s.value) j WHERE s.key=CASE parts.history WHEN 1 THEN 'training' ELSE 'sources' END AND j.key=parts.source AND j.value=parts.version)""")
@@ -496,6 +524,8 @@ class Flow:
                 "SELECT key FROM previews WHERE expires<=?", (now(),)
             ).fetchall():
                 (self.preview / r[0]).unlink(missing_ok=True)
+                clips.file_for(self, r[0]).unlink(missing_ok=True)
+                self.db.execute("DELETE FROM review_clips WHERE key=?", (r[0],))
                 self.db.execute("DELETE FROM previews WHERE key=?", (r[0],))
         for folder in [self.s.media, self.preview]:
             for path in folder.iterdir():
@@ -586,7 +616,38 @@ class Flow:
         ):
             self.release(post)
 
+    def refresh_clips(self):
+        # A restore or upgrade can leave only the small legacy preview. Reuse
+        # the fingerprint and expected SHA, never invalidate the existing vote panel.
+        if self.mode != "running" or self.next_clip_check > now():
+            return
+        self.next_clip_check = now() + 60
+        rows = self.db.execute("""SELECT r.* FROM parts r JOIN posts p ON p.id=r.post
+            WHERE r.history=0 AND r.stage IN ('completed','extracted')
+            AND p.invalid=0 AND p.review IS NULL AND json_extract(r.doc,'$.item.kind')='video'
+            AND NOT EXISTS(SELECT 1 FROM offers WHERE post=p.id)
+            AND NOT EXISTS(SELECT 1 FROM parts x WHERE x.key=r.key
+                AND x.stage NOT IN ('completed','extracted','retired','oversize'))
+            ORDER BY r.id""").fetchall()
+        seen = set()
+        with self.db:
+            for row in rows:
+                key = row["key"]
+                if self.s.get("mode") == "auto" and not self.s.get("audit:" + row["post"]):
+                    continue
+                if not key or key in seen or not self.current(row) or clips.clip_info(self, key):
+                    continue
+                seen.add(key)
+                stage = "downloaded" if row["hold"] and (self.s.media / key).exists() else "waiting"
+                self.db.execute(
+                    """UPDATE parts SET stage=?,tries=0,retry=0,issue=NULL,
+                    doc=json_set(doc,'$.clip_only',1) WHERE id=?""",
+                    (stage, row["id"]),
+                )
+
     def transfer(self, data):
+        if data["op"] == "clip":
+            return clips.receive_clip(self, data)
         if data["op"] == "pulse":
             with self.db:
                 self.s.put("worker", now())
@@ -617,6 +678,8 @@ class Flow:
             self.s.put("worker", now())
             self.s.put("pc_status", data["status"])
             self.s.put("pc_reported", now())
+        if data["status"].get("stream_video") == 1:
+            self.refresh_clips()
         done = []
         cancelled = []
         for pair in data.get("receipts", [])[:500]:

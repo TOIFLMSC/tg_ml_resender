@@ -303,12 +303,64 @@ function clearMedia(){
  cancelVote(false)
  resetGesture()
  generation++
- $('viewer').querySelectorAll('video').forEach(v=>v.pause())
+ $('viewer').querySelectorAll('video').forEach(stopVideo)
  $('viewer').replaceChildren()
  $('frames').replaceChildren()
  $('zoom').close()
  $('large').replaceChildren()
  urls.forEach(x=>URL.revokeObjectURL(x));urls=[]
+}
+// Only the active slide receives a temporary same-origin playback grant.
+// The small local MP4 stays available for instant starts and album thumbnails.
+function stopVideo(video){
+ if(!video)return
+ video.pause()
+ const clip=video.review
+ if(!clip)return
+ clip.controller?.abort()
+ clip.controller=null
+ clearTimeout(clip.timer)
+ if(clip.streaming){
+  clip.position=video.currentTime
+  clip.streaming=false
+  video.src=clip.preview
+  video.load()
+ }
+}
+async function openStream(video,slide){
+ const clip=video.review
+ if(!clip||clip.controller||clip.streaming||document.hidden||slide.hidden||!slide.isConnected)return
+ const controller=clip.controller=new AbortController()
+ const active=()=>!controller.signal.aborted&&slide.isConnected&&!slide.hidden&&!document.hidden
+ const deadline=setTimeout(()=>controller.abort(),12000)
+ try{
+  const result=await request('clip/'+clip.key,null,controller.signal)
+  if(!active())return
+  if(result.pending){
+   clip.note.textContent='Короткое превью · готовим видео'
+   clip.timer=setTimeout(()=>openStream(video,slide),8000)
+   return
+  }
+  if(!/^\/api\/play\/[a-f0-9]{32}$/.test(result.url))throw Error('stream')
+  const time=s=>Math.floor(s/60)+':'+String(Math.floor(s%60)).padStart(2,'0')
+  const cropped=result.source_seconds-result.seconds>0.15
+  clip.note.textContent=cropped?'Первые '+time(result.seconds)+' из '+time(result.source_seconds):''
+  const playing=!video.paused
+  const position=clip.position||video.currentTime
+  clip.position=0
+  clip.streaming=true
+  video.src=result.url
+  if(position>0&&position<result.seconds)video.currentTime=position
+  if(playing)video.play().catch(()=>{})
+ }catch{
+  if(clip.controller===controller){
+   clip.note.textContent='Короткое превью · повторяем подключение'
+   clip.timer=setTimeout(()=>openStream(video,slide),8000)
+  }
+ }finally{
+  clearTimeout(deadline)
+  if(clip.controller===controller)clip.controller=null
+ }
 }
 function playSlide(slide){
  const video=slide?.querySelector('video')
@@ -317,6 +369,7 @@ function playSlide(slide){
  delete video.dataset.resume
  video.muted=true
  video.play().catch(()=>{}) // The paused overlay remains available if autoplay is blocked.
+ openStream(video,slide)
 }
 function mountPlayer(video,label){
  const player=document.createElement('div')
@@ -362,6 +415,7 @@ function mountPlayer(video,label){
  video.loop=true
  video.muted=true
  screen.prepend(video)
+ if(video.review)screen.append(video.review.note)
  bindSwipe(screen)
  screen.onclick=toggle.onclick=()=>{
   if(video.paused)video.play().catch(syncPlay)
@@ -507,7 +561,29 @@ async function media(item,container,{thumb,zoom=false}={}){
   urls.push(url)
   element.setAttribute('aria-label','Вложение '+item.pos)
   if(video){element.controls=true;element.playsInline=true;element.preload='metadata'}
-  element.onerror=()=>{element.replaceWith(label);failed()}
+  if(zoom&&video&&item.stream){
+   const note=document.createElement('small')
+   note.className='clipNote'
+   note.textContent='Загружаем видео…'
+   element.review={key:item.key,preview:url,note}
+  }
+  element.onerror=()=>{
+   if(gen!==generation||!container.isConnected)return
+   if(element.review?.streaming){
+    const clip=element.review
+    const muted=element.muted
+    stopVideo(element)
+    clip.note.textContent='Короткое превью · повторяем подключение'
+    if(!container.hidden&&!document.hidden){
+     element.muted=muted
+     element.play().catch(()=>{})
+     clip.timer=setTimeout(()=>openStream(element,container),8000)
+    }
+    return
+   }
+   stopVideo(element)
+   element.replaceWith(label);failed()
+  }
   if(zoom){
    element.draggable=false
    element.addEventListener(video?'loadedmetadata':'load',()=>{
@@ -704,7 +780,7 @@ function showFrame(index){
  cancelVote(false)
  resetGesture()
  const changed=index!==draft.index
- if(changed)currentSlide().querySelector('video')?.pause()
+ if(changed)stopVideo(currentSlide().querySelector('video'))
  draft.index=index
  voteControls()
  const kind=state.current.items[index].kind
@@ -923,10 +999,12 @@ document.addEventListener('visibilitychange',()=>{
   if(lastReview())commitPrevious()
   resetGesture()
   cancelVote()
-  if(v&&!v.paused){v.dataset.resume='1';v.pause()}
+  if(v&&!v.paused)v.dataset.resume='1'
+  stopVideo(v)
  }else{
   prefetch()
   if(v?.dataset.resume){delete v.dataset.resume;playSlide(currentSlide())}
+  else if(v?.review)openStream(v,currentSlide())
  }
 })
 $('fast').onchange=()=>{
@@ -1185,7 +1263,7 @@ action('settings',async()=>{
 const fmt=n=>Number(n).toLocaleString('ru')
 const bytes=n=>n>=1e9?(n/1e9).toFixed(2)+' ГБ':n>=1e6?(n/1e6).toFixed(1)+' МБ':fmt(Math.ceil(n/1000))+' КБ'
 const line=(a,b,c='')=>'<div class="line"><b>'+safe(a)+'</b><span>'+safe(b)+'</span><small>'+safe(c)+'</small></div>'
-const flowFields={round_posts:'Постов в раунде сверки',preview_seconds:'Превью видео и GIF, сек.',target:'Ориентир, постов',maximum:'Максимум постов',batch:'Батч, ГБ',file:'Файл, ГБ',vps:'Буфер VPS, ГБ',pc:'Буфер ПК, ГБ',uploads:'Передач на ПК',attempts:'Попыток',fit_every:'Обучение каждые N оценок',compare_every:'Сравнение каждые N оценок',calibrate_every:'Калибровка каждые N оценок',audit_border:'Сверка около порога, %',audit_low:'Сверка ниже порога, %'}
+const flowFields={round_posts:'Постов в раунде сверки',video_seconds:'Видео в сверке, сек.',preview_seconds:'Превью GIF, сек.',target:'Ориентир, постов',maximum:'Максимум постов',batch:'Батч, ГБ',file:'Файл, ГБ',vps:'Буфер VPS, ГБ',pc:'Буфер ПК, ГБ',uploads:'Передач на ПК',attempts:'Попыток',fit_every:'Обучение каждые N оценок',compare_every:'Сравнение каждые N оценок',calibrate_every:'Калибровка каждые N оценок',audit_border:'Сверка около порога, %',audit_low:'Сверка ниже порога, %'}
 const scale=k=>['batch','file','vps','pc'].includes(k)?1e9:1
 function updateHTML(id,value){if($(id)._render!==value){$(id).innerHTML=value;$(id)._render=value}}
 const pluralFiles=n=>({one:'вложение',few:'вложения',many:'вложений'}[new Intl.PluralRules('ru').select(n)]||'вложений')
@@ -1358,7 +1436,12 @@ async function load(msg=''){
  initSources();stream();metrics();view();$('status').textContent=msg
 }
 $('login').onsubmit=e=>{e.preventDefault();key=$('key').value.trim();load().catch(e=>notice(e.message))}
-$('logout').onclick=()=>{sessionStorage.removeItem('owner');location.reload()}
+$('logout').onclick=async()=>{
+ if(lastReview()||saving){notice('Дождитесь сохранения ответов.');return}
+ clearMedia();trimWarm()
+ try{await request('revoke-playback',{},AbortSignal.timeout(3000))}catch{}
+ sessionStorage.removeItem('owner');location.reload()
+}
 action('reload',()=>load('Состояние обновлено'))
 window.onhashchange=view
 if(key)load().catch(e=>notice(e.message))

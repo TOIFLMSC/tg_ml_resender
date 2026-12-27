@@ -12,6 +12,7 @@ from pathlib import Path
 
 from aiohttp import web
 
+from .clips import Playback
 from .connection import TelegramConnection
 from .store import MOSCOW, Conflict, Store
 from .telegram import Publisher
@@ -70,6 +71,7 @@ def make_app(root, cfg):
     db = Store(root, [cfg.get(k) for k in ("owner", "review", "target")])
     sql = db.db
     db.flow.recover()
+    playback = Playback(db.flow)
     with sql:
         db.finish_round()  # A previous release may have stopped at the limit.
     if not cfg.get("collection_allowed", cfg.get("processing_enabled")):
@@ -94,7 +96,7 @@ def make_app(root, cfg):
 
     @web.middleware
     async def auth(req, handler):
-        if req.path.startswith("/api/"):
+        if req.path.startswith("/api/") and req.match_info.handler != playback.stream:
             worker = req.path.startswith("/api/worker/")
             secret = cfg["worker_key" if worker else "ui_key"]
             if not secrets.compare_digest(
@@ -150,7 +152,10 @@ def make_app(root, cfg):
             if not path.is_file():
                 with sql:
                     sql.execute(
-                        """UPDATE parts SET stage='waiting',retry=0,tries=0 WHERE id=(SELECT id FROM parts
+                        """UPDATE parts SET stage='waiting',retry=0,tries=0,
+                       doc=CASE WHEN json_extract(doc,'$.item.kind')='video'
+                           THEN json_set(doc,'$.clip_only',1) ELSE doc END
+                       WHERE id=(SELECT id FROM parts
                        WHERE key=? AND history=0 AND stage IN ('completed','extracted') LIMIT 1)""",
                         (key,),
                     )
@@ -311,6 +316,11 @@ def make_app(root, cfg):
                         "revision": p["revision"],
                         "items": [
                             {k: it[k] for k in ("key", "kind", "pos", "mime") if k in it}
+                            | (
+                                {"stream": True}
+                                if it["kind"] == "video" and it.get("transfer")
+                                else {}
+                            )
                             for it in p["items"]
                         ],
                         "groups": ["-"]
@@ -642,6 +652,9 @@ def make_app(root, cfg):
     app.router.add_get("/api/state", state)
     app.router.add_get("/api/avatar/{peer}/{photo}", avatar)
     app.router.add_get("/api/media/{key}", media)
+    app.router.add_get("/api/clip/{key}", playback.issue)
+    app.router.add_get("/api/play/{handle}", playback.stream)
+    app.router.add_post("/api/revoke-playback", playback.revoke)
     app.router.add_get("/api/worker/media/{key}", media)
     app.router.add_get("/api/pipeline", pipeline)
     app.router.add_post("/api/pipeline", pipeline)

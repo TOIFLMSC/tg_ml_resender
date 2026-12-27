@@ -247,6 +247,8 @@ main:has(#grid:not([hidden])) #status:empty{display:none}
 .player button{display:grid;place-items:center;border:0;border-radius:4px;padding:0;width:44px;height:44px;color:white;outline-offset:-3px}
 .player button:focus-visible{outline:3px solid white}
 .player button.screen{width:100%;height:100%;min-height:0;position:relative;touch-action:pan-y pinch-zoom;grid-template:minmax(0,1fr)/minmax(0,1fr);background:#1d2220}
+.screen .clipNote{position:absolute;top:8px;left:8px;max-width:calc(100% - 16px);padding:4px 8px;color:#fff;background:#101715d9;border-radius:4px;font-size:13px;line-height:1.4;pointer-events:none}
+.screen .clipNote:empty{display:none}
 .screen span{position:absolute;display:grid;place-items:center;background:#101715d9;width:64px;height:64px;border-radius:50%}
 .player svg{width:23px;height:23px;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;stroke-width:2;fill:none}
 .screen svg{width:32px;height:32px;fill:currentColor}

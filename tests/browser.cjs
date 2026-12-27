@@ -150,6 +150,44 @@ const clip=cp.execFileSync('ffmpeg',[
  '-v','error','-f','lavfi','-i','testsrc2=size=160x90:rate=12','-t','1',
  '-c:v','libx264','-pix_fmt','yuv420p','-movflags','frag_keyframe+empty_moov','-f','mp4','pipe:1'
 ],{windowsHide:true})
+// A real MP4 served by the isolated app, including an authenticated range seek.
+const streamKey='f'.repeat(64)
+const mediaUrl='**/api/media/'+streamKey
+await page.route(mediaUrl,r=>r.fulfill({contentType:'video/mp4',body:clip}))
+const streams=[]
+const observe=r=>{if(r.url().includes('/api/play/'))streams.push([r.status(),r.request().headers().range])}
+page.on('response',observe)
+const savedMedia=await page.evaluate(()=>structuredClone(state.current))
+await page.evaluate(k=>{
+ const p=state.current
+ p.id='stream-album'
+ p.items[1]={...p.items[1],kind:'video',key:k,mime:'video/mp4',stream:true}
+ view()
+},streamKey)
+await page.waitForSelector('#viewer .expand:visible')
+assert.equal(streams.length,0)
+await click('#next')
+await page.waitForFunction(()=>{
+ const v=document.querySelector('#viewer video')
+ return v.duration===300&&v.muted&&!v.paused&&v.currentTime>0
+})
+assert.match(await text('#viewer .clipNote'),/5:00 из 5:17/)
+await page.locator('#viewer .playbar input').evaluate(el=>{
+ el.value=270;el.dispatchEvent(new Event('input'))
+})
+await page.waitForFunction(()=>{
+ const v=document.querySelector('#viewer video')
+ return !v.seeking&&v.currentTime>270&&v.readyState>=2
+})
+assert(streams.some(([status,range])=>status===206&&range.startsWith('bytes=')),JSON.stringify(streams))
+if(process.env.SHOTS)await page.screenshot({path:path.join(process.env.SHOTS,'stream300.png')})
+await click('#next')
+assert(await page.locator('#viewer video').evaluate(v=>v.paused&&v.src.startsWith('blob:')))
+await click('#previous')
+await page.waitForFunction(()=>document.querySelector('#viewer video').currentTime>=270)
+await page.evaluate(s=>{state.current=s;view()},savedMedia)
+page.off('response',observe)
+await page.unroute(mediaUrl)
 let fail=true
 await page.route('**/api/media/test-*',async route=>{
  if(fail&&route.request().url().endsWith('test-video')){
@@ -571,6 +609,11 @@ await page.waitForSelector('#roundWait:visible')
 assert.match(await text('#roundCount'),/0 из 1$/)
 await nav('stream');await click('#stream a[href="#collection"]')
 await click('#limitsBox summary')
+const clipLimit=page.locator('[name="video_seconds"]')
+assert.equal(await clipLimit.inputValue(),'300')
+await clipLimit.fill('301')
+assert(await clipLimit.evaluate(e=>e.validity.rangeOverflow))
+await clipLimit.fill('300')
 const seconds=page.locator('[name="preview_seconds"]')
 assert.equal(await seconds.inputValue(),'20')
 await seconds.fill('61')

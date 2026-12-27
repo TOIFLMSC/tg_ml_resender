@@ -14,12 +14,112 @@ from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolE
 from contextlib import closing
 from pathlib import Path
 
+from .clips import CHUNK_VIDEO, MAX_VIDEO
 from .flow import CHUNK, KEY, LIMITS, now
 
 
 def checksum(path):
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def video_length(path):
+    result = subprocess.check_output(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "V:0",
+            "-show_entries",
+            "stream=duration",
+            "-of",
+            "json",
+            str(path),
+        ],
+        timeout=30,
+    )
+    streams = json.loads(result).get("streams")
+    if not streams:
+        raise ValueError("Missing video track")
+    duration = streams[0].get("duration")
+    return float(duration) if duration not in (None, "N/A") else 0
+
+
+def encode_clip(src, dest, limit):
+    """One small, seekable MP4 on disk. Do not derive length from an audio track."""
+    if type(limit) is not int or not 1 <= limit <= 300:
+        raise ValueError("Video limit")
+    source = video_length(src)
+    duration = min(source, limit) if source > 0 else limit
+    for rate in (650, 450):
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-v",
+                "error",
+                "-nostdin",
+                "-threads",
+                "2",
+                "-i",
+                str(src),
+                "-map",
+                "0:V:0",
+                "-map",
+                "0:a:0?",
+                "-map_metadata",
+                "-1",
+                "-map_chapters",
+                "-1",
+                "-t",
+                str(duration),
+                "-shortest",
+                "-af",
+                "apad",
+                "-vf",
+                "fps=20,scale=w='min(iw,640)':h='min(ih,640)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-threads",
+                "2",
+                "-g",
+                "40",
+                "-keyint_min",
+                "40",
+                "-sc_threshold",
+                "0",
+                "-pix_fmt",
+                "yuv420p",
+                "-b:v",
+                f"{rate}k",
+                "-maxrate",
+                f"{rate + 150}k",
+                "-bufsize",
+                "1200k",
+                "-c:a",
+                "aac",
+                "-ac",
+                "2",
+                "-b:a",
+                "64k",
+                "-movflags",
+                "+faststart",
+                "-f",
+                "mp4",
+                str(dest),
+            ],
+            timeout=420,
+            check=True,
+        )
+        if 0 < dest.stat().st_size <= MAX_VIDEO:
+            actual = video_length(dest)
+            if not 0 < actual <= limit + 0.1:
+                raise ValueError("Invalid output duration")
+            return actual, max(source, actual)
+    raise ValueError("Video preview too large")
 
 
 def preview(path, kind, seconds=LIMITS["preview_seconds"]):
@@ -336,7 +436,11 @@ class Pipeline:
         return sum(
             p.stat().st_size
             for p in self.root.iterdir()
-            if (KEY.fullmatch(p.stem) and p.suffix in ("", ".part")) and p.is_file()
+            if (
+                (KEY.fullmatch(p.stem) and p.suffix in ("", ".part"))
+                or (p.name.endswith(".review.part") and KEY.fullmatch(p.name[:-12]))
+            )
+            and p.is_file()
         )
 
     def backup(self):
@@ -368,6 +472,7 @@ class Pipeline:
         self.phase = phase
         status = {
             "phase": phase,
+            "stream_video": 1,
             "waits": {
                 k: v
                 for k, v in self.waits.items()
@@ -418,12 +523,66 @@ class Pipeline:
                 self.db.execute("DELETE FROM receipts WHERE id=?", (i,))
         return result
 
+    def send_clip(self, job, limit):
+        path = self.root / job["key"]
+        target = path.with_suffix(".review.part")
+        try:
+            if (
+                min(
+                    self.limits["pc"] - self.usage(),
+                    shutil.disk_usage(self.root).free - self.limits["pc_reserve"],
+                )
+                < MAX_VIDEO
+            ):
+                return False
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                task = executor.submit(encode_clip, path, target, limit)
+                while wait([task], timeout=20).not_done:
+                    if self.api("pulse")["mode"] != "running":
+                        return False
+                seconds, source = task.result()
+            total = target.stat().st_size
+            meta = {
+                "id": job["id"],
+                "key": job["key"],
+                "seconds": seconds,
+                "source_seconds": source,
+                "total": total,
+                "digest": checksum(target),
+            }
+            with target.open("rb") as stream:
+                offset = 0
+                chunk = ""
+                while True:
+                    reply = self.api("clip", **meta, offset=offset, chunk=chunk)
+                    if reply.get("paused"):
+                        return False
+                    position = reply["offset"]
+                    if position == total:
+                        return True
+                    if not 0 <= position < total or (chunk and offset == position):
+                        raise ValueError("Invalid video offset")
+                    stream.seek(position)
+                    offset = position
+                    chunk = base64.b64encode(stream.read(CHUNK_VIDEO)).decode("ascii")
+        finally:
+            target.unlink(missing_ok=True)
+
     def transfer(self, fit_room=None):
         result = self.poll("Синхронизация", fit_room)
         if result["mode"] != "running":
             return False
         lim = self.limits
         room = min(lim["pc"] - self.usage(), shutil.disk_usage(self.root).free - lim["pc_reserve"])
+        # One encoder at a time. Keep its workspace free even across partial
+        # batches of originals waiting for hub grants.
+        if "video_seconds" in lim and (
+            any(not job["history"] and job["item"]["kind"] == "video" for job in result["jobs"])
+            or self.db.execute(
+                "SELECT 1 FROM receipts WHERE history=0 AND ready=0 LIMIT 1"
+            ).fetchone()
+        ):
+            room -= MAX_VIDEO
         selected = []
         keys = set()
         for j in result["jobs"]:
@@ -483,7 +642,8 @@ class Pipeline:
         if getattr(self, "hub", {}).get("reason"):
             self.poll(self.hub["reason"])
             return False
-        errors = run_encoders(self.rep, accepted, self.report, self.waits)
+        new_items = [j for j in accepted if not j.get("clip_only")]
+        errors = run_encoders(self.rep, new_items, self.report, self.waits) if new_items else {}
         complete = []
         for j in accepted:
             k = j["key"]
@@ -498,18 +658,28 @@ class Pipeline:
                     "SELECT 1 FROM features WHERE key=? AND encoder=?", (k, n)
                 ).fetchone()
             ]
-            if not names or missing:
+            if not j.get("clip_only") and (not names or missing):
                 if any(n in self.waits for n in missing):
                     self.ack(j, "deferred")
                 continue
             try:
+                if (
+                    not j["history"]
+                    and j["item"]["kind"] == "video"
+                    and "video_seconds" in lim
+                    and not self.send_clip(j, lim["video_seconds"])
+                ):
+                    self.ack(j, "deferred")
+                    continue
                 pic = (
                     None
                     if j["history"]
                     else preview(
                         self.root / k,
                         j["item"]["kind"],
-                        lim.get("preview_seconds", LIMITS["preview_seconds"]),
+                        min(lim["video_seconds"], 5)
+                        if j["item"]["kind"] == "video" and "video_seconds" in lim
+                        else lim.get("preview_seconds", LIMITS["preview_seconds"]),
                     )
                 )
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -528,6 +698,9 @@ class Pipeline:
         return bool(complete)
 
     def cleanup(self):
+        for path in self.root.glob("*.review.part"):
+            if KEY.fullmatch(path.name.split(".")[0]) and now() - path.stat().st_mtime > 3600:
+                path.unlink(missing_ok=True)
         for path in self.root.glob("*.part"):
             if (
                 KEY.fullmatch(path.stem)
