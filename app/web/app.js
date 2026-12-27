@@ -926,7 +926,7 @@ action('settings',async()=>{
 const fmt=n=>Number(n).toLocaleString('ru')
 const bytes=n=>n>=1e9?(n/1e9).toFixed(2)+' ГБ':n>=1e6?(n/1e6).toFixed(1)+' МБ':fmt(Math.ceil(n/1000))+' КБ'
 const line=(a,b,c='')=>'<div class="line"><b>'+safe(a)+'</b><span>'+safe(b)+'</span><small>'+safe(c)+'</small></div>'
-const flowFields={round_posts:'Постов в раунде сверки',target:'Ориентир, постов',maximum:'Максимум постов',batch:'Батч, ГБ',file:'Файл, ГБ',vps:'Буфер VPS, ГБ',pc:'Буфер ПК, ГБ',uploads:'Передач на ПК',attempts:'Попыток',fit_every:'Обучение каждые N оценок',compare_every:'Сравнение каждые N оценок',calibrate_every:'Калибровка каждые N оценок',audit_border:'Сверка около порога, %',audit_low:'Сверка ниже порога, %'}
+const flowFields={round_posts:'Постов в раунде сверки',preview_seconds:'Превью видео и GIF, сек.',target:'Ориентир, постов',maximum:'Максимум постов',batch:'Батч, ГБ',file:'Файл, ГБ',vps:'Буфер VPS, ГБ',pc:'Буфер ПК, ГБ',uploads:'Передач на ПК',attempts:'Попыток',fit_every:'Обучение каждые N оценок',compare_every:'Сравнение каждые N оценок',calibrate_every:'Калибровка каждые N оценок',audit_border:'Сверка около порога, %',audit_low:'Сверка ниже порога, %'}
 const scale=k=>['batch','file','vps','pc'].includes(k)?1e9:1
 function updateHTML(id,value){if($(id)._render!==value){$(id).innerHTML=value;$(id)._render=value}}
 const pluralFiles=n=>({one:'вложение',few:'вложения',many:'вложений'}[new Intl.PluralRules('ru').select(n)]||'вложений')

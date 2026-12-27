@@ -22,7 +22,7 @@ def checksum(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def preview(path, kind):
+def preview(path, kind, seconds=LIMITS["preview_seconds"]):
     if kind == "photo":
         from PIL import Image, ImageOps
 
@@ -32,6 +32,8 @@ def preview(path, kind):
             ImageOps.exif_transpose(im).convert("RGB").save(b, "WEBP", quality=80)
             raw = b.getvalue()
     else:
+        # Leave room for AAC, the VBV buffer and MP4 headers within 2.5 MB.
+        peak_kbps = min(900, 17_000 // seconds - 64)
         raw = subprocess.check_output(
             [
                 "ffmpeg",
@@ -43,7 +45,7 @@ def preview(path, kind):
                 "-i",
                 str(path),
                 "-t",
-                "10",
+                str(seconds),
                 "-vf",
                 "fps=12,scale=512:512:force_original_aspect_ratio=decrease:force_divisible_by=2",
                 "-c:v",
@@ -53,9 +55,11 @@ def preview(path, kind):
                 "-pix_fmt",
                 "yuv420p",
                 "-b:v",
-                "600k",
+                f"{min(600, peak_kbps * 9 // 10)}k",
                 "-maxrate",
-                "900k",
+                f"{peak_kbps}k",
+                "-bf",
+                "0",
                 "-bufsize",
                 "1200k",
                 "-c:a",
@@ -499,7 +503,15 @@ class Pipeline:
                     self.ack(j, "deferred")
                 continue
             try:
-                pic = None if j["history"] else preview(self.root / k, j["item"]["kind"])
+                pic = (
+                    None
+                    if j["history"]
+                    else preview(
+                        self.root / k,
+                        j["item"]["kind"],
+                        lim.get("preview_seconds", LIMITS["preview_seconds"]),
+                    )
+                )
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 self.ack(j, "error", error="preview " + type(exc).__name__)
                 continue

@@ -12,6 +12,7 @@ GB = 10**9
 CHUNK = 8 * 1024**2
 LIMITS = {
     "round_posts": 50,
+    "preview_seconds": 20,
     "target": 5,
     "maximum": 15,
     "batch": 10 * GB,
@@ -28,7 +29,7 @@ LIMITS = {
     "audit_border": 20,
     "audit_low": 5,
 }
-MAXIMA = {**LIMITS, "round_posts": 500}
+MAXIMA = {**LIMITS, "round_posts": 500, "preview_seconds": 60}
 KEY = re.compile("[0-9a-f]{64}")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS parts(
@@ -578,6 +579,7 @@ class Flow:
             return
         if (
             self.s.get("mode") != "auto"
+            or self.s.is_rated(post)
             or self.db.execute(
                 "SELECT 1 FROM predictions WHERE post=? AND version=?", (post, self.s.get("model"))
             ).fetchone()
@@ -637,6 +639,7 @@ class Flow:
                     or self.db.execute(
                         "SELECT 1 FROM predictions WHERE post=?", (row["post"],)
                     ).fetchone()
+                    or self.s.is_rated(row["post"])
                 )
             ):
                 done.append(pair)

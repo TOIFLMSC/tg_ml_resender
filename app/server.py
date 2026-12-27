@@ -414,6 +414,8 @@ def make_app(root, cfg):
             ) or not db.ready(data["id"]):
                 raise Conflict("Ожидаем прогнозы моделей")
             db.review(data["id"], data["revision"], data["votes"], data["groups"])
+            if db.get("mode") == "auto":
+                db.flow.decision(data["id"])
         elif name == "close":
             # Retain explicit early close for older API clients.
             with sql:
@@ -493,6 +495,14 @@ def make_app(root, cfg):
         data = await req.json()
         if not isinstance(data, dict):
             raise TypeError()
+        predictions = data.get("predictions", [])
+        if not isinstance(predictions, list) or len(predictions) > 10:
+            raise Conflict("До 10 прогнозов за запрос")
+        current = data.get("epoch") == db.get("epoch", 0) and data.get("round") == db.get(
+            "round", 1
+        )
+        decided = {}
+        rated = []
         with sql:
             db.put("worker", int(time.time()))
             ready = data.get("ready")
@@ -516,23 +526,27 @@ def make_app(root, cfg):
                     raise ValueError()
                 if not initial or first_panel_matches(ready):
                     db.put("panel", ready)
-            for pred in (
-                data.get("predictions", [])
-                if data.get("epoch") == db.get("epoch", 0)
-                and data.get("round") == db.get("round", 1)
-                else []
-            ):
-                if not VERSION.fullmatch(pred["version"]):
+            for pred in predictions if current else ():
+                if not isinstance(pred, dict) or not VERSION.fullmatch(pred["version"]):
                     raise ValueError()
-                db.predict(pred["post"], pred["version"], pred["scores"], pred["groups"])
-        if cfg.get("delivery_enabled") and db.get("mode") == "auto":
+                if db.record_prediction(
+                    pred["post"], pred["version"], pred["scores"], pred["groups"]
+                ):
+                    decided[pred["post"]] = None
+                else:
+                    rated.append(pred["post"])
+        if (
+            (current or not predictions)
+            and cfg.get("delivery_enabled")
+            and db.get("mode") == "auto"
+        ):
             opts = (db.get("model"), db.get("threshold", 70))
             batch = db.batch(*opts, auto=True)
             if batch["rows"]:
                 db.release(*opts, batch["tag"], auto=True)
             db.flow.audit()
-        for pred in data.get("predictions", []):
-            db.flow.decision(pred["post"])
+        for post in decided:
+            db.flow.decision(post)
         offset = int(data.get("after", 0))
         posts = []
         for row in sql.execute(
@@ -559,6 +573,7 @@ def make_app(root, cfg):
             {
                 "posts": posts,
                 "events": events,
+                "rated": rated,
                 "round": db.get("round", 1),
                 "model": db.get("model"),
                 "epoch": db.get("epoch", 0),

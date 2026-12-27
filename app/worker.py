@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 from .store import Conflict, dump
 
 PROJECT = "tg-ml-resender"
+PREDICTION_BATCH = 10
 BASE = Path(__file__).resolve().parent.parent
 PROFILES = {
     p["profile_id"].split(".")[-1]: p
@@ -35,6 +36,7 @@ class Replica:
         self.cfg = cfg
         self.round = 1
         self.epoch = None
+        self.rated = set()
         self.model = None
         self.history_done = False
         self.db = sqlite3.connect(self.root / "worker.sqlite3")
@@ -114,8 +116,14 @@ class Replica:
                 )
             for pid in res["invalid"]:
                 d.execute("UPDATE posts SET content=NULL WHERE post=?", (pid,))
+            rated = set(res.get("rated", []))
             for item in [] if stale else predictions:
-                d.execute("INSERT OR IGNORE INTO sent VALUES(?,?)", (item["version"], item["post"]))
+                if item["post"] not in rated:
+                    d.execute(
+                        "INSERT OR IGNORE INTO sent VALUES(?,?)", (item["version"], item["post"])
+                    )
+        self.rated.update(rated)
+        self.rated.update(e["post"] for e in res["events"] if e["kind"] in ("review", "telegram"))
         self.panel = res.get("panel", [])
         self.round = res["round"]
         self.model = res.get("model")
@@ -142,6 +150,9 @@ class Replica:
                 p[e["kind"]] = json.loads(e["data"])
         for p in posts.values():
             review = p.get("review")
+            if review or p.get("telegram"):
+                # Even an open round is already rated, but hidden from training below.
+                self.rated.add(p["id"])
             if review and (review.get("round") or p.get("round") or self.round) >= self.round:
                 p["review"] = None
         return list(posts.values())
@@ -462,29 +473,51 @@ def cycle(rep, gate, recipe, extract):
         if ver not in {version, rep.model, *rep.panel}:
             continue
         weights = json.loads(raw)
+        pending = []
         for p in posts:
             if (
                 p["history"]
+                or p["id"] in rep.rated
                 or db.execute(
                     "SELECT 1 FROM sent WHERE version=? AND post=?", (ver, p["id"])
                 ).fetchone()
             ):
                 continue
-            keys = [i["key"] for i in p["items"]]
-            with gate.job("series-rank", len(keys)):
-                groups = partition([base[k] for k in keys], weights["threshold"])
-            scores = []
-            with gate.job("rank-" + device, len(keys)) as check:
-                for i, item in enumerate(p["items"]):
-                    check(i)
-                    head = weights["heads"].get("photo" if item["kind"] == "photo" else "video")
-                    if not head:
-                        break
-                    scores.append(min(1, max(0, score_head(head, features[item["key"]], device))))
-            if len(scores) == len(keys):
-                rep.sync([{"post": p["id"], "version": ver, "scores": scores, "groups": groups}])
+            try:
+                prediction = rank_post(p, ver, weights, base, features, device, gate)
+            except Exception:
+                # Keep completed posts if the next ML Hub grant is deferred.
+                if pending:
+                    rep.sync(pending)
+                raise
+            if prediction:
+                pending.append(prediction)
+            if len(pending) == PREDICTION_BATCH:
+                rep.sync(pending)
+                pending = []
+                if rep.pipeline_mode != "running":
+                    return
+        if pending:
+            rep.sync(pending)
+            if rep.pipeline_mode != "running":
+                return
 
     return version
+
+
+def rank_post(p, ver, weights, base, features, device, gate):
+    heads = [weights["heads"].get("photo" if i["kind"] == "photo" else "video") for i in p["items"]]
+    if not all(heads):
+        return None
+    keys = [i["key"] for i in p["items"]]
+    with gate.job("series-rank", len(keys)):
+        groups = partition([base[k] for k in keys], weights["threshold"])
+    scores = []
+    with gate.job("rank-" + device, len(keys)) as check:
+        for i, (key, head) in enumerate(zip(keys, heads, strict=True)):
+            check(i)
+            scores.append(min(1, max(0, score_head(head, features[key], device))))
+    return {"post": p["id"], "version": ver, "scores": scores, "groups": groups}
 
 
 def now_for_backup(pipeline):

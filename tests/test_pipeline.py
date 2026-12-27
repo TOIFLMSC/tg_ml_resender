@@ -663,3 +663,19 @@ def test_cpu_refusal_in_pair_retries_once_alone(tmp_path, monkeypatch):
         assert rep.db.execute("SELECT count(*) FROM features").fetchone()[0] == 3
     finally:
         rep.db.close()
+
+
+def test_rated_receipt_after_reset(tmp_path):
+    s = source(tmp_path, history=False)
+    j = put(s, generate())
+    s.flow.ack({**j, "op": "verified"})
+    s.predict("album", "v1", [0.7], ["-"])
+    s.review("album", 0, [1], ["-"])
+    with s.db:
+        s.reset_learning()
+    pic = transport.preview(s.media / j["key"], "photo")
+    s.flow.ack({**j, "op": "extracted", "preview": pic})
+    receipts = [[j["id"], j["key"]]]
+    status = s.flow.transfer({"op": "poll", "status": {}, "receipts": receipts})
+    assert status["done"] == receipts
+    s.db.close()

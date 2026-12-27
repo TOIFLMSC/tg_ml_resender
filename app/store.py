@@ -318,39 +318,55 @@ class Store:
             self.event(p, "review", {**data, "round": self.get("round", 1)})
             self.finish_round()
 
+    def is_rated(self, post):
+        return bool(
+            self.db.execute(
+                """SELECT 1 FROM posts WHERE id=? AND review IS NOT NULL
+            UNION ALL SELECT 1 FROM events WHERE post=? AND kind='telegram' LIMIT 1""",
+                (post, post),
+            ).fetchone()
+        )
+
     def predict(self, p, version, scores, groups):
         with self.db:
-            r = self.post(p)
-            if (
-                len(scores) != len(r["items"])
-                or len(scores) != len(groups)
-                or not all(isinstance(x, (int, float)) and 0 <= x <= 1 for x in scores)
-            ):
-                raise Conflict("Некорректные оценки")
-            if any(g not in ["?", "-", *list("ABCDEFGHIJ")] for g in groups):
-                raise Conflict("Серии")
-            seen = self.db.execute(
-                """
-                SELECT 1 FROM posts p, json_each(p.items) i
-                WHERE p.invalid=0 AND p.id<>?
-                AND (history OR review IS NOT NULL OR EXISTS (SELECT 1 FROM offers WHERE post=p.id))
-                AND json_extract(i.value,'$.key') IN
-                (SELECT json_extract(value,'$.key') FROM json_each(?)) LIMIT 1
-            """,
-                (p, dump(r["items"])),
-            ).fetchone()
-            offered = self.db.execute("SELECT 1 FROM offers WHERE post=?", (p,)).fetchone()
-            self.db.execute(
-                "INSERT OR IGNORE INTO predictions VALUES(?,?,?,?,?,?)",
-                (
-                    p,
-                    version,
-                    dump(scores),
-                    dump(groups),
-                    int(time.time()),
-                    int(not r["review"] and not seen and not offered),
-                ),
-            )
+            return self.record_prediction(p, version, scores, groups)
+
+    def record_prediction(self, p, version, scores, groups):
+        """Part of the caller's transaction. A vote may have arrived during inference."""
+        r = self.post(p)
+        if (
+            len(scores) != len(r["items"])
+            or len(scores) != len(groups)
+            or not all(isinstance(x, (int, float)) and 0 <= x <= 1 for x in scores)
+        ):
+            raise Conflict("Некорректные оценки")
+        if any(g not in ["?", "-", *list("ABCDEFGHIJ")] for g in groups):
+            raise Conflict("Серии")
+        if self.is_rated(p):
+            return False
+        seen = self.db.execute(
+            """
+            SELECT 1 FROM posts p, json_each(p.items) i
+            WHERE p.invalid=0 AND p.id<>?
+            AND (history OR review IS NOT NULL OR EXISTS (SELECT 1 FROM offers WHERE post=p.id))
+            AND json_extract(i.value,'$.key') IN
+            (SELECT json_extract(value,'$.key') FROM json_each(?)) LIMIT 1
+        """,
+            (p, dump(r["items"])),
+        ).fetchone()
+        offered = self.db.execute("SELECT 1 FROM offers WHERE post=?", (p,)).fetchone()
+        self.db.execute(
+            "INSERT OR IGNORE INTO predictions VALUES(?,?,?,?,?,?)",
+            (
+                p,
+                version,
+                dump(scores),
+                dump(groups),
+                int(time.time()),
+                int(not r["review"] and not seen and not offered),
+            ),
+        )
+        return True
 
     def metrics(self, *, latest=False):
         results = {}

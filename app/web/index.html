@@ -110,7 +110,7 @@
  <small>Учитываются только прогнозы до вашей оценки. Пропуски исключены.</small>
  <div id="scores"></div>
 </section>
-<section id="batch" hidden><h1>Повторный отбор</h1><p class="intro">Один исходный пост даёт один комплект. Отобранные работы остаются в исходном порядке.</p>
+<section id="batch" hidden><h1>Повторный отбор</h1><p class="intro">Здесь только посты, для которых у выбранной версии есть прогноз. Вложения сохраняют исходный порядок.</p>
 <div class="line"><label for="threshold">Порог · <span id="thr"></span> из 100</label><input id="threshold" type="range" min="0" max="100"><label><input id="recheck" type="checkbox"> Пересмотреть отказы</label></div>
 <div class="row mt"><button id="previewBtn">Рассчитать состав</button><span id="count"></span></div><div id="preview"></div><div class="commit"><small>Только в канал проверки. Для публикации потребуется лайк.</small><button class="primary" id="release" disabled>Отправить на проверку</button></div></section>
 <section id="review" hidden><h1>Доставка в Telegram</h1><p class="intro">Голосование доступно только владельцу под постом в канале проверки.</p><div id="offers"></div></section>
@@ -128,7 +128,7 @@
 <h2 id="problemsTitle">Ошибки</h2><div id="problems"></div>
 <button id="retryAll" hidden>Повторить ошибки</button>
 <details id="limitsBox"><summary>Лимиты и частота обработки</summary>
-<form id="limitForm"><div id="fields"></div><p class="intro">Один файл скачивается из Telegram за раз. Общий бюджет обучения на ПК — 16 ГиБ RAM и 10 ГиБ VRAM. Вместе могут работать один CPU- и один GPU-профиль, если ML Hub разрешит запуск.</p>
+<form id="limitForm"><div id="fields"></div><p class="intro">Для новых превью можно выбрать от 1 до 60 секунд с начала ролика. Короткие ролики показываем целиком.</p><p class="intro">Один файл скачивается из Telegram за раз. Общий бюджет обучения на ПК — 16 ГиБ RAM и 10 ГиБ VRAM. Вместе могут работать один CPU- и один GPU-профиль, если ML Hub разрешит запуск.</p>
 <button type="submit">Сохранить лимиты</button></form></details>
 </section>
 <section id="dataset" hidden><h1>Датасет</h1><div class="flowTabs" role="group" aria-label="Управление потоком"><a href="#collection">Сбор данных</a><a href="#dataset">Датасет</a><a href="#stream">Настройки</a></div>
