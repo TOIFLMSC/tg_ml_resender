@@ -37,6 +37,8 @@ class Replica:
         self.round = 1
         self.epoch = None
         self.rated = set()
+        self.work = None
+        self.failed_history = set()
         self.model = None
         self.history_done = False
         self.db = sqlite3.connect(self.root / "worker.sqlite3")
@@ -64,6 +66,16 @@ class Replica:
             req.add_header("Range", f"bytes={span[0]}-{span[1]}")
         return urllib.request.urlopen(req, timeout=90)
 
+    def supported(self, versions):
+        kinds = {"photo", "video"}
+        for version in versions:
+            heads = self.db.execute(
+                "SELECT j.key FROM runs,json_each(weights,'$.heads') j WHERE version=?",
+                (version,),
+            )
+            kinds.intersection_update(row[0] for row in heads)
+        return sorted(kinds)
+
     def sync(self, predictions=(), ready=()):
         d = self.db
         a = d.execute("SELECT COALESCE(max(seq),0) FROM posts").fetchone()[0]
@@ -76,6 +88,9 @@ class Replica:
                 "event": b,
                 "predictions": predictions,
                 "ready": ready,
+                "parallel": 1,
+                "supports": self.supported(ready or getattr(self, "panel", [])),
+                "pinned": ready or getattr(self, "panel", []),
                 "epoch": self.epoch,
                 "round": self.round,
             },
@@ -125,6 +140,8 @@ class Replica:
         self.rated.update(rated)
         self.rated.update(e["post"] for e in res["events"] if e["kind"] in ("review", "telegram"))
         self.panel = res.get("panel", [])
+        self.work = res.get("work")
+        self.failed_history = set(res.get("failed_history", []))
         self.round = res["round"]
         self.model = res.get("model")
         self.history_done = res.get("history_settled", res.get("history_done", False))
@@ -367,7 +384,7 @@ def samples(posts, features, kind):
 def cycle(rep, gate, recipe, extract):
     import numpy as np
 
-    posts = rep.snapshot()
+    posts = [p for p in rep.snapshot() if p["id"] not in rep.failed_history]
     if not posts or not rep.synced:
         return
     db = rep.db
@@ -430,14 +447,17 @@ def cycle(rep, gate, recipe, extract):
         + "-"
         + hashlib.sha256(dump([recipe, rep.epoch, snapshot]).encode()).hexdigest()[:12]
     )
+    computed = version
     counted = sum(bool(p["history"]) for p in posts)
     labels = sum(
         bool(p.get("telegram")) + bool(p.get("review") and p["review"].get("round", 0) < rep.round)
         for p in posts
     )
-    finished = rep.history_done and counted == sum(bool(p["history"]) for p in rep.snapshot())
+    finished = rep.history_done and counted == sum(
+        bool(p["history"]) for p in rep.snapshot() if p["id"] not in rep.failed_history
+    )
     prev = db.execute("SELECT * FROM milestones WHERE recipe=?", (recipe["id"],)).fetchone()
-    every = rep.limits.get("fit_every", 25)
+    every = 1 if rep.work is not None else rep.limits.get("fit_every", 25)
     if (
         prev
         and counted - prev["history"] < 100
@@ -463,25 +483,28 @@ def cycle(rep, gate, recipe, extract):
         weights = {"heads": heads, "threshold": threshold}
         with db:
             db.execute("INSERT INTO runs VALUES(?,?,?)", (version, dump(recipe), dump(weights)))
-            db.execute(
-                "INSERT OR REPLACE INTO milestones VALUES(?,?,?,?,?,?)",
-                (recipe["id"], counted, labels, rep.request, finished, version),
-            )
+    milestone = (recipe["id"], counted, labels, rep.request, finished, version)
+    if version == computed and (not prev or tuple(prev) != milestone):
+        with db:
+            db.execute("INSERT OR REPLACE INTO milestones VALUES(?,?,?,?,?,?)", milestone)
     for ver, raw in db.execute(
         "SELECT version,weights FROM runs WHERE recipe=? ORDER BY rowid DESC", (dump(recipe),)
     ).fetchall():
+        if rep.work is not None and ver not in rep.panel:
+            continue
         if ver not in {version, rep.model, *rep.panel}:
             continue
         weights = json.loads(raw)
         pending = []
         for p in posts:
-            if (
-                p["history"]
-                or p["id"] in rep.rated
-                or db.execute(
-                    "SELECT 1 FROM sent WHERE version=? AND post=?", (ver, p["id"])
-                ).fetchone()
-            ):
+            if p["history"] or p["id"] in rep.rated:
+                continue
+            if rep.work is not None:
+                if ver not in rep.work.get(p["id"], ()):
+                    continue
+            elif db.execute(
+                "SELECT 1 FROM sent WHERE version=? AND post=?", (ver, p["id"])
+            ).fetchone():
                 continue
             try:
                 prediction = rank_post(p, ver, weights, base, features, device, gate)
@@ -575,7 +598,10 @@ def main():
         busy = False
         try:
             while True:
+                before = rep.epoch, rep.round
                 snap = rep.sync()
+                if "work" in snap and before != (rep.epoch, rep.round):
+                    continue
                 if len(snap["posts"]) < 100 and len(snap["events"]) < 300:
                     break
             pipeline.hub = gate.status()
@@ -585,6 +611,16 @@ def main():
                     return
                 time.sleep(10)
                 continue
+            if rep.work is not None:
+                # Short preview bursts leave time for ML even under sustained ingestion.
+                for _ in range(3 if rep.panel and not rep.work else 1):
+                    if not pipeline.transfer(previews=True):
+                        break
+                    busy = True
+                if busy:
+                    synced = rep.sync()
+                    if len(synced["posts"]) >= 100 or len(synced["events"]) >= 300:
+                        continue
             if pipeline.hub["reason"]:
                 pipeline.transfer()
                 if args.once:
@@ -608,7 +644,10 @@ def main():
                 except (Deferred, InterruptedError) as exc:
                     delayed(exc)
             pipeline.cleanup()
-            busy = pipeline.transfer()
+            # Between rounds fit the new heads before spending time on future media.
+            fitting = rep.work is not None and not rep.panel
+            if not fitting:
+                busy = pipeline.transfer() or busy
             if rep.pipeline_mode != "running" or pipeline.hub["reason"]:
                 if args.once:
                     return
@@ -623,6 +662,8 @@ def main():
                     version = cycle(rep, gate, recipe, extract)
                     if version:
                         ready.append(version)
+                        if fitting:
+                            pipeline.poll("Дообучение · " + recipe["id"])
                 except CoolingDown:
                     continue
                 except (Deferred, InterruptedError) as exc:
@@ -640,13 +681,16 @@ def main():
                 and not rep.panel
             ):
                 rep.sync(ready=ready)
+                busy = True
+            if fitting and not rep.panel:
+                busy = pipeline.transfer() or busy
         except Exception as e:
             if args.once:
                 raise
             print("sync", type(e).__name__, flush=True)
         if args.once:
             return
-        time.sleep(1 if busy else 15)
+        time.sleep(1 if busy else 5 if rep.work is not None else 15)
 
 
 if __name__ == "__main__":

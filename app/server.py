@@ -12,6 +12,7 @@ from pathlib import Path
 
 from aiohttp import web
 
+from . import parallel
 from .clips import Playback
 from .connection import TelegramConnection
 from .store import MOSCOW, Conflict, Store
@@ -191,6 +192,9 @@ def make_app(root, cfg):
                 yield row
 
     def ready_deck(limit):
+        if parallel.enabled(db):
+            yield from db.get("lineup", [])[:max(0, limit)]
+            return
         # Sources are already rotated by the last confirmed vote. Never advance
         # the persistent cursor or repeatedly scan unready posts for lookahead.
         sources = {}
@@ -221,21 +225,23 @@ def make_app(root, cfg):
                 previous["skip"] += votes.count(0)
         return previous
 
+    def expected_labels():
+        return sql.execute(
+            """SELECT count(*) FROM events e JOIN posts p ON p.id=e.post
+            WHERE p.invalid=0 AND (e.kind='telegram' OR (e.kind='review' AND p.round<?))""",
+            (db.get("round", 1),),
+        ).fetchone()[0]
+
     def round_wait(panel, remaining):
-        number = db.get("round", 1)
         previous = last_summary()
 
         # Milestones describe fitted weights. Only sync() can pin a panel for review.
         pc = db.get("pc_status") or {}
         recipes = set(pc.get("recipes", []))
-        labels = sql.execute(
-            """SELECT count(*) FROM events e JOIN posts p ON p.id=e.post
-            WHERE p.invalid=0 AND (e.kind='telegram' OR (e.kind='review' AND p.round<?))""",
-            (number,),
-        ).fetchone()[0]
+        labels = expected_labels()
         # Report the latest fit observed on the PC, not a prediction of when it will finish.
         outdated = set(db.get("retired_milestones", []))
-        threshold = db.flow.limits["fit_every"]
+        threshold = 1 if parallel.enabled(db) else db.flow.limits["fit_every"]
         request = db.get("train_request", 0)
         models = {
             m["recipe"]: m
@@ -273,6 +279,13 @@ def make_app(root, cfg):
             "previous": previous,
             "models": len(panel) or len(recipes),
             "trained": len(trained),
+            "fits": [{"name": k, "done": k in trained} for k in sorted(recipes)],
+            "phase": pc.get("phase", ""),
+            "failed": sql.execute(
+                """SELECT count(*) FROM parts t JOIN posts p ON p.id=t.post
+                WHERE p.invalid=0 AND t.stage='failed' AND p.round=?
+                AND json_extract(p.review,'$.pending')=1""", (db.get("round", 1),)
+            ).fetchone()[0],
             "reused": len(reused),
             "fit_every": threshold,
             "report_time": db.get("pc_reported", 0),
@@ -341,7 +354,9 @@ def make_app(root, cfg):
             ).fetchone()[0],
         }
 
-        if not current and reviewed < round_limit:
+        if parallel.enabled(db):
+            result["progress"] = parallel.progress(db)
+        if not current and (reviewed < round_limit or parallel.enabled(db)):
             result["waiting"] = round_wait(panel, round_limit - reviewed)
         return result
 
@@ -449,17 +464,27 @@ def make_app(root, cfg):
         elif name == "review":
             if data["round"] != db.get("round", 1):
                 raise Conflict("Раунд закрыт")
-            if (
+            concurrent = parallel.enabled(db)
+            if concurrent:
+                if not db.get("panel") or data["id"] not in db.get("lineup", []):
+                    raise Conflict("Пост не входит в текущую сверку")
+            elif (
                 cfg.get("collection_allowed", cfg.get("processing_enabled")) and not db.get("panel")
             ) or not db.ready(data["id"]):
                 raise Conflict("Ожидаем прогнозы моделей")
             if db.get("mode") == "auto" and not db.get("audit:" + data["id"]):
                 raise Conflict("Пост больше не участвует в сверке")
-            db.review(data["id"], data["revision"], data["votes"], data["groups"])
+            db.review(data["id"], data["revision"], data["votes"], data["groups"],
+                      pending=concurrent)
+            if concurrent:
+                with sql:
+                    parallel.refresh(db)
             if db.get("mode") == "auto":
                 db.flow.decision(data["id"])
             return web.json_response({"ok": True, "review_state": round_state()})
         elif name == "close":
+            if parallel.enabled(db):
+                raise Conflict("Дождитесь всех оценок и прогнозов")
             # Retain explicit early close for older API clients.
             with sql:
                 if data["round"] != db.get("round", 1) or not db.finish_round(early=True):
@@ -485,6 +510,8 @@ def make_app(root, cfg):
                 not cfg.get("delivery_enabled") or not model or db.get("round", 1) < 2
             ):
                 raise Conflict("Сначала завершите сверку и подключите бот")
+            if mode != "closed" and parallel.enabled(db) and db.reviewed():
+                raise Conflict("Сначала закончите параллельную сверку")
             if mode == "auto" and model not in db.metrics():
                 raise Conflict("Нет независимой сверки этой версии")
             with sql:
@@ -548,6 +575,13 @@ def make_app(root, cfg):
         rated = []
         with sql:
             db.put("worker", int(time.time()))
+            if (current and data.get("parallel") == 1 and db.get("history_done")
+                    and db.get("mode", "closed") == "closed" and not parallel.enabled(db)):
+                db.put("parallel", True)
+            # Change rounds only on a plain poll so a final prediction batch
+            # always receives an acknowledgement for its own round.
+            if current and not predictions and not data.get("ready") and parallel.enabled(db):
+                db.finish_round()
             ready = data.get("ready")
             initial = db.get("round", 1) == 1 and bool(db.get("training"))
             if (
@@ -567,7 +601,20 @@ def make_app(root, cfg):
             ):
                 if not isinstance(ready, list) or not all(VERSION.fullmatch(v) for v in ready):
                     raise ValueError()
-                if not initial or first_panel_matches(ready):
+                if parallel.enabled(db):
+                    labels = expected_labels()
+                    status = db.get("pc_status") or {}
+                    recipes = status.get("recipes", [])
+                    fits = {v["recipe"]: v for v in status.get("versions", [])}
+                    valid = (recipes and len(ready) == len(recipes) == len(set(ready))
+                             and all(fits.get(k, {}).get("version") == v
+                                     and fits[k].get("complete")
+                                     and fits[k].get("request", 0) == db.get("train_request", 0)
+                                     and fits[k].get("labels", -1) >= labels
+                                     for k, v in zip(recipes, ready)))
+                    if not valid:
+                        ready = []
+                if ready and (not initial or first_panel_matches(ready)):
                     db.put("panel", ready)
             for pred in predictions if current else ():
                 if not isinstance(pred, dict) or not VERSION.fullmatch(pred["version"]):
@@ -578,6 +625,12 @@ def make_app(root, cfg):
                     decided[pred["post"]] = None
                 else:
                     rated.append(pred["post"])
+            if not predictions:
+                if current and data.get("pinned") and data["pinned"] == db.get("panel"):
+                    supports = data.get("supports", [])
+                    if supports and supports != db.get("supports"):
+                        db.put("supports", supports)
+                parallel.refresh(db)
         if (
             (current or not predictions)
             and cfg.get("delivery_enabled")
@@ -605,6 +658,9 @@ def make_app(root, cfg):
                     "seq": row["rowid"],
                 }
             )
+        for post in posts:
+            if (post.get("review") or {}).get("pending"):
+                post["review"] = None
         events = [
             dict(x)
             for x in sql.execute(
@@ -617,6 +673,7 @@ def make_app(root, cfg):
                 "posts": posts,
                 "events": events,
                 "rated": rated,
+                "work": parallel.jobs(db) if parallel.enabled(db) else None,
                 "round": db.get("round", 1),
                 "model": db.get("model"),
                 "epoch": db.get("epoch", 0),
@@ -627,6 +684,9 @@ def make_app(root, cfg):
                 "train_request": db.get("train_request", 0),
                 "history_done": db.get("history_done", False),
                 "panel": db.get("panel", []),
+                "failed_history": [x[0] for x in sql.execute(
+                    "SELECT DISTINCT post FROM parts WHERE history=1 AND stage='failed'"
+                )],
                 "invalid": [x[0] for x in sql.execute("SELECT id FROM posts WHERE invalid=1")],
             }
         )

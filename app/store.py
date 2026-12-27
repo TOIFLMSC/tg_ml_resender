@@ -92,7 +92,26 @@ class Store:
             (p, kind, dump(data), int(time.time())),
         )
 
+    def publish_labels(self):
+        rows = self.db.execute(
+            """SELECT id,review,round FROM posts WHERE invalid=0
+               AND round=? AND json_extract(review,'$.pending')=1 ORDER BY rowid""",
+            (self.get("round", 1),),
+        ).fetchall()
+        if any(not self.ready(r["id"]) for r in rows):
+            return False
+        for post, raw, number in rows:
+            data = json.loads(raw)
+            del data["pending"]
+            self.db.execute("UPDATE posts SET review=? WHERE id=?", (dump(data), post))
+            self.event(post, "review", {**data, "round": number})
+        return True
+
     def reset_learning(self):
+        self.put("supports", [])
+        self.put("parallel", False)
+        self.put("lineup", [])
+        self.put("duplicates", [])
         # A PC report may still contain fits for the previous training set.
         pc = self.get("pc_status") or {}
         previous = {m["version"] for m in pc.get("versions", []) if m.get("version")}
@@ -146,6 +165,8 @@ class Store:
             self.put("training_dates", dates)
             if old == new:
                 return
+            if self.get("parallel") and self.reviewed():
+                raise Conflict("Сначала завершите текущую сверку")
             for source in (old.keys() - new.keys()) | changed:
                 self.db.execute(
                     "UPDATE posts SET invalid=1 WHERE history=1 AND source=?", (source,)
@@ -186,6 +207,8 @@ class Store:
             return
         if start == "unread" and added and (not borders or set(borders) != added):
             raise Conflict("Не удалось определить границу непрочитанных постов")
+        if old.keys() - set(ids) and self.get("parallel") and self.reviewed():
+            raise Conflict("Сначала завершите текущую сверку")
         now = int(time.time())
         since = history_start(day) if start == "date" and added else now
         starts = self.get("source_starts", {})
@@ -283,12 +306,15 @@ class Store:
         if not count or (not early and count < self.flow.limits["round_posts"]):
             return False
         number = self.get("round", 1)
+        if not self.publish_labels():
+            return False
+        self.put("lineup", [])
         self.put(f"panel:{number}", self.get("panel", []))
         self.put("panel", [])
         self.put("round", number + 1)
         return True
 
-    def review(self, p, revision, votes, groups):
+    def review(self, p, revision, votes, groups, *, pending=False):
         with self.db:
             if self.reviewed() >= self.flow.limits["round_posts"]:
                 raise Conflict("Раунд заполнен. Обновите сверку.")
@@ -310,12 +336,15 @@ class Store:
             ):
                 raise Conflict("Проверьте все вложения")
             data = {"votes": votes, "groups": ["-"] if n == 1 else groups}
+            if pending:
+                data["pending"] = True
             self.db.execute(
                 "UPDATE posts SET review=?,revision=revision+1,round=? WHERE id=?",
                 (dump(data), self.get("round", 1), p),
             )
             self.put("last_reviewed_source", r["source"])
-            self.event(p, "review", {**data, "round": self.get("round", 1)})
+            if not pending:
+                self.event(p, "review", {**data, "round": self.get("round", 1)})
             self.finish_round()
 
     def is_rated(self, post):
@@ -342,7 +371,17 @@ class Store:
             raise Conflict("Некорректные оценки")
         if any(g not in ["?", "-", *list("ABCDEFGHIJ")] for g in groups):
             raise Conflict("Серии")
-        if self.is_rated(p):
+        # A forecast can arrive after the owner's vote only for an explicitly
+        # sealed vote on the current panel. Its event is still private to the VPS.
+        sealed = (
+            (r["review"] or {}).get("pending")
+            and r["round"] == self.get("round", 1)
+            and version in self.get("panel", [])
+            and not self.db.execute(
+                "SELECT 1 FROM events WHERE post=? AND kind='telegram'", (p,)
+            ).fetchone()
+        )
+        if self.is_rated(p) and not sealed:
             return False
         seen = self.db.execute(
             """
@@ -363,7 +402,7 @@ class Store:
                 dump(scores),
                 dump(groups),
                 int(time.time()),
-                int(not r["review"] and not seen and not offered),
+                int((sealed or not r["review"]) and not seen and not offered),
             ),
         )
         return True

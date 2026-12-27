@@ -37,8 +37,10 @@ def cleanup(flow, pressure=False):
         SELECT 1 FROM parts r JOIN posts p ON p.id=r.post WHERE r.key=c.key
         AND p.invalid=0 AND p.review IS NULL AND r.history=0 AND r.stage!='retired'
         AND NOT EXISTS(SELECT 1 FROM offers WHERE post=p.id)
+        AND p.id NOT IN (SELECT value FROM json_each(?))
         AND (?=0 OR EXISTS(SELECT 1 FROM settings WHERE key='audit:'||p.id AND value='true')))""",
-        (cutoff, int(flow.s.get("mode") == "auto")),
+        (cutoff, json.dumps(flow.s.get("duplicates", []) if flow.s.get("mode", "closed") == "closed"
+                            else []), int(flow.s.get("mode") == "auto")),
     ).fetchall()
     with flow.db:
         for (key,) in rows:

@@ -699,6 +699,26 @@ const sampleWait=await page.evaluate(()=>({
   labels:50,queued:50,scored:13,reasons:['cpu'],delayed:19,
   previous:{round:1,posts:50,yes:18,no:52,skip:0}}
 }))
+const parallelState={...sampleWait,progress:{done:309,total:350,prepared:0,ahead:81,target:150},
+ panel:['a','b','c','d','e','f','g'],reviewed:50,waiting:{...sampleWait.waiting,reasons:[],delayed:0,blocked:'',queued:0}}
+await page.evaluate(x=>{Object.assign(state,x);round()},parallelState)
+assert(await page.evaluate(()=>waitingHere()))
+assert.match(await text('#prepTitle'),/Завершаем/)
+assert.equal(await text('#forecastCount'),'309 из 350')
+assert.equal(await text('#queueCount'),'81 из 150')
+if(process.env.SHOTS)await page.screenshot({path:path.join(process.env.SHOTS,'finishing.png')})
+const trainingState={...sampleWait,progress:{...parallelState.progress,prepared:50,done:0,total:0},
+ waiting:{...parallelState.waiting,queued:50,fits:['clip-cpu','dino-cpu','dino-cuda','siglip-cuda','clip-motion','siglip-motion','siglip-av'].map((name,i)=>({name,done:i<2}))}}
+await page.evaluate(x=>{Object.assign(state,x);round()},trainingState)
+assert.match(await text('#prepTitle'),/Дообучаем/)
+assert.equal(await page.locator('#fitList .fitted').count(),2)
+assert.equal(await text('#modelCount'),'2 из 7')
+for(const width of [375,1280]){
+ await page.setViewportSize({width,height:850})
+ assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
+ if(process.env.SHOTS)await page.screenshot({path:path.join(process.env.SHOTS,'fitting'+width+'.png')})
+}
+await page.evaluate(x=>{Object.assign(state,x,{progress:null});round()},sampleWait)
 let waitHits=0
 await page.route(waitUrl,async route=>{
  waitHits++

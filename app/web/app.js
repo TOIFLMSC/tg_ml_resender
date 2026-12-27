@@ -656,7 +656,7 @@ function stopWaiting(){
 }
 function waitingHere(){
  return state&&location.hash==='#round'&&!document.hidden&&!$('round').hidden&&
-  !state.current&&!draft&&state.reviewed<state.round_limit
+  !state.current&&!draft&&(state.reviewed<state.round_limit||!!state.progress)
 }
 function scheduleWait(){
  clearTimeout(waitTimer)
@@ -673,10 +673,12 @@ async function pollRound(){
   const fresh=await request('state?scope=round',null,controller.signal)
   if(waitRequest!==controller||!waitingHere())return
   if(fresh.round!==state.round){
-   await load('Раунд изменился')
+   if(state.progress&&state.reviewed>=state.round_limit){
+    showResults(await request('state'),'#round')
+   }else await load('Раунд изменился')
    return
   }
-  Object.assign(state,{waiting:null},fresh)
+  Object.assign(state,{waiting:null,progress:null},fresh)
   round()
   if(state.current){
    $('status').textContent='Пост готов к сверке'
@@ -702,6 +704,7 @@ document.addEventListener('visibilitychange',()=>{
 })
 function renderPreparation(w){
  const remaining=state.round_limit-state.reviewed
+ const prog=state.progress
  const confirmed=state.panel.length>0
  const missing=!w.sources&&!w.queued
  const paused=w.mode==='paused'
@@ -736,6 +739,7 @@ function renderPreparation(w){
  $('forecastCaption').hidden=!w.queued
  $('forecastBar').hidden=!w.queued
  const reasons=[]
+ if(w.failed)reasons.push('Не удалось обработать вложения ('+w.failed+'). В разделе «Поток» нажмите «Повторить».')
  if(!missing&&!paused){
   if(!w.online)reasons.push('Нет связи с обработчиком на ПК.')
   else if(!w.reported)reasons.push('Ждём свежий отчёт с ПК.')
@@ -748,6 +752,34 @@ function renderPreparation(w){
    if(w.delayed)reasons.push('Отложено '+w.delayed+' '+pluralFiles(w.delayed))
   }
  }
+ $('fitList').hidden=!prog||confirmed||!w.fits?.length
+ if(prog){
+  const finishing=remaining<=0
+  if(running&&!w.blocked&&!missing){
+   $('prepTitle').textContent=finishing?'Завершаем прогнозы раунда':
+    !confirmed?'Дообучаем модели':w.queued?'Готовим фото и видео':'Ждём новые посты'
+   $('prepNote').textContent=finishing?'Все оценки сохранены. Итоги откроются после последних прогнозов.':
+    !confirmed?'Следующий раунд откроется, когда все модели учтут ваши оценки.':
+    'Пост появится, как только будут готовы все его вложения.'
+  }
+  if(!running||w.blocked)$('prepNote').textContent=finishing?'Оценки сохранены. Ждём оставшиеся прогнозы.':
+   'Сверка продолжится после восстановления обработки.'
+  if(!confirmed){
+   $('modelCaption').textContent='Обновлено моделей'
+   meter('model',w.trained,w.models)
+   $('fitList').replaceChildren(...(w.fits||[]).map(m=>{
+    const el=document.createElement('span')
+    el.className=m.done?'fitted':''
+    el.textContent=(m.done?'✓ ':'○ ')+m.name
+    return el
+   }))
+  }
+  $('forecastCaption').hidden=$('forecastBar').hidden=!confirmed
+  if(confirmed)meter('forecast',prog.done,prog.total)
+  $('queueCount').textContent=prog.ahead+' из '+prog.target
+ }
+ $('forecastText').textContent=prog?'Прогнозы моделей':'Постов с прогнозом хотя бы одной модели'
+ $('queueCount').parentElement.firstChild.textContent=prog?'Готово постов в запасе':'Постов в очереди'
  $('prepReason').textContent=[...new Set(reasons)].join(' · ')
  $('prepWhy').hidden=!missing&&!paused&&!reasons.length&&w.mode!=='inventory'
  $('prepDetails').hidden=missing
@@ -771,7 +803,7 @@ function round(){
  const full=state.reviewed>=state.round_limit
  $('roundInfo').textContent='Раунд '+state.round+(state.panel.length?' · Моделей '+state.panel.length:'')
  countVotes()
- const preparing=!p&&!full&&!!state.waiting
+ const preparing=!p&&(!full||!!state.progress)&&!!state.waiting
  $('roundWait').hidden=!preparing
  $('grid').hidden=!p;$('emptyRound').hidden=!!p||preparing
  if(!p){
@@ -927,13 +959,16 @@ function advance(was){
  repaint()
 }
 function applyRound(fresh){
- Object.assign(state,{waiting:null,upcoming:[]},fresh)
+ Object.assign(state,{waiting:null,progress:null,upcoming:[]},fresh)
  invalidate()
 }
 function countVotes(){
  $('roundCount').textContent='Проверено постов · '+state.reviewed+' из '+state.round_limit
  $('roundBar').max=state.round_limit
  $('roundBar').value=state.reviewed
+ const p=state.progress
+ $('roundStats').hidden=!p||!state.current
+ if(p)$('roundStats').textContent='Прогнозы '+p.done+' из '+p.total+' · В запасе '+p.ahead+' из '+p.target+' постов'
 }
 function commitPrevious(){
  const last=lastReview()
@@ -1253,7 +1288,7 @@ $('previousRound').querySelector('a').onclick=()=>metrics()
 function showResults(fresh,origin){
  savedDrafts.clear()
  draft=null
- for(const key of ['round_limit','round','panel','current','reviewed','total','waiting','upcoming','metrics','last_result','versions']){
+ for(const key of ['round_limit','round','panel','current','reviewed','total','waiting','progress','upcoming','metrics','last_result','versions']){
   state[key]=fresh[key]
  }
  modelOptions($('model').value)
@@ -1267,7 +1302,44 @@ function showResults(fresh,origin){
  view()
  $('resultTitle').focus({preventScroll:true})
 }
+function resultProgress(){
+ const p=state.progress,w=state.waiting,ready=!!state.panel?.length
+ $('nextFit').hidden=!p
+ if(!p)return
+ const n=ready?state.panel.length:w?.models||0
+ const count=ready?n:w?.trained||0
+ $('nextFit').classList.toggle('ready',ready)
+ $('nextTitle').textContent=ready?'Модели готовы к раунду '+state.round:'Дообучение перед раундом '+state.round
+ $('nextCount').textContent=count+' из '+n
+ $('nextBar').max=Math.max(1,n)
+ $('nextBar').value=count
+ $('nextDetails').textContent=w?.blocked||(!ready&&w&&!w.online?'Нет связи с ПК':
+  'Подготовлено постов в раунде — '+p.prepared+' · В запасе — '+p.ahead)
+}
+async function updateProgress(){
+ if(!state?.progress||document.hidden||saving||loading||lastReview())return
+ const page=location.hash,roundId=state.round
+ if(page==='#round'?!state.current:page!=='#quality'||state.panel?.length)return
+ try{
+  const fresh=await request('state?scope=round',null,AbortSignal.timeout(4500))
+  if(location.hash!==page||saving||loading||lastReview()||state.round!==roundId||
+     fresh.round!==roundId||state.reviewed!==fresh.reviewed)return
+  if(page==='#quality'){
+   applyRound(fresh)
+   resultProgress()
+  }else if(identity(state.current)===identity(fresh.current)){
+   state.progress=fresh.progress
+   state.upcoming=fresh.upcoming
+   countVotes()
+   prefetch()
+  }
+ }catch{
+  if(location.hash==='#quality')$('nextDetails').textContent='Не удалось обновить прогресс. Повторим через 5 с.'
+ }
+}
+setInterval(updateProgress,5000)
 function metrics(){
+ resultProgress()
  const last=state.last_result
  const summary=last?.summary
  $('resultScope').hidden=!summary
@@ -1501,6 +1573,7 @@ function view(){
  document.querySelectorAll('nav a').forEach(a=>{if(a.hash==='#'+(['collection','dataset'].includes(name)?'stream':name))a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')})
  document.querySelectorAll('.flowTabs a').forEach(a=>a.hash==='#'+name?a.setAttribute('aria-current','page'):a.removeAttribute('aria-current'))
  refreshFlow()
+ if(name==='quality')resultProgress()
  clearMedia();invalidate();if(name==='round')round();notice('');$('status').textContent='';scrollTo(0,0)
  if(name==='round')positionReview()
 }

@@ -468,7 +468,7 @@ class Pipeline:
         result = self.poll(phase)
         return result["mode"] == "running" and not getattr(self, "hub", {}).get("reason")
 
-    def poll(self, phase, fit_room=None):
+    def poll(self, phase, fit_room=None, previews=False):
         self.phase = phase
         status = {
             "phase": phase,
@@ -502,7 +502,7 @@ class Pipeline:
             )
         ]
         self.receipt_cursor = pairs[-1][0] if len(pairs) == 500 else 0
-        result = self.api("poll", status=status, receipts=pairs, fit_room=fit_room)
+        result = self.api("poll", status=status, receipts=pairs, fit_room=fit_room, previews=previews)
         self.rep.pipeline_mode = result["mode"]
         self.limits = result["limits"]
         for i, k in result["done"] + result.get("cancelled", []):
@@ -568,8 +568,36 @@ class Pipeline:
         finally:
             target.unlink(missing_ok=True)
 
-    def transfer(self, fit_room=None):
-        result = self.poll("Синхронизация", fit_room)
+    def make_preview(self, j):
+        lim = self.limits
+        k = j["key"]
+        try:
+            if (
+                not j["history"]
+                and j["item"]["kind"] == "video"
+                and "video_seconds" in lim
+                and not self.send_clip(j, lim["video_seconds"])
+            ):
+                self.ack(j, "deferred")
+                return None
+            pic = (
+                None
+                if j["history"]
+                else preview(
+                    self.root / k,
+                    j["item"]["kind"],
+                    min(lim["video_seconds"], 5)
+                    if j["item"]["kind"] == "video" and "video_seconds" in lim
+                    else lim.get("preview_seconds", LIMITS["preview_seconds"]),
+                )
+            )
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            self.ack(j, "error", error="preview " + type(exc).__name__)
+            return None
+        return pic
+
+    def transfer(self, fit_room=None, previews=False):
+        result = self.poll("Подготовка превью" if previews else "Синхронизация", fit_room, previews)
         if result["mode"] != "running":
             return False
         lim = self.limits
@@ -602,7 +630,7 @@ class Pipeline:
         if not selected:
             if result["jobs"] and fit_room is None:
                 # Apply the actual disk budget before the server page and batch limits.
-                return self.transfer(fit_room=max(0, room))
+                return self.transfer(fit_room=max(0, room), previews=previews)
             if fit_room is not None:
                 self.poll("Недостаточно места на ПК")
             return False
@@ -639,6 +667,16 @@ class Pipeline:
         moved = sum(j["size"] for j in accepted if j["stage"] == "downloaded")
         if moved:
             self.speed = int(moved / max(0.01, time.monotonic() - started))
+        if previews:
+            prepared = 0
+            for j in accepted:
+                if j["history"] or j.get("prepared"):
+                    continue
+                pic = self.make_preview(j)
+                if pic:
+                    self.ack(j, "preview", preview=pic)
+                    prepared += 1
+            return bool(prepared)
         if getattr(self, "hub", {}).get("reason"):
             self.poll(self.hub["reason"])
             return False
@@ -662,28 +700,8 @@ class Pipeline:
                 if any(n in self.waits for n in missing):
                     self.ack(j, "deferred")
                 continue
-            try:
-                if (
-                    not j["history"]
-                    and j["item"]["kind"] == "video"
-                    and "video_seconds" in lim
-                    and not self.send_clip(j, lim["video_seconds"])
-                ):
-                    self.ack(j, "deferred")
-                    continue
-                pic = (
-                    None
-                    if j["history"]
-                    else preview(
-                        self.root / k,
-                        j["item"]["kind"],
-                        min(lim["video_seconds"], 5)
-                        if j["item"]["kind"] == "video" and "video_seconds" in lim
-                        else lim.get("preview_seconds", LIMITS["preview_seconds"]),
-                    )
-                )
-            except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                self.ack(j, "error", error="preview " + type(exc).__name__)
+            pic = "" if j.get("prepared") else self.make_preview(j)
+            if pic is None and not j["history"]:
                 continue
             complete.append((j, pic))
         if complete:
@@ -691,7 +709,7 @@ class Pipeline:
             for j, pic in complete:
                 with self.db:
                     self.db.execute("UPDATE receipts SET ready=1 WHERE id=?", (j["id"],))
-                self.ack(j, "extracted", preview=pic)
+                self.ack(j, "extracted", **({} if j.get("prepared") else {"preview": pic}))
             self.poll("Признаки сохранены")
         elif self.waits:
             self.poll("Ожидание ML Hub")

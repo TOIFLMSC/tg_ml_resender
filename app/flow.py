@@ -6,7 +6,7 @@ import re
 import shutil
 import time
 
-from . import clips
+from . import clips, parallel
 from .store import Conflict, dump
 
 GB = 10**9
@@ -116,6 +116,9 @@ class Flow:
                     "batch"
                 ] <= min(limits["vps"], limits["pc"]):
                     raise Conflict("Проверьте размер файла, батча и буфера")
+                if (parallel.enabled(self.s) and self.s.reviewed()
+                        and self.limits["round_posts"] != limits["round_posts"]):
+                    raise Conflict("Меняйте размер раунда между сверками")
                 self.s.put("limits", limits)
                 self.s.finish_round()
             elif op == "retry":
@@ -192,6 +195,17 @@ class Flow:
         if self.s.get("mode", "closed") != "closed":
             return None
         room = self.limits["round_posts"] - self.s.reviewed()
+        if parallel.enabled(self.s):
+            low, target = parallel.targets(self.s)
+            count = sum(1 for _ in self.pending_posts())
+            pc = self.s.get("pc_status", {})
+            spare = min(self.space()[2], self.limits["pc"] - pc.get("used", 0),
+                        pc.get("free", 10**15) - self.limits["pc_reserve"])
+            if spare < 2 * clips.MAX_VIDEO:
+                target = 0
+            elif spare < self.limits["file"]:
+                target = min(low, spare // clips.MAX_VIDEO)
+            return max(0, room + min(200, target) - count)
         if room <= 0:
             return 0
         return max(0, room - sum(1 for _ in self.pending_posts()))
@@ -257,7 +271,8 @@ class Flow:
                 "video_room": limits["pc"] - clips.MAX_VIDEO,
             },
         )
-        return (row[0] for row in pending)
+        excluded = set(self.s.get("duplicates", [])) if parallel.enabled(self.s) else set()
+        return (row[0] for row in pending if row[0] not in excluded)
 
     def batch(self):
         available = self.space()[2]
@@ -386,36 +401,50 @@ class Flow:
         for r in rows:
             self.drop(r["key"])
 
-    def jobs(self, room=None):
+    def jobs(self, room=None, previews=False):
         if self.mode != "running":
             return []
         rows = self.db.execute(
-            """SELECT * FROM parts WHERE stage IN ('verified','downloaded','retry') AND key IS NOT NULL
+            """SELECT * FROM parts WHERE stage IN ('verified','downloaded','retry')
+        AND (?=0 OR (history=0 AND NOT EXISTS(SELECT 1 FROM previews p WHERE p.key=parts.key)))
+        AND EXISTS(SELECT 1 FROM settings s,json_each(s.value) j
+            WHERE s.key=CASE parts.history WHEN 1 THEN 'training' ELSE 'sources' END
+            AND j.key=parts.source AND j.value=parts.version) AND key IS NOT NULL
         AND COALESCE(issue,'') NOT LIKE 'fetch:%' AND retry<=? AND (?=0 OR hold=1 AND stage!='verified')
             AND size<=CASE WHEN stage='verified' THEN ? ELSE ? END
             AND (? IS NULL OR stage='verified' OR size<=?)
-            ORDER BY CASE WHEN stage='verified' AND retry=0 THEN 0
+            ORDER BY CASE WHEN post IN (
+                SELECT id FROM posts WHERE round=? AND invalid=0 AND json_extract(review,'$.pending')=1
+            ) THEN 0 WHEN post IN (SELECT value FROM json_each(?)) THEN 1 ELSE 2 END,
+                     CASE WHEN stage='verified' AND retry=0 THEN 0
                           WHEN id=(SELECT id FROM parts WHERE stage='verified' AND retry>0
                                    AND retry<=? ORDER BY retry,id LIMIT 1) THEN 1 ELSE 2 END,
                      CASE WHEN stage='verified' AND retry>0 THEN retry ELSE at END,
                      history DESC, json_extract(doc,'$.download_order'), id LIMIT 150""",
             (
+                int(previews),
                 now(),
-                int(bool(self.s.get("pc_status", {}).get("hub", {}).get("reason"))),
+                int(not previews and bool(self.s.get("pc_status", {}).get("hub", {}).get("reason"))),
                 self.limits["batch"],
                 self.limits["file"],
                 room,
                 room,
+                self.s.get("round", 1),
+                dump(self.s.get("lineup", [])) if parallel.enabled(self.s) else "[]",
                 now(),
             ),
         )
         jobs = []
+        concurrent = parallel.enabled(self.s)
         for r in rows:
             if not self.current(r):
                 continue
             jobs.append(
                 {k: r[k] for k in ("post", "id", "key", "size", "stage", "history", "hold")}
                 | {"item": json.loads(r["doc"])["item"]}
+                | ({"prepared": True} if concurrent and not r["history"]
+                   and parallel.available(self.s, [{**json.loads(r["doc"])["item"], "key": r["key"]}])
+                   else {})
                 | ({"clip_only": True} if json.loads(r["doc"]).get("clip_only") else {})
             )
         return plan(jobs, self.limits["batch"], self.limits)
@@ -455,10 +484,13 @@ class Flow:
                 )
             if r["history"]:
                 self.drop(key)
-        elif op == "extracted" and stage in ("verified", "extracted", "completed"):
+        elif op in ("preview", "extracted") and stage in ("verified", "extracted", "completed"):
             if stage != "verified":
                 return
-            if not r["history"]:
+            early = op == "preview"
+            if early and (r["history"] or not parallel.enabled(self.s)):
+                raise Conflict("Ранняя подготовка недоступна")
+            if not r["history"] and "preview" in data:
                 raw = base64.b64decode(data["preview"], validate=True)
                 if not (
                     0 < len(raw) <= 2_500_000
@@ -474,11 +506,16 @@ class Flow:
                 tmp = dest.with_suffix(".part")
                 tmp.write_bytes(raw)
                 tmp.replace(dest)
+            elif not r["history"] and not (self.preview / key).is_file():
+                raise Conflict("Нет превью")
             with self.db:
                 if not r["history"]:
                     self.db.execute(
                         "INSERT OR REPLACE INTO previews VALUES(?,?)", (key, now() + 7 * 86400)
                     )
+                if early:
+                    parallel.refresh(self.s)
+                    return
                 self.db.execute(
                     "UPDATE parts SET stage='extracted',doc=json_remove(doc,'$.clip_only'),issue=NULL,at=? WHERE id=?",
                     (now(), r["id"]),
@@ -521,7 +558,13 @@ class Flow:
             self.db.execute("""UPDATE parts SET stage='retired',hold=0 WHERE stage!='retired' AND
                 NOT EXISTS(SELECT 1 FROM settings s,json_each(s.value) j WHERE s.key=CASE parts.history WHEN 1 THEN 'training' ELSE 'sources' END AND j.key=parts.source AND j.value=parts.version)""")
             for r in self.db.execute(
-                "SELECT key FROM previews WHERE expires<=?", (now(),)
+                """SELECT key FROM previews WHERE (expires<=? OR ?=1) AND NOT EXISTS(
+                    SELECT 1 FROM parts r JOIN posts p ON p.id=r.post WHERE r.key=previews.key
+                    AND p.invalid=0 AND p.review IS NULL AND r.history=0
+                    AND r.stage!='retired' AND NOT EXISTS(SELECT 1 FROM offers WHERE post=p.id)
+                    AND p.id NOT IN (SELECT value FROM json_each(?))
+                    AND ?=1)""", (now(), int(self.warned and parallel.enabled(self.s)),
+                                  dump(self.s.get("duplicates", [])), int(parallel.enabled(self.s)))
             ).fetchall():
                 (self.preview / r[0]).unlink(missing_ok=True)
                 clips.file_for(self, r[0]).unlink(missing_ok=True)
@@ -624,18 +667,24 @@ class Flow:
         self.next_clip_check = now() + 60
         rows = self.db.execute("""SELECT r.* FROM parts r JOIN posts p ON p.id=r.post
             WHERE r.history=0 AND r.stage IN ('completed','extracted')
-            AND p.invalid=0 AND p.review IS NULL AND json_extract(r.doc,'$.item.kind')='video'
+            AND p.invalid=0 AND p.review IS NULL AND (? OR json_extract(r.doc,'$.item.kind')='video')
             AND NOT EXISTS(SELECT 1 FROM offers WHERE post=p.id)
             AND NOT EXISTS(SELECT 1 FROM parts x WHERE x.key=r.key
                 AND x.stage NOT IN ('completed','extracted','retired','oversize'))
-            ORDER BY r.id""").fetchall()
+            ORDER BY r.id""", (int(parallel.enabled(self.s)),)).fetchall()
+        excluded = set(self.s.get("duplicates", [])) if parallel.enabled(self.s) else set()
         seen = set()
         with self.db:
             for row in rows:
                 key = row["key"]
                 if self.s.get("mode") == "auto" and not self.s.get("audit:" + row["post"]):
                     continue
-                if not key or key in seen or not self.current(row) or clips.clip_info(self, key):
+                if not key or key in seen or row["post"] in excluded or not self.current(row):
+                    continue
+                video = json.loads(row["doc"])["item"]["kind"] == "video"
+                if (not video or clips.clip_info(self, key)) and (
+                    not parallel.enabled(self.s) or (self.preview / key).is_file()
+                ):
                     continue
                 seen.add(key)
                 stage = "downloaded" if row["hold"] and (self.s.media / key).exists() else "waiting"
@@ -695,6 +744,7 @@ class Flow:
                 row["stage"] == "extracted"
                 and (
                     row["history"]
+                    or parallel.enabled(self.s)
                     or self.db.execute(
                         "SELECT 1 FROM parts WHERE post=? AND stage IN ('failed','oversize')",
                         (row["post"],),
@@ -708,7 +758,9 @@ class Flow:
                 done.append(pair)
         return {
             "mode": self.mode,
-            "jobs": self.jobs(data.get("fit_room")),
+            "jobs": self.jobs(data.get("fit_room"), previews=bool(
+                data.get("previews") and parallel.enabled(self.s)
+            )),
             "limits": self.limits,
             "done": done,
             "cancelled": cancelled,

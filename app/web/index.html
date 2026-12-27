@@ -27,6 +27,7 @@
  <p id="roundInfo"></p>
  <div><label id="roundCount" for="roundBar"></label><progress id="roundBar" max="50" value="0"></progress></div>
 </div>
+<small id="roundStats" hidden></small>
 <p id="emptyRound"></p>
 <div id="roundWait" hidden>
  <div class="preparing">
@@ -36,9 +37,10 @@
    <label for="modelBar"><span id="modelCaption"></span><b id="modelCount"></b></label>
    <progress id="modelBar"></progress>
   </div>
+  <div class="fitList" id="fitList" hidden></div>
   <small id="fitNote"></small>
   <div class="prepQueue">Постов в очереди<b id="queueCount"></b></div>
-  <label id="forecastCaption" for="forecastBar">Постов с прогнозом хотя бы одной модели<b id="forecastCount"></b></label>
+  <label id="forecastCaption" for="forecastBar"><span id="forecastText">Постов с прогнозом хотя бы одной модели</span><b id="forecastCount"></b></label>
   <progress id="forecastBar"></progress>
   <div id="prepWhy" hidden>
    <p id="prepReason"></p>
@@ -100,6 +102,11 @@
  <div class="row resultHead">
   <h1 id="resultTitle" tabindex="-1">Сравнение моделей</h1>
   <a id="continueRound" href="#round">К сверке →</a>
+ </div>
+ <div id="nextFit" hidden>
+  <label for="nextBar"><span id="nextTitle"></span><b id="nextCount"></b></label>
+  <progress id="nextBar"></progress>
+  <small id="nextDetails"></small>
  </div>
  <p id="resultVotes" hidden></p>
  <div class="resultControls">
