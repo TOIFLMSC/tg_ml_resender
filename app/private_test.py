@@ -49,6 +49,8 @@ class Pilot:
             if k
             in (
                 "stage",
+                "cancelled",
+                "control",
                 "review",
                 "target",
                 "username",
@@ -260,7 +262,7 @@ class Pilot:
     async def run(self, action):
         if action == "status":
             return
-        if action not in ("prepare", "test", "check"):
+        if action not in ("prepare", "test", "check", "review"):
             raise ValueError("action")
         if self.s.get("retry", 0) > time.time():
             return
@@ -275,8 +277,62 @@ class Pilot:
             raise ValueError("missing")
         async with Bot(self.secret.read_text()) as bot:
             await self.admin(bot)
-            if action != "prepare" and "target" in self.s:
+            if action == "review":
+                await self.review_only(bot)
+            elif action != "prepare" and "target" in self.s:
                 await self.exercise(bot, action)
+
+    async def review_only(self, bot):
+        if self.s.get("cancelled"):
+            self.record(stage="review-checked")
+            return
+        cfg = {
+            "owner": self.owner,
+            "review": self.s["review"],
+            "target": None,
+            "delivery_enabled": True,
+            "footer": "🖤 [Edging Hub](https://t.me/edginghub) 🖤",
+        }
+        db = Store(self.folder / "review-only", [self.owner, cfg["review"], None])
+        try:
+
+            async def verify(post):
+                return post["source"] == "fixture" and post["id"] in ("accept", "reject")
+
+            publisher = Publisher(db, cfg, bot, SimpleNamespace(verify=verify))
+            if not db.db.execute("SELECT 1 FROM offers").fetchone():
+                self.populate(db)
+            for name, command in (("reject", "no"), ("accept", "queueyes")):
+
+                def current(name=name):
+                    return db.db.execute("SELECT * FROM offers WHERE post=?", (name,)).fetchone()
+
+                row = current()
+                oid = row["id"]
+                if row["state"] == "queued":
+                    self.record(stage="card-" + name)
+                    job = db.claim()
+                    if not job or job["id"] != oid or job["state"] != "sending":
+                        raise ValueError("claim")
+                    await publisher.send(job)
+                    row = current()
+                mid = row["control"]
+                if row["state"] == "pending":
+                    self.record(control=mid)
+                    await self.click(publisher, bot, oid, mid, command)
+                if name == "reject":
+                    if current()["state"] != "rejected":
+                        raise ValueError("reject")
+                    self.record(rejected=True)
+                    continue
+                if current()["state"] == "approved":
+                    self.record(approved=True)
+                    await self.click(publisher, bot, oid, mid, "unsend")
+                if current()["state"] != "cancelled" or db.claim() is not None:
+                    raise ValueError("delivery")
+                self.record(stage="review-checked", cancelled=True)
+        finally:
+            db.db.close()
 
     async def click(self, publi, bot, oid, mid, command):
         self.record(stage="click-" + command)
