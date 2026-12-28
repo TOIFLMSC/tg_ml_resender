@@ -9,11 +9,16 @@ from datetime import datetime
 
 from .store import MOSCOW, Conflict, dump, series_rows
 
+START_RATE = 15
+MAX_RATE = 20
+MAX_CHANGE = 3
+
 DEFAULT = {
     "refill": False,
     "stock": 10,
     "scheduled": False,
     "daily": 10,
+    "adaptive": False,
     "reactions": False,
     "views": 5,
     "delay": 3,
@@ -75,9 +80,9 @@ def archive(s):
     sources = s.get("sources", {})
     panel = {}
     for r in s.db.execute(
-        """SELECT id,round,review,items,revision,source FROM posts
+        """SELECT id,round,review,items,revision,source,stamp FROM posts
         WHERE invalid=0 AND history=0 AND review IS NOT NULL AND round<?
-        ORDER BY stamp DESC,id""",
+        ORDER BY stamp ASC,id""",
         (s.get("round", 1),),
     ):
         if r["source"] not in sources:
@@ -106,7 +111,7 @@ def archive(s):
             groups = next((json.loads(preds[v]) for v in panel[number] if v in preds), groups)
         post = {**r, "items": items, "review": review}
         for row in series_rows(post, selected, groups):
-            yield {**row, "round": number}
+            yield {**row, "round": number, "stamp": r["stamp"]}
         reserved.update(i["key"] for i in selected)
 
 
@@ -162,8 +167,73 @@ def release(s, limit, tag, auto=False):
         return len(b["rows"])
 
 
-def refill(s):
+def limits(s):
+    """Effective limits are frozen until the next Moscow day."""
     c = config(s)
+    if c["adaptive"] and c["scheduled"]:
+        pace = s.get("pace") or {}
+        c["daily"] = pace.get("daily", START_RATE)
+        c["stock"] = max(START_RATE, c["daily"])
+    return c
+
+
+def supply(s, start, day):
+    """Count distinct eligible publications (including split series), not attachments."""
+    if s.get("mode") == "auto":
+        available = s.preview(s.get("model"), s.get("threshold", 70), auto=True)
+        dates = (s.post(row["post"])["stamp"] for row in available)
+    else:
+        dates = (row["stamp"] for row in archive(s))
+    backlog = incoming = 0
+    for stamp in dates:
+        backlog += 1
+        incoming += start <= stamp < day
+
+    sources = s.get("sources", {})
+    # Moving a post to Resend or publishing it must not erase its arrival.
+    for stamp, state, source in s.db.execute(
+        """SELECT p.stamp,o.state,p.source FROM offers o JOIN posts p ON p.id=o.post
+           WHERE p.invalid=0 AND p.history=0 AND
+           (o.state IN ('queued','sending','pending','approved')
+            OR (o.state IN ('publishing','sent') AND p.stamp>=? AND p.stamp<?))""",
+        (start, day),
+    ):
+        if source in sources:
+            backlog += state not in ("publishing", "sent")
+            incoming += start <= stamp < day
+    return backlog, incoming
+
+
+def refresh_pace(s, now=None):
+    c = config(s)
+    if not (c["scheduled"] and c["adaptive"]) or c["pause"] or s.get("mode") == "closed":
+        return
+    day = midnight(time.time() if now is None else now)
+    prev = s.get("pace")
+    if prev and prev["day"] >= day:
+        return
+    # Use only complete days after activation. Prior inventory is backlog, not inflow.
+    start = max(s.get("pace_start", day + 86400), day - 14 * 86400)
+    days = max(0, (day - start) // 86400)
+    backlog, incoming = supply(s, start, day)
+    # Replace one day of the initial estimate with observations each midnight.
+    mean = (incoming + (14 - days) * START_RATE) / 14
+    target = round(mean + (backlog - 2 * mean) / 14)
+    rate = START_RATE
+    if prev:
+        last = prev["daily"]
+        rate = max(last - MAX_CHANGE, min(last + MAX_CHANGE, max(5, min(MAX_RATE, target))))
+    with s.db:
+        s.put("pace", {
+            "day": day, "daily": rate, "backlog": backlog, "days": days,
+            "inflow": round(incoming / days, 2) if days else None,
+            "estimate": round(mean, 2), "reserve": round(2 * mean),
+        })
+
+
+def refill(s):
+    refresh_pace(s)
+    c = limits(s)
     if not c["refill"] or c["pause"] or s.get("mode", "closed") == "closed":
         return
     free = (
@@ -192,12 +262,13 @@ def usage(s, t):
 
 def due(s, t=None):
     t = int(time.time()) if t is None else t
-    c = config(s)
+    c = limits(s)
     count, last, manual = usage(s, t)
     spacing = math.ceil(86400 / c["daily"])
     result = {}
-    rows = s.db.execute("""SELECT id,updated,payload FROM offers WHERE state='approved' AND vote=1
-        ORDER BY coalesce(json_extract(payload,'$.immediate'),0) DESC, updated,rowid""").fetchall()
+    rows = s.db.execute("""SELECT o.id,o.updated,o.payload FROM offers o JOIN posts p ON p.id=o.post
+        WHERE o.state='approved' AND o.vote=1
+        ORDER BY coalesce(json_extract(o.payload,'$.immediate'),0) DESC, p.stamp,p.id,o.rowid""").fetchall()
     day = midnight(t)
     times = slots(c, day)
     for oid, approved, raw in rows:
@@ -231,9 +302,15 @@ def due(s, t=None):
 
 def schedule(s, c):
     c = current_fields(c)
-    validate(c)
     old = config(s)
+    if isinstance(c, dict):
+        c = {"adaptive": old["adaptive"], **c}
+    validate(c)
     if old != c:
+        if (c["adaptive"] and c["scheduled"]) != (old["adaptive"] and old["scheduled"]):
+            now = int(time.time())
+            s.put("pace", None)
+            s.put("pace_start", midnight(now + 86399))
         if old["scheduled"] != c["scheduled"]:
             s.db.execute(
                 """UPDATE offers SET payload=json_set(payload,'$.hold_schedule',?)
@@ -248,6 +325,7 @@ def claim(s):
     if s.get("mode", "closed") == "closed" or config(s)["pause"]:
         return None
     now = int(time.time())
+    refresh_pace(s, now)
     plan = due(s, now)
     selected = next((k for k, v in plan.items() if v <= now), None)
     with s.db:
@@ -257,7 +335,7 @@ def claim(s):
           payload=CASE state WHEN 'approved' THEN json_set(payload,'$.reserved',?) ELSE payload END
           WHERE id=(SELECT o.id FROM offers o JOIN posts p ON p.id=o.post
           WHERE (state='queued' OR (state='approved' AND o.id=? AND vote=1))
-          AND invalid=0 AND history=0 ORDER BY state='approved' DESC,updated,o.rowid LIMIT 1)
+          AND invalid=0 AND history=0 ORDER BY state='approved' DESC,p.stamp,p.id,o.rowid LIMIT 1)
           RETURNING *""",
             (now, selected),
         ).fetchone()
@@ -270,6 +348,8 @@ def status(s):
     counts = dict(s.db.execute("SELECT state,count(*) FROM offers GROUP BY state"))
     return {
         "config": config(s),
+        "limits": limits(s),
+        "pace": s.get("pace") if config(s)["adaptive"] else None,
         "counts": counts,
         "today": usage(s, t)[0],
         "plan": plan,
@@ -379,6 +459,7 @@ def queue(s):
             "state": r["state"],
             "updated": r["updated"],
             "post": r["post"],
+            "stamp": r["source_stamp"],
             "series": json.loads(r["payload"]).get("series"),
             "items": json.loads(r["items"]),
             "card_synced": r["id"] in cards and known.get(r["id"]) == cards[r["id"]],
@@ -386,7 +467,7 @@ def queue(s):
             "origin": json.loads(r["payload"]).get("origin"),
             "choice": json.loads(r["payload"]).get("choice"),
         }
-        for r in s.db.execute("""SELECT * FROM offers WHERE state IN
+        for r in s.db.execute("""SELECT o.*,p.stamp AS source_stamp FROM offers o JOIN posts p ON p.id=o.post WHERE state IN
            ('queued','sending','pending','approved','publishing','sent','cancelled','uncertain')
            ORDER BY updated DESC LIMIT 500""")
     ]

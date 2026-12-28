@@ -124,7 +124,7 @@
 <div class="scope" id="shelves" role="group" aria-label="Публикации">
 <button aria-pressed="true">Архив</button><button aria-pressed="false">На проверке</button><button aria-pressed="false">Запланировано</button><button aria-pressed="false">Опубликовано</button>
 </div>
-<div id="archiveBar"><p class="intro">Здесь ваши лайки со всех завершённых сверок. Каждую публикацию вы подтверждаете в Edging Hub Resend.</p>
+<div id="archiveBar"><p class="intro">Ваши лайки из завершённых сверок. Сначала самые старые посты по дате оригинала. Каждую публикацию вы подтверждаете в Edging Hub Resend.</p>
 <div class="row mt"><label>В партии <select id="batchSize"><option>5</option><option selected>10</option><option>20</option><option>50</option></select></label><button id="previewBtn">Рассчитать состав</button></div></div>
 <p id="count" role="status"></p><div id="preview"></div>
 <div class="commit" id="batchCommit"><small id="batchHint">В основной канал попадут только подтверждённые посты.</small><button class="primary" id="release" disabled>Отправить на проверку</button></div></section>
@@ -167,8 +167,10 @@
 <label><input type="checkbox" id="pub-refill"> Пополнять Resend</label>
 <label>Запас предложений<input id="pub-stock" type="number" min="1" max="50"></label>
 <label><input type="checkbox" id="pub-scheduled"> Публиковать по расписанию</label>
+<label><input type="checkbox" id="pub-adaptive"> Адаптивный темп</label>
 <label>Постов в сутки<input id="pub-daily" type="number" min="1" max="100" aria-describedby="timing"></label>
-<output id="timing" for="pub-daily pub-scheduled"></output>
+<output id="timing" for="pub-daily pub-scheduled pub-adaptive"></output>
+<div id="paceDetails" hidden><b id="paceSummary"></b><small id="paceInfo"></small></div>
 <label><input type="checkbox" id="pub-reactions"> Ставить одобренные реакции</label>
 <label>Модель реакций<select id="reactionModel"><option>Hybrid</option><option>Color</option><option>CLIP</option><option>SigLIP</option></select></label>
 <label>Задержка, мин<input type="number" id="pub-delay" min="0" max="1439"></label>

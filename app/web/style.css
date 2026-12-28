@@ -325,7 +325,7 @@ main:has(#grid:not([hidden])) #status:empty{display:none}
 .fitList .fitted{color:var(--accent);font-weight:600}
 
 .pubFields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr));gap:20px 28px;align-items:end;margin:24px 0}
-.pubFields label{display:block;line-height:1.5}
+.pubFields label:not([hidden]){display:block;line-height:1.5}
 .pubFields input:not([type="checkbox"]),.pubFields select{display:block;font:inherit;width:100%;margin-top:6px;min-height:44px}
 #shelves,.iconChoices{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
 #shelves{margin:10px 0 24px}
@@ -337,3 +337,5 @@ main:has(#grid:not([hidden])) #status:empty{display:none}
 #preview .cards{margin-block:10px;align-items:center}
 #batchCommit{gap:12px}
 #quota,#timing{font-variant-numeric:tabular-nums}
+#paceDetails{grid-column:1/-1;line-height:1.5}
+#paceInfo{display:block;color:var(--dim);margin-top:4px}

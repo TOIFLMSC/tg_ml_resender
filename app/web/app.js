@@ -1479,6 +1479,7 @@ function paintList(rows){
   for(const row of rows.slice(cursor,cursor+10)){
    const block=document.createElement('div');block.className='entry'
    block.textContent=(row.series?row.series+' · ':'')+'Позиции '+row.items.map(i=>i.pos).join(', ')
+   if(row.stamp)block.append(' · Оригинал от '+new Date(row.stamp*1000).toLocaleString('ru',{timeZone:'Europe/Moscow',dateStyle:'short',timeStyle:'short'})+' МСК')
    $('preview').append(block)
    const cards=document.createElement('div');cards.className='cards';block.append(cards)
    if(!shelf){
@@ -1512,6 +1513,7 @@ async function showShelf(index){
  if(rev!==listRevision)return
  state.publication=p
  const rows=p.rows.filter(r=>shelves[index].includes(r.state))
+ if(index===1)rows.sort((a,b)=>a.stamp-b.stamp)
  if(index===2)rows.sort((a,b)=>(p.plan[a.id]||Infinity)-(p.plan[b.id]||Infinity))
  $('count').textContent=rows.length?'Постов · '+rows.length:'Здесь пока нет постов.'
  paintList(rows)
@@ -1540,6 +1542,7 @@ function pubConfig(){
  const c={}
  for(const name of Object.keys(state.publication.config)){
   const input=$('pub-'+name)
+  if(input.parentElement.hidden&&['stock','daily'].includes(name)){c[name]=state.publication.config[name];continue}
   if(!input.value||!input.checkValidity())throw Error('Проверьте параметры расписания и реакций')
   c[name]=input.type==='checkbox'?input.checked:input.valueAsNumber
  }
@@ -1552,7 +1555,7 @@ function publication(){
  if(!p)return
  $('mode').onchange=()=>{$('versionLine').hidden=$('thresholdLine').hidden=$('mode').value!=='auto'}
  $('mode').onchange()
- $('quota').textContent='За сегодня · '+p.today+' из '+p.config.daily+' · МСК'
+ $('quota').textContent='За сегодня · '+p.today+' из '+p.limits.daily+' · МСК'
  $('reactionModel').value=p.model
  for(const [name,value] of Object.entries(p.config)){
   const input=$('pub-'+name)
@@ -1561,10 +1564,23 @@ function publication(){
  }
  $('publishFields').oninput=()=>{
   try{
-   const c=pubConfig(),step=Math.round(86400/c.daily)
+   const adaptive=$('pub-adaptive').checked
+   const active=adaptive&&$('pub-scheduled').checked
+   $('pub-daily').parentElement.hidden=active
+   $('pub-stock').parentElement.hidden=active
+   $('paceDetails').hidden=!active
+   const c=pubConfig()
+   const daily=active?(p.pace?.daily??15):c.daily
+   const step=Math.round(86400/daily)
+   if(active){
+    $('paceSummary').textContent='Сегодня · '+daily+' постов в сутки · запас в Resend '+Math.max(15,daily)
+    const measured=p.pace?.days?'Средний приток за '+p.pace.days+' дн. · '+p.pace.inflow+' в сутки. ':''
+    const forecast=p.pace?'Запас на момент расчёта · '+p.pace.backlog+'. Оценка притока · '+p.pace.estimate+' в сутки. ':''
+    $('paceInfo').textContent=measured+forecast+'Старт с 15. Пересчёт в 00:00 МСК, изменение до 3 постов в сутки, максимум 20.'
+   }
    const gap=Math.floor(step/60)+' мин'+(step%60?' '+step%60+' с':'')
    $('timing').textContent=!c.scheduled?'После подтверждения, в пределах лимита':
-    c.daily===1?'Раз в сутки в 00:00 МСК':'Круглосуточно с 00:00 МСК · шаг '+gap
+    daily===1?'Раз в сутки в 00:00 МСК':'Круглосуточно с 00:00 МСК · шаг '+gap
   }catch(e){$('timing').textContent=e.message}
  }
  $('publishFields').oninput()

@@ -644,7 +644,7 @@ class Store:
             if action in ("now","yes","publish"):
                 reactions.allowed(self,payload.get("choice",{}).get("icons",[]))
             if action == "now" and draft is None:
-                if publishing.usage(self,int(time.time()))[0]>=publishing.config(self)["daily"]:
+                if publishing.usage(self,int(time.time()))[0]>=publishing.limits(self)["daily"]:
                     raise Conflict("Дневной лимит исчерпан")
                 payload["immediate"]=True
                 action="yes"
