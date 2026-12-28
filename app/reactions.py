@@ -137,14 +137,26 @@ async def inventory(s, reader, cfg):
             and reader.cfg["owner"] == (cfg.get("owner") or s.get("telegram_owner"))
         )
 
-    samples = []
-    skipped = 0
-    colors = {}
-    for offset in range(0, len(rows), 5):
+    # Persist a snapshot cursor with the labels so Telegram throttling cannot rewind progress.
+    snapshot = pub.fingerprint([(r["id"], r["stamp"]) for r in rows])
+    chunk = s.get("reaction_partial", {})
+    if chunk.get("snapshot") != snapshot or chunk.get("stamp") != status["stamp"]:
+        chunk = {"snapshot": snapshot, "stamp": status["stamp"]}
+    samples = chunk.setdefault("samples", [])
+    colors = chunk.setdefault("colors", {})
+    skipped = chunk.get("skipped", 0)
+    offset = chunk.get("checked", 0)
+    while offset < len(rows):
         if s.flow.mode != "running" or not active():
             return
-        group = rows[offset : offset + 5]
-        ids = [a for r in group for a in json.loads(r["items"])[0]["origin"]]
+        # Only message metadata. No original media transfer or worker slot.
+        group, ids = [], []
+        for row in rows[offset : offset + 30]:
+            origin = json.loads(row["items"])[0]["origin"]
+            if group and len(ids) + len(origin) > 90:
+                break
+            ids.extend(origin)
+            group.append(row)
         messages = await client.get_messages(target, ids=ids)
         if not active():
             return
@@ -178,15 +190,19 @@ async def inventory(s, reader, cfg):
                     "post": r["id"],
                 }
             )
+        offset += len(group)
+        chunk.update(checked=offset, skipped=skipped)
         status.update(
             total=len(rows),
-            checked=min(offset + 5, len(rows)),
+            checked=offset,
+            retry=0,
             matched=len(samples),
             skipped=skipped,
         )
         with s.db:
+            s.put("reaction_partial", chunk)
             s.put("reaction_inventory", status)
-        await asyncio.sleep(0.45)
+        await asyncio.sleep(1.1)
     vocab = sorted({v for row in samples for v in row["icons"]})
     icons = await catalogue(client, target, vocab) if vocab else []
     cap = await max_choices(client)
@@ -194,11 +210,18 @@ async def inventory(s, reader, cfg):
         return
     status.update(
         state="done",
+        matched=len(samples),
+        total=len(rows),
+        checked=len(rows),
+        skipped=skipped,
+        retry=0,
+        colors=len(colors),
         pairs=sum(len(r["icons"]) == 2 for r in samples),
         vocabulary=vocab,
         custom=sum(v.startswith("custom:") for v in vocab),
     )
     with s.db:
+        s.put("reaction_partial", {})
         s.put("reaction_history", samples)
         s.put("reaction_colors", colors)
         s.put("reaction_inventory", status)
@@ -341,7 +364,20 @@ async def apply(s, reader, cfg, key, job):
         job["state"] = "uncertain"
         return
     allowed(s, job["icons"])
-    if len(job["icons"]) > await max_choices(client):
+    permissions = (
+        await client(functions.channels.GetFullChannelRequest(target))
+    ).full_chat.available_reactions
+    if isinstance(permissions, types.ChatReactionsAll):
+        permitted = permissions.allow_custom or all(
+            not v.startswith("custom:") for v in job["icons"]
+        )
+    else:
+        permitted = set(job["icons"]) <= {code(r) for r in getattr(permissions, "reactions", [])}
+    if (
+        not permitted
+        or (await client.get_me()).id != cfg["owner"]
+        or len(job["icons"]) > await max_choices(client)
+    ):
         job["state"] = "changed"
         return
     values = [
@@ -365,10 +401,21 @@ async def run(s, connection, cfg):
         if not connection.ready:
             continue
         status = s.get("reaction_inventory", {})
-        if status.get("state") == "running" and s.flow.mode == "running":
+        if (
+            status.get("state") == "running"
+            and s.flow.mode == "running"
+            and status.get("retry", 0) <= time.time()
+        ):
             try:
                 await inventory(s, connection.reader, cfg)
             except FloodWaitError as exc:
+                with s.db:
+                    current = s.get("reaction_inventory", {})
+                    if current.get("state") == "running":
+                        s.put(
+                            "reaction_inventory",
+                            {**current, "retry": int(time.time()) + exc.seconds + 1},
+                        )
                 await asyncio.sleep(exc.seconds + 1)
             except (
                 RPCError,
@@ -399,7 +446,7 @@ async def run(s, connection, cfg):
             AND json_extract(value,'$.next')<=? LIMIT 10""",
             (int(time.time()),),
         ).fetchall():
-            if c != pub.config(s) or not connection.ready:
+            if c != pub.config(s) or not connection.ready or s.get("mode", "closed") == "closed":
                 break
             job = json.loads(raw)
             job["next"] = int(time.time()) + 60

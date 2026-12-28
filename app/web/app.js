@@ -1423,7 +1423,7 @@ function shelfButton(parent,title,run){
 function editIcons(block,row){
  const p=state.publication
  if(!p?.icons.length||!row.choice)return
- let picked=[...row.choice.icons]
+ let picked=[...row.choice.icons],open=false
  const controls=document.createElement('div');controls.className='iconChoices'
  block.append(controls)
  function render(){
@@ -1431,7 +1431,9 @@ function editIcons(block,row){
   head.textContent=({empty:'Без подсказки',manual:'Ваш выбор',model:'Прогноз модели'})[row.choice.origin]||'Реакции'
   controls.replaceChildren(head)
   for(const icon of p.icons){
+   if(!open&&!picked.includes(icon.id))continue
    const b=shelfButton(controls,'',()=>{
+    if(!open){open=true;render();return}
     if(picked.includes(icon.id))picked=picked.filter(x=>x!==icon.id)
     else if(p.maximum===1)picked=[icon.id]
     else if(picked.length<p.maximum)picked.push(icon.id)
@@ -1441,17 +1443,35 @@ function editIcons(block,row){
    const img=new Image(30,30);img.alt=icon.id;img.src='data:image/png;base64,'+icon.image
    b.append(img);b.setAttribute('aria-pressed',picked.includes(icon.id))
   }
+  shelfButton(controls,open?'Скрыть варианты':picked.length?'Заменить':'Выбрать',()=>{open=!open;render()})
   const save=async values=>{
    const rev=listRevision
    const choice=await request('choose-reaction',{ref:row.ref,rev:row.choice.rev,icons:values})
    if(rev!==listRevision)return
-   row.choice=choice;picked=choice.icons;render();tag='';$('release').disabled=true
+   row.choice=choice;picked=choice.icons;open=false;render();tag='';$('release').disabled=true
    $('batchHint').textContent='Выбор сохранён. Обновите состав перед отправкой.'
   }
-  shelfButton(controls,'Подтвердить',()=>save(picked))
+  if(picked.length)shelfButton(controls,'Подтвердить',()=>save(picked))
   shelfButton(controls,'Без реакции',()=>save([]))
  }
  render()
+}
+async function archivePreview(item,cards){
+ const holder=document.createElement('div')
+ cards.append(holder)
+ try{
+  const r=await fetch('/api/media/'+item.key+'?warm=1',{headers:{Authorization:'Bearer '+key},priority:'low'})
+  if(!r.ok)throw Error()
+  const blob=await r.blob()
+  if(!holder.isConnected)return
+  const el=document.createElement(blob.type.startsWith('video/')?'video':'img')
+  el.src=URL.createObjectURL(blob);urls.push(el.src)
+  if(el.tagName==='VIDEO'){el.controls=true;el.muted=true}
+  else el.alt='Позиция '+item.pos
+  holder.append(el)
+ }catch{
+  if(holder.isConnected)shelfButton(holder,'Открыть № '+item.pos,()=>{holder.replaceChildren();return media(item,holder)})
+ }
 }
 function paintList(rows){
  let cursor=0
@@ -1462,7 +1482,7 @@ function paintList(rows){
    $('preview').append(block)
    const cards=document.createElement('div');cards.className='cards';block.append(cards)
    if(!shelf){
-    for(const item of row.items)media(item,cards)
+    for(const item of row.items)archivePreview(item,cards)
     editIcons(block,row)
    }else{
     const when=state.publication.plan[row.id]
@@ -1526,7 +1546,9 @@ function pubConfig(){
  }
  return c
 }
+let checkInventory
 function publication(){
+ clearTimeout(checkInventory)
  const p=state.publication
  if(!p)return
  $('mode').onchange=()=>{$('versionLine').hidden=$('thresholdLine').hidden=$('mode').value!=='auto'}
@@ -1546,10 +1568,23 @@ function publication(){
  }
  $('publishFields').oninput()
  const inv=p.inventory
+ if(inv.state==='running'||(inv.state==='done'&&!p.report.version&&p.icons.length)){
+  checkInventory=setTimeout(async()=>{
+   if(location.hash!=='#quality')return
+   try{
+    const data=await request('state')
+    if(location.hash==='#quality'){
+     state.publication=data.publication
+     publication()
+    }
+   }catch{notice('Обновите состояние для проверки импорта.')}
+  },8000)
+ }
  $('historyInfo').textContent=inv.state==='done'?'Личных примеров · '+inv.matched+' / Пар · '+inv.pairs+' / Значков · '+p.icons.length+' / Пропущено · '+inv.skipped:
- inv.state==='running'?'Проверено постов · '+(inv.checked||0)+' из '+(inv.total||'…'):
+ inv.state==='running'?'Проверено постов · '+(inv.checked||0)+' из '+(inv.total||'…')+(inv.retry>Date.now()/1000?' · Пауза Telegram до '+new Date(inv.retry*1000).toLocaleTimeString('ru'):''):
  inv.state?'Сбор остановлен. Проверьте подключение Telegram.':'История ещё не собрана.'
- $('reactionReport').innerHTML=Object.entries(p.report).filter(([n])=>n!=='version').map(([n,r])=>line(n,'Обучение · '+r.train,r.n?'Полное совпадение · '+r.exact+'% / Первая · '+r.top1+'% / Примеров · '+r.n:'Мало данных')).join('')
+ const pc=n=>n==null?'—':n+'%'
+ $('reactionReport').innerHTML=Object.entries(p.report).filter(([n])=>n!=='version').map(([n,r])=>line(n,'Обучение · '+r.train+' / Проверка · '+r.n,r.n?'Полное совпадение · '+pc(r.exact)+' / Первая · '+pc(r.top1)+' / Вторая · '+pc(r.second)+' / Полнота · '+pc(r.recall)+' / Macro F1 · '+pc(r.macro)+' / С прогнозом · '+pc(r.coverage):'Мало данных')).join('')
 }
 action('collectReactions',async()=>{
  await request('inventory-reactions',{})
@@ -1728,7 +1763,7 @@ function view(){
  document.querySelectorAll('nav a').forEach(a=>{if(a.hash==='#'+(['collection','dataset'].includes(name)?'stream':name))a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')})
  document.querySelectorAll('.flowTabs a').forEach(a=>a.hash==='#'+name?a.setAttribute('aria-current','page'):a.removeAttribute('aria-current'))
  refreshFlow()
- if(name==='quality')resultProgress()
+ if(name==='quality'){resultProgress();publication()}
  clearMedia();invalidate();if(name==='batch')showShelf(0);if(name==='round')round();notice('');$('status').textContent='';scrollTo(0,0)
  if(name==='round')positionReview()
 }

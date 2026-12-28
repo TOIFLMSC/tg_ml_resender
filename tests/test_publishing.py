@@ -133,7 +133,7 @@ def test_reaction_contract_and_boundaries(tmp_path, monkeypatch):
         s.put("reaction_icons", [{"id": "❤"}, {"id": "🔥"}])
         pub.schedule(s, dict(pub.DEFAULT, reactions=True))
     client = AsyncMock()
-    client.get_me.return_value = NS(premium=False)
+    client.get_me.return_value = NS(premium=False, id=23)
     reader = NS(client=client, cfg={"owner": 23})
     cfg = {"owner": 23, "target": -1002}
     monkeypatch.setattr(reactions.time, "time", lambda: 1000)
@@ -148,7 +148,9 @@ def test_reaction_contract_and_boundaries(tmp_path, monkeypatch):
     run()
     client.assert_not_called()
     monkeypatch.setattr(reactions.time, "time", lambda: 1180)
-    client.return_value = NS(views=[NS(views=4)])
+    client.return_value = NS(
+        views=[NS(views=4)], full_chat=NS(available_reactions=types.ChatReactionsAll())
+    )
     run()
     assert not client.call_args.args[0].increment
     client.get_messages.assert_not_called()
@@ -165,6 +167,56 @@ def test_reaction_contract_and_boundaries(tmp_path, monkeypatch):
     run()
     assert j["state"] == "uncertain"
     j["state"] = "waiting"
+    client.return_value.full_chat.available_reactions = types.ChatReactionsNone()
+    run()
+    assert j["state"] == "changed"
+    j["state"] = "waiting"
+    client.return_value.full_chat.available_reactions = types.ChatReactionsAll()
     run()
     assert isinstance(client.call_args.args[0], functions.messages.SendReactionRequest)
     assert j["state"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_reaction_import_resume_after_flood(tmp_path, monkeypatch):
+    from types import SimpleNamespace as NS
+    from unittest.mock import AsyncMock
+
+    from telethon.errors import FloodWaitError
+
+    from app import reactions, telegram
+    from app.store import Store
+
+    s = Store(tmp_path)
+    with s.db:
+        s.put("training", {"-1002": 1})
+        s.put("telegram_owner", 23)
+        s.put("catalog", {"channels": [{"id": "-1002", "user": "edginghub"}]})
+        s.put("collection", "running")
+        reactions.start(s, {})
+    for i in range(1, 32):
+        s.add(
+            str(i),
+            "-1002",
+            1784149200 + i,
+            True,
+            [{"key": str(i), "origin": [i], "pos": 1, "fingerprint": "ok"}],
+        )
+    client = AsyncMock()
+    client.get_me.return_value = NS(id=23, premium=False)
+    reader = NS(client=client, cfg={"owner": 23})
+    monkeypatch.setattr(reactions.asyncio, "sleep", AsyncMock())
+    monkeypatch.setattr(telegram, "fingerprint", lambda part: "ok")
+    monkeypatch.setattr(reactions, "catalogue", AsyncMock(return_value=[]))
+    monkeypatch.setattr(reactions, "own", lambda m: ["❤"] if m.id % 2 else [])
+    posts = [NS(id=i, noforwards=False, photo=None) for i in range(1, 32)]
+    client.get_messages.side_effect = [posts[:30], FloodWaitError(None, 3), posts[30:]]
+    with pytest.raises(FloodWaitError):
+        await reactions.inventory(s, reader, {})
+    assert s.get("reaction_inventory")["checked"] == 30
+    assert not reactions.exchange(s, {})
+    await reactions.inventory(s, reader, {})
+    assert client.get_messages.call_args.kwargs["ids"] == [31]
+    assert s.get("reaction_inventory")["matched"] == 16
+    assert not s.get("reaction_partial")
+    assert len(reactions.samples(s)) == 16
