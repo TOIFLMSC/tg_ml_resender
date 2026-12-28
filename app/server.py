@@ -427,9 +427,6 @@ def make_app(root, cfg):
         data = await req.json()
         if not isinstance(data, dict):
             raise TypeError()
-        if name=="private-delivery-test":
-            from .private_test import execute
-            return web.json_response(await execute(connection,data))
         if name=="inventory-reactions":
             if not connection.ready:
                 raise Conflict("Подключите Telegram")
