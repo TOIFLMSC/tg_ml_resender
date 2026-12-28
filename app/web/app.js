@@ -1541,8 +1541,7 @@ function pubConfig(){
  for(const name of Object.keys(state.publication.config)){
   const input=$('pub-'+name)
   if(!input.value||!input.checkValidity())throw Error('Проверьте параметры расписания и реакций')
-  const [h,m]=input.value.split(':').map(Number)
-  c[name]=input.type==='checkbox'?input.checked:input.type==='time'?60*h+m:h
+  c[name]=input.type==='checkbox'?input.checked:input.valueAsNumber
  }
  return c
 }
@@ -1558,12 +1557,14 @@ function publication(){
  for(const [name,value] of Object.entries(p.config)){
   const input=$('pub-'+name)
   if(input.type==='checkbox')input.checked=value
-  else input.value=input.type==='time'?[Math.floor(value/60),value%60].map(n=>String(n).padStart(2,'0')).join(':'):value
+  else input.value=value
  }
  $('publishFields').oninput=()=>{
   try{
-   const c=pubConfig(),max=1+Math.floor((c.end-c.start)/c.interval)
-   $('timing').textContent=c.end<=c.start?'Конец окна должен быть позже начала':(max<c.daily?'Уменьшите лимит. ':'')+'В окне поместится до '+max+' постов'
+   const c=pubConfig(),step=Math.round(86400/c.daily)
+   const gap=Math.floor(step/60)+' мин'+(step%60?' '+step%60+' с':'')
+   $('timing').textContent=!c.scheduled?'После подтверждения, в пределах лимита':
+    c.daily===1?'Раз в сутки в 00:00 МСК':'Круглосуточно с 00:00 МСК · шаг '+gap
   }catch(e){$('timing').textContent=e.message}
  }
  $('publishFields').oninput()

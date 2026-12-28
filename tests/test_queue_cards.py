@@ -57,9 +57,9 @@ async def test_restore_after_interrupted_edit(tmp_path, monkeypatch, stale):
     q.data = f"{stale}:{oid}:1"
     await pub.callback(q)
     text = q.answer.await_args.args[0]
-    assert "Уже в очереди" in text and "28.12 18:40" in text and "МСК" in text
+    assert "Уже в очереди" in text and "28.12 19:12" in text and "МСК" in text
     mark = q.message.edit_reply_markup.await_args.kwargs["reply_markup"].inline_keyboard
-    assert "😍" in mark[0][0].text and "18:40" in mark[0][0].text
+    assert "😍" in mark[0][0].text and "19:12" in mark[0][0].text
     assert [b.callback_data for row in mark for b in row] == [f"status:{oid}", f"unsend:{oid}"]
     assert snapshot(pub.s) == before
     assert not pub.s.claim()
@@ -72,7 +72,7 @@ async def test_status_checks_binding_and_terminal_states(tmp_path, monkeypatch):
     q.data = f"status:{oid}"
     q.message.message_id = 22
     await pub.callback(q)
-    assert "18:40" not in q.answer.await_args.args[0]
+    assert "19:12" not in q.answer.await_args.args[0]
     q.message.message_id = 11
     q.from_user.id = 24
     await pub.callback(q)

@@ -14,12 +14,77 @@ def stamp(h, m=0):
 
 
 def test_schedule():
-    slots = pub.slots(pub.DEFAULT, stamp(9))
-    assert len(slots) == 10 and slots[0] == stamp(10) and slots[-1] == stamp(23)
-    assert slots[1] - slots[0] == 5200
-    assert len(pub.slots(dict(pub.DEFAULT, daily=1), stamp(11))) == 1
-    with pytest.raises(Conflict):
-        pub.validate(dict(pub.DEFAULT, daily=15))
+    start = stamp(0)
+    assert pub.slots(dict(pub.DEFAULT, daily=15), stamp(9)) == [start + i * 96 * 60 for i in range(15)]
+    for n in range(1, 101):
+        c = dict(pub.DEFAULT, daily=n)
+        pub.validate(c)
+        times = pub.slots(c, stamp(23, 59))
+        assert len(set(times)) == len(times) == n and times[0] == start
+        gaps = [b-a for a, b in zip(times, times[1:] + [start + 86400])]
+        assert min(gaps) > 0 and max(gaps) - min(gaps) <= 1
+    for n in (0, 101, True):
+        with pytest.raises(Conflict):
+            pub.validate(dict(pub.DEFAULT, daily=n))
+
+
+def test_legacy_window_ignored(tmp_path):
+    s = setup(tmp_path)
+    assert pub.config(s)["daily"] == 10  # Existing databases with no stored overrides.
+    legacy = dict(pub.DEFAULT, scheduled=True, daily=20, start=600, end=1380, interval=60)
+    with s.db:
+        s.put("publication", legacy)
+    assert pub.config(s) == dict(pub.DEFAULT, scheduled=True, daily=20)
+    with s.db:
+        pub.schedule(s, dict(legacy, daily=15))
+    assert s.get("publication") == dict(pub.DEFAULT, scheduled=True, daily=15)
+
+
+def scheduled_queue(tmp_path, monkeypatch, now):
+    s = setup(tmp_path)
+    monkeypatch.setattr(pub.time, "time", lambda: now)
+    with s.db:
+        pub.schedule(s, dict(pub.DEFAULT, scheduled=True, daily=15))
+        s.put("panel:1", ["cpu"])
+    batch = pub.batch(s, 3)
+    assert pub.release(s, 3, batch["tag"]) == 3
+    with s.db:
+        s.db.execute("UPDATE offers SET state='approved',vote=1")
+    return s
+
+
+def test_overnight_slots_and_no_drift(tmp_path, monkeypatch):
+    s = scheduled_queue(tmp_path, monkeypatch, stamp(22, 20))
+    tomorrow = stamp(0) + 86400
+    plan = pub.due(s)
+    assert list(plan.values()) == [stamp(22, 24), tomorrow, tomorrow + 5760]
+    with s.db:
+        s.db.execute("UPDATE offers SET state='sent',updated=? WHERE id=?",
+                     (stamp(22, 24) + 7, next(iter(plan))))
+    assert list(pub.due(s, stamp(22, 25)).values()) == [tomorrow, tomorrow + 5760]
+    assert list(pub.due(s, tomorrow + 61).values()) == [tomorrow + 5760, tomorrow + 11520]
+
+
+def test_immediate_counts_and_skips_close_slot(tmp_path, monkeypatch):
+    s = scheduled_queue(tmp_path, monkeypatch, stamp(19, 10))
+    first = next(iter(pub.due(s)))
+    with s.db:
+        s.db.execute("UPDATE offers SET payload=json_set(payload,'$.immediate',1) WHERE id=?", (first,))
+    assert list(pub.due(s).values()) == [stamp(19, 10), stamp(20, 48), stamp(22, 24)]
+    with s.db:
+        s.db.execute("UPDATE offers SET state='sent' WHERE id=?", (first,))
+    assert pub.usage(s, stamp(19, 11))[0] == 1
+    assert list(pub.due(s, stamp(19, 11)).values()) == [stamp(20, 48), stamp(22, 24)]
+
+
+def test_fractional_day_after_manual_release(tmp_path, monkeypatch):
+    s = scheduled_queue(tmp_path, monkeypatch, stamp(0) + 1)
+    with s.db:
+        pub.schedule(s, dict(pub.config(s), daily=7))
+        first = next(iter(pub.due(s)))
+        s.db.execute("UPDATE offers SET state='sent',payload=json_set(payload,'$.immediate',1) "
+                     "WHERE id=?", (first,))
+    assert min(pub.due(s).values()) == stamp(0) + round(2 * 86400 / 7)
 
 
 def test_archive_no_version_or_training_side_effect(tmp_path):
@@ -54,7 +119,7 @@ def test_timed_claim(tmp_path, monkeypatch):
         s.db.execute("UPDATE offers SET state='pending',control=11")
     assert s.vote(row["id"], 11, True)
     assert not s.claim()
-    monkeypatch.setattr(pub.time, "time", lambda: stamp(10))
+    monkeypatch.setattr(pub.time, "time", lambda: stamp(9, 36))
     assert s.claim()["state"] == "publishing"
     assert not s.claim()
 

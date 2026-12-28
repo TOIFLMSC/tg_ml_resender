@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import secrets
 import time
 from datetime import datetime
@@ -13,9 +14,6 @@ DEFAULT = {
     "stock": 10,
     "scheduled": False,
     "daily": 10,
-    "interval": 60,
-    "start": 600,
-    "end": 1380,
     "reactions": False,
     "views": 5,
     "delay": 3,
@@ -33,15 +31,17 @@ def validate(cfg):
     if not (
         1 <= cfg["stock"] <= 50
         and 1 <= cfg["daily"] <= 100
-        and 1 <= cfg["interval"] <= 1440
-        and 0 <= cfg["start"] < cfg["end"] < 1440
         and 1 <= cfg["views"] <= 1000000
         and 0 <= cfg["delay"] < 1440
     ):
-        raise Conflict("Проверьте окно, интервал и лимиты")
-    capacity = 1 + (cfg["end"] - cfg["start"]) // cfg["interval"]
-    if cfg["daily"] > capacity:
-        raise Conflict(f"В этом окне поместится до {capacity} публикаций")
+        raise Conflict("Проверьте лимиты и параметры реакций")
+
+
+def current_fields(cfg):
+    # Previous releases stored a manual window and interval, including in open tabs.
+    if isinstance(cfg, dict):
+        return {k: v for k, v in cfg.items() if k not in ("start", "end", "interval")}
+    return cfg
 
 
 def midnight(t):
@@ -54,14 +54,12 @@ def midnight(t):
 
 def slots(c, t):
     n = c["daily"]
-    return [
-        midnight(t) + 60 * c["start"] + round(i * 60 * (c["end"] - c["start"]) / max(n - 1, 1))
-        for i in range(n)
-    ]
+    day = midnight(t)
+    return [day + round(i * 86400 / n) for i in range(n)]
 
 
 def config(s):
-    return {**DEFAULT, **s.get("publication", {})}
+    return {**DEFAULT, **current_fields(s.get("publication", {}))}
 
 
 def fingerprint(value):
@@ -183,8 +181,10 @@ def refill(s):
 
 def usage(s, t):
     return s.db.execute(
-        """SELECT count(CASE WHEN ts>=? THEN 1 END),coalesce(max(ts),0)
-        FROM (SELECT CASE WHEN state='sent' THEN updated ELSE json_extract(payload,'$.reserved') END ts
+        """SELECT count(CASE WHEN ts>=? THEN 1 END),coalesce(max(ts),0),
+            coalesce(max(CASE WHEN immediate THEN ts END),0)
+        FROM (SELECT json_extract(payload,'$.immediate') AS immediate,
+              CASE WHEN state='sent' THEN updated ELSE json_extract(payload,'$.reserved') END ts
         FROM offers WHERE state IN ('sent','uncertain','publishing'))""",
         (midnight(t),),
     ).fetchone()
@@ -193,8 +193,8 @@ def usage(s, t):
 def due(s, t=None):
     t = int(time.time()) if t is None else t
     c = config(s)
-    count, last = usage(s, t)
-    spacing = 60 * c["interval"]
+    count, last, manual = usage(s, t)
+    spacing = math.ceil(86400 / c["daily"])
     result = {}
     rows = s.db.execute("""SELECT id,updated,payload FROM offers WHERE state='approved' AND vote=1
         ORDER BY coalesce(json_extract(payload,'$.immediate'),0) DESC, updated,rowid""").fetchall()
@@ -208,10 +208,11 @@ def due(s, t=None):
             if count < c["daily"] and not payload.get("hold_schedule"):
                 result[oid] = t
                 count += 1
-                last = t
+                last = manual = t
             continue
-        earliest = max(approved, s.get("calendar_start", 0), t - 60)
-        # Missed slots expire. Only a slot moved by the previous actual release can shift.
+        # Anchor every slot to Moscow midnight. A delayed delivery must not drift
+        # through the day. A manual release skips slots closer than one period.
+        earliest = max(approved, s.get("calendar_start", 0), t - 60, last + 1, manual + spacing)
         while True:
             if count >= c["daily"] or not times:
                 day += 86400
@@ -219,23 +220,17 @@ def due(s, t=None):
                 count = 0
                 continue
             slot = times.pop(0)
-            if (
-                slot <= last
-                or slot < max(approved, s.get("calendar_start", 0))
-                and day == midnight(t)
-            ):
+            if slot < earliest:
                 continue
-            when = max(slot, last + spacing)
-            if when < earliest or when > day + c["end"] * 60:
-                continue
-            result[oid] = when
+            result[oid] = slot
             count += 1
-            last = when
+            last = slot
             break
     return result
 
 
 def schedule(s, c):
+    c = current_fields(c)
     validate(c)
     old = config(s)
     if old != c:

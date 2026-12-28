@@ -167,10 +167,8 @@
 <label><input type="checkbox" id="pub-refill"> Пополнять Resend</label>
 <label>Запас предложений<input id="pub-stock" type="number" min="1" max="50"></label>
 <label><input type="checkbox" id="pub-scheduled"> Публиковать по расписанию</label>
-<label>Постов в день<input id="pub-daily" type="number" min="1" max="100"></label>
-<label>С · МСК<input id="pub-start" type="time"></label><label>До · МСК<input id="pub-end" type="time"></label>
-<label>Мин. интервал, мин<input id="pub-interval" type="number" min="1" max="1440"></label>
-<output id="timing"></output>
+<label>Постов в сутки<input id="pub-daily" type="number" min="1" max="100" aria-describedby="timing"></label>
+<output id="timing" for="pub-daily pub-scheduled"></output>
 <label><input type="checkbox" id="pub-reactions"> Ставить одобренные реакции</label>
 <label>Модель реакций<select id="reactionModel"><option>Hybrid</option><option>Color</option><option>CLIP</option><option>SigLIP</option></select></label>
 <label>Задержка, мин<input type="number" id="pub-delay" min="0" max="1439"></label>
