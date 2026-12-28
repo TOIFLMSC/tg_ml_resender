@@ -221,3 +221,87 @@ async def test_pending_retry_after_defers_new_edits(tmp_path):
     assert await pub.repair_pending()
     assert publishing.queue(pub.s)[0]["controls"]["synced"]
     assert pub.s.pending_offer(oid, 7)[2]["palette"]
+
+
+async def test_real_aiogram_dispatch_reactions_and_replayed_tap(tmp_path):
+    """Keep aiogram method objects real. Stub only the HTTP transport."""
+    from aiogram import Bot
+    from aiogram.methods import AnswerCallbackQuery, EditMessageReplyMarkup
+    from aiogram.types import Update
+
+    pub, q, oid = await prepared(tmp_path)
+    bot = Bot("123456:test")
+    pub.bot = bot
+    bot.session.make_request = AsyncMock(return_value=True)
+
+    async def tap(n, data):
+        event = Update.model_validate({
+            "update_id": n, "callback_query": {
+                "id": str(n), "chat_instance": "test", "data": data,
+                "from": {"id": 23, "is_bot": False, "first_name": "Test"},
+                "message": {"message_id": 7, "date": 123456, "text": "Вложений · 2",
+                            "chat": {"id": -1001, "type": "channel"}},
+            },
+        }, context={"bot": bot})
+        bot.session.make_request.reset_mock()
+        await pub.dispatch([event])
+        await asyncio.gather(*list(pub.inflight))
+        methods = [call.args[1] for call in bot.session.make_request.await_args_list]
+        assert sum(isinstance(m, AnswerCallbackQuery) for m in methods) == 1
+        edits = [m for m in methods if isinstance(m, EditMessageReplyMarkup)]
+        assert len(edits) == 1 and edits[0].message_id == 7
+        q.mark = edits[0].reply_markup
+        assert pub.s.get("offset") == n + 1
+
+    try:
+        await tap(10, find(q, "openrx"))
+        await tap(11, find(q, reactions.token("❤") + "+"))
+        second = find(q, reactions.token("🔥") + "+")
+        await tap(12, second)
+        await tap(13, second)
+        payload = pub.s.pending_offer(oid, 7)[2]
+        assert payload["choice"]["icons"] == ["❤", "🔥"]
+        assert payload["ui_ack"] == [2, True]
+        assert publishing.queue(pub.s)[0]["controls"]["synced"]
+        await tap(14, find(q, reactions.token("❤") + "-"))
+        await tap(15, find(q, "donerx"))
+        assert pub.s.pending_offer(oid, 7)[2]["choice"]["icons"] == ["🔥"]
+        assert not publishing.due(pub.s)
+    finally:
+        await bot.session.close()
+
+
+async def test_bad_callback_does_not_stop_next_update(tmp_path):
+    pub, q, oid = await prepared(tmp_path)
+    broken = update(q, find(q, "openrx"))
+    broken.callback_query.answer.side_effect = TypeError("bad method object")
+    broken.callback_query.data = "status:" + oid
+    await pub.dispatch([broken])
+    await asyncio.gather(*list(pub.inflight))
+    assert pub.s.get("callback_error") == "TypeError"
+    await pub.dispatch([update(q, find(q, "openrx"), 2)])
+    await asyncio.gather(*list(pub.inflight))
+    assert pub.s.get("offset") == 3
+    assert pub.s.pending_offer(oid, 7)[2]["palette"]
+
+
+async def test_failure_before_commit_notifies_owner_without_approval(tmp_path, monkeypatch):
+    import sqlite3
+
+    pub, q, _ = await prepared(tmp_path)
+    broken = update(q, find(q, "queueyes"))
+
+    def fail(*args):
+        raise sqlite3.OperationalError("busy")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(pub.s, "compose", fail)
+        await pub.dispatch([broken])
+        await asyncio.gather(*list(pub.inflight))
+    response = broken.callback_query.answer.await_args
+    assert "Повторите" in response.args[0] and response.kwargs["show_alert"]
+    assert not publishing.due(pub.s)
+    assert pub.s.get("offset") == 2
+    await pub.dispatch([update(q, find(q, "queueyes"), 2)])
+    await asyncio.gather(*list(pub.inflight))
+    assert len(publishing.due(pub.s)) == 1

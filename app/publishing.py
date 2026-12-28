@@ -359,6 +359,8 @@ def status(s, coverage=False):
         "limits": limits(s),
         "pace": s.get("pace") if config(s)["adaptive"] else None,
         "counts": counts,
+        "buttons": {"last_poll": getattr(s, "last_bot_poll", None),
+                    "error": getattr(s, "last_button_error", None)},
         "photo_index": {"indexed": len(s.photos.known), "pairs": sum(map(len, s.photos.links.values())) // 2,
                         "missing": sum(len(todo) for _, todo in dedup.missing(s)) if coverage else None,
                         "live_missing": sum(len(todo) for _, todo in dedup.missing(s, True)),

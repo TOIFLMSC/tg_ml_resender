@@ -918,6 +918,7 @@ class Publisher:
             await self.update_card(oid, current, q.message)
 
     def record_error(self, exc):
+        self.s.last_button_error = {"at": int(time.time()), "type": type(exc).__name__}
         if isinstance(exc, TelegramRetryAfter):
             self.card_retry_until = max(self.card_retry_until, time.monotonic() + exc.retry_after + 1)
         with self.s.db:
@@ -1069,8 +1070,12 @@ class Publisher:
                             raise
                 self.acknowledge(oid, payload)
 
+            async def answer_query():
+                # aiogram returns an unhashable TelegramMethod. gather indexes its inputs.
+                await q.answer(notice or None)
+
             # An expired callback must never prevent the keyboard from being repaired.
-            answer, edit = await asyncio.gather(q.answer(notice or None), render(), return_exceptions=True)
+            answer, edit = await asyncio.gather(answer_query(), render(), return_exceptions=True)
             if isinstance(answer, Exception):
                 self.record_error(answer)
             if isinstance(edit, BaseException):
@@ -1094,8 +1099,14 @@ class Publisher:
         async def process(q, accepted):
             try:
                 await self.callback(q, accepted)
-            except (TelegramAPIError, OSError, ValueError) as exc:
+            except Exception as exc:  # noqa: BLE001 - isolate a bad button, never replay an owner decision
                 self.record_error(exc)
+                if not accepted.is_set():
+                    accepted.set()
+                    try:
+                        await q.answer("Не удалось сохранить действие. Повторите нажатие.", show_alert=True)
+                    except (TelegramAPIError, OSError, ValueError) as notify_error:
+                        self.record_error(notify_error)
             finally:
                 accepted.set()
 
@@ -1121,6 +1132,7 @@ class Publisher:
                 updates = await self.bot.get_updates(
                     offset=self.s.get("offset"), limit=8, timeout=20, allowed_updates=["callback_query"]
                 )
+                self.s.last_bot_poll = int(time.time())
                 await self.dispatch(updates)
             except (TelegramAPIError, OSError, ValueError) as e:
                 with self.s.db:
