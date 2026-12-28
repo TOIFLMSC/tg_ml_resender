@@ -117,6 +117,8 @@ class Store:
         PRAGMA user_version=1;
         """)
         with self.db:
+            from .dedup import Index
+            self.photos = Index(self.db)
             prepare_offers(self.db)
             self.db.execute(
                 "UPDATE offers SET state='uncertain',error='Interrupted' WHERE state IN ('sending','publishing')"
@@ -522,9 +524,9 @@ class Store:
                 for i, s, v in zip(r["items"], json.loads(row["scores"]), votes)
                 if (v == 1 or (v == 0 and s * 100 >= threshold)) and i["key"] not in seen
             ]
+            items = self.photos.unique(items, seen)
             if items:
                 rows.extend(series_rows(r, items, json.loads(row["series"])))
-                seen.update(i["key"] for i in items)
         return rows
 
     def batch(self, version, threshold, recheck=False, auto=False):
@@ -580,11 +582,15 @@ class Store:
     def reserved_keys(self, exclude=""):
         seen = set()
         for row in self.db.execute(
-            """SELECT items, NULL FROM posts WHERE history=1 AND invalid=0
-            UNION ALL SELECT items, json_extract(payload,'$.removed') FROM offers WHERE id!=?""",
+            """SELECT items, NULL, 'history' FROM posts WHERE history=1 AND invalid=0
+            UNION ALL SELECT items, json_extract(payload,'$.removed'),state FROM offers WHERE id!=?""",
             (exclude,),
         ):
-            seen.update(i["key"] for i in json.loads(row[0]))
+            for item in json.loads(row[0]):
+                key = item["key"]
+                seen.add(key)
+                if row[2] != "duplicate":
+                    seen.update(self.photos.links.get(key, ()))
             if row[1]:
                 seen.update(json.loads(row[1]))
         return seen
@@ -662,7 +668,10 @@ class Store:
                 added = set(chosen).difference(original)
                 if added and added.intersection(self.reserved_keys(oid)):
                     raise Conflict("Вложение уже отобрано. Снимите отметку с повтора.")
-                feedback = {"votes": {key: 1 if key in chosen else -1 for key in chosen + removed}}
+                from .dedup import conflicts
+                forced = conflicts(self).get(oid, ())
+                feedback = {"votes": {key: 1 if key in chosen else -1
+                                      for key in chosen + removed if key not in forced}}
                 vote = 1
                 payload["removed"] = removed
                 payload.pop("draft")
@@ -672,7 +681,9 @@ class Store:
                     payload.pop("entities", None)
             else:
                 if action == "edit" and draft is None:
-                    payload["draft"] = original
+                    from .dedup import conflicts
+                    repeated = conflicts(self).get(oid, ())
+                    payload["draft"] = [k for k in original if k not in repeated]
                 elif action == "cancel" and draft is not None:
                     payload.pop("draft")
                 elif draft is not None and action in {f"pick{i['pos']}" for i in items}:
@@ -681,7 +692,8 @@ class Store:
                     if key not in draft and key not in original:
                         if item["bytes"] > upload_limit(item):
                             raise Conflict("Файл превышает лимит отправки бота")
-                        if key in self.reserved_keys(oid):
+                        if (key in self.reserved_keys(oid) or
+                                not set(draft).isdisjoint(self.photos.links.get(key, ()))):
                             raise Conflict("Вложение уже есть в истории или другом предложении")
                     selected = set(draft) ^ {key}
                     payload["draft"] = [key for key in keys if key in selected]
@@ -691,13 +703,17 @@ class Store:
                     payload["choice"]=payload.pop("before_edit")
                 if action=="edit":
                     payload["before_edit"]=payload.get("choice",{})
-                if action.startswith("pick"):
+                if action.startswith("pick") or (action == "edit" and payload["draft"] != original):
                     payload["choice"]=publishing.choices(self,[x for x in items if x["key"] in payload["draft"]])
                 payload["edit_rev"] = current + 1
                 self.db.execute("UPDATE offers SET payload=? WHERE id=?", (dump(payload), oid))
                 return post, original, payload, ""
+            if vote == 1 and any(k in self.photos.links for k in chosen):
+                from .dedup import conflicts
+                if oid in conflicts(self, override=(oid, chosen)):
+                    raise Conflict("Есть повтор. Уберите его из состава перед публикацией.")
             self.db.execute(
-                "UPDATE offers SET vote=?,state=?,updated=?,items=?,payload=? WHERE id=?",
+                "UPDATE offers SET vote=?,state=?,updated=?,items=?,payload=?,error=NULL WHERE id=?",
                 (vote, "approved" if vote == 1 else "rejected", int(time.time()),
                  dump([x for x in items if x["key"] in chosen]), dump(payload), oid),
             )

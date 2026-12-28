@@ -17,13 +17,15 @@ from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRet
 from aiogram.types import (
     FSInputFile,
     InaccessibleMessage,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
     InputMediaPhoto,
     InputMediaVideo,
 )
 from telethon import TelegramClient, functions, utils
 from telethon.errors import AuthKeyError, FloodWaitError, RPCError, UnauthorizedError
 
-from app import publishing, reactions
+from app import dedup, publishing, reactions
 from app.album import display, keyboard, publication_buttons, queue_label, queued_buttons
 from app.models.config_models import CleanerConfig
 from app.models.domain import TextEntity
@@ -669,6 +671,8 @@ class Reader:
                 key = await asyncio.to_thread(digest, tmp)
                 if expected and key != expected:
                     raise FetchError("Контрольная сумма отличается от сохранённой")
+                if item.get("kind") == "photo" and key not in self.s.photos.known:
+                    self.s.photos.add(key, await asyncio.to_thread(dedup.describe, tmp))
                 tmp.replace(self.s.media / key)
                 with self.s.db:
                     self.s.put("server_speed", int(size / max(0.01, time.monotonic() - start)))
@@ -837,7 +841,14 @@ class Publisher:
     async def update_card(self, oid, card, msg=None):
         if time.monotonic() < self.card_retry_until:
             return
-        mark = queued_buttons(oid, queue_label(card))
+        if card.get("duplicate"):
+            overlap = card["duplicate"] == "overlap"
+            mark = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+                text="Есть повтор · изменить состав" if overlap else "Дубль · публикация заблокирована",
+                callback_data=f"edit:{oid}:{card['rev']}" if overlap else f"status:{oid}"
+            )]])
+        else:
+            mark = queued_buttons(oid, queue_label(card))
         try:
             if msg is None:
                 await self.bot.edit_message_reply_markup(
@@ -916,6 +927,13 @@ class Publisher:
                 await msg.edit_reply_markup(reply_markup=None)
                 return
             card = self.queue_card(oid, msg.message_id)
+            if card and card.get("duplicate") == "overlap" and action == "edit":
+                card = None
+            if card and card.get("duplicate"):
+                await q.answer("Измените состав, чтобы убрать повтор." if card["duplicate"] == "overlap"
+                               else "Повтор. Карточка исключена из очереди.")
+                await self.update_card(oid, card, msg)
+                return
             if card:
                 await self.show_queue(q, oid, card, repeat=True)
                 return
@@ -1060,6 +1078,12 @@ class Publisher:
             if item.get("transfer") and not (self.s.media / item["key"]).is_file():
                 restored.add(item["key"])
                 await self.reader.restore_item(post, item)
+        missing = [i for i in items if i["kind"] == "photo" and i["key"] not in self.s.photos.known]
+        if missing:
+            for key, sig in await asyncio.to_thread(dedup.index_files, self.s, missing):
+                self.s.photos.add(key, sig)
+        if dedup.reconcile(self.s, oid):
+            return
         parts = []
         for k, seq in groupby(items, lambda x: x["kind"] == "animation"):
             group = list(seq)
@@ -1146,7 +1170,51 @@ class Publisher:
             if item.get("transfer") and item["key"] not in restored:
                 self.s.flow.drop(item["key"])
 
+    async def index_local(self, live=False):
+        s = self.s
+        for post, items in dedup.missing(s, live):
+            for key, sig in await asyncio.to_thread(dedup.index_files, s, items):
+                s.photos.add(key, sig)
+        dedup.reconcile(s)
+
+    async def backfill_photos(self):
+        """Use cached previews first. Only fetch missing, authorized Telegram thumbnails."""
+        s = self.s
+        while True:
+            try:
+                for post, items in dedup.missing(s):
+                    if not items[0].get("origin"):
+                        continue
+                    while (s.flow.mode != "running" or not self.reader.ready
+                           or s.get("reader_retry_at", 0) > time.time()
+                           or self.reader.reader.download_lock.locked()):
+                        await asyncio.sleep(5)
+                    current = s.db.execute(
+                        "SELECT history FROM posts WHERE id=? AND invalid=0", (post["id"],)
+                    ).fetchone()
+                    if not current or post["source"] not in s.get(
+                        "training" if current[0] else "sources", {}
+                    ):
+                        continue
+                    reader = self.reader.reader
+                    if post["source"] not in reader.allowed:
+                        continue
+                    thumbs = await self.reader.album_thumbs(post, [i["pos"] for i in items])
+                    before = len(s.photos.links)
+                    for key, sig in await asyncio.to_thread(dedup.index_thumbs, items, thumbs):
+                        s.photos.add(key, sig)
+                    if len(s.photos.links) != before:
+                        dedup.reconcile(s)
+                    await asyncio.sleep(2)
+                await asyncio.sleep(3600)
+            except (OSError, RPCError, ValueError, IndexError, KeyError) as exc:
+                with s.db:
+                    s.put("photo_index_error", type(exc).__name__)
+                await asyncio.sleep(60)
+
     async def run(self):
+        await self.index_local()
+        backfill = asyncio.create_task(self.backfill_photos())
         refill_at=0
         task = asyncio.create_task(self.poll())
         try:
@@ -1156,6 +1224,7 @@ class Publisher:
                     continue
                 if time.monotonic()>=refill_at:
                     refill_at=time.monotonic()+15
+                    dedup.reconcile(self.s)
                     publishing.refill(self.s)
                 row = self.s.claim()
                 if not row:
@@ -1182,5 +1251,6 @@ class Publisher:
                         await asyncio.sleep(e.retry_after)
         finally:
             task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+            backfill.cancel()
+            await asyncio.gather(task, backfill, return_exceptions=True)
             await self.bot.session.close()

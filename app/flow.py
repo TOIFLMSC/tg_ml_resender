@@ -655,7 +655,7 @@ class Flow:
         if offers:
             keep = set()
             for offer in offers:
-                if offer["state"] in ("sent", "rejected", "revoked", "unsupported"):
+                if offer["state"] in ("sent", "rejected", "revoked", "unsupported", "duplicate"):
                     continue
                 received = json.loads(offer["payload"]).get("file_ids", {})
                 keep.update(i["key"] for i in json.loads(offer["items"]) if i["key"] not in received)

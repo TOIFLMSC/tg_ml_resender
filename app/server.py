@@ -436,7 +436,7 @@ def make_app(root, cfg):
         if name=="choose-reaction":
             return web.json_response(publishing.edit_choice(db,data))
         if name=="publication-queue":
-            return web.json_response({"rows":publishing.queue(db),**publishing.status(db)})
+            return web.json_response({"rows":publishing.queue(db),**publishing.status(db, coverage=True)})
         if name=="restore-offer":
             with sql:
                 publishing.restore(db,data["id"])

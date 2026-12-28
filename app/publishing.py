@@ -96,6 +96,7 @@ def archive(s):
             for it, v in zip(items, review["votes"], strict=True)
             if v == 1 and it["key"] not in reserved
         ]
+        selected = s.photos.unique(selected, reserved)
         if not selected:
             continue
         groups = review["groups"]
@@ -112,7 +113,6 @@ def archive(s):
         post = {**r, "items": items, "review": review}
         for row in series_rows(post, selected, groups):
             yield {**row, "round": number, "stamp": r["stamp"]}
-        reserved.update(i["key"] for i in selected)
 
 
 def choices(s, items):
@@ -342,7 +342,8 @@ def claim(s):
         return dict(row) if row else None
 
 
-def status(s):
+def status(s, coverage=False):
+    from . import dedup
     t = int(time.time())
     plan = due(s, t)
     counts = dict(s.db.execute("SELECT state,count(*) FROM offers GROUP BY state"))
@@ -351,6 +352,10 @@ def status(s):
         "limits": limits(s),
         "pace": s.get("pace") if config(s)["adaptive"] else None,
         "counts": counts,
+        "photo_index": {"indexed": len(s.photos.known), "pairs": sum(map(len, s.photos.links.values())) // 2,
+                        "missing": sum(len(todo) for _, todo in dedup.missing(s)) if coverage else None,
+                        "live_missing": sum(len(todo) for _, todo in dedup.missing(s, True)),
+                        "marked": sum(bool(v.get("duplicate")) for v in s.get("queue_cards", {}).values())},
         "today": usage(s, t)[0],
         "plan": plan,
         "model": s.get("reaction_model", "Hybrid"),
@@ -424,12 +429,19 @@ def queue_cards(s, oid=None):
     icons = [item["id"] for item in s.get("reaction_icons", [])]
     cards = {}
     rows = s.db.execute(
-        """SELECT o.id,o.control,o.payload,p.source FROM offers o JOIN posts p ON p.id=o.post
-           WHERE o.state='approved' AND o.vote=1 AND o.control IS NOT NULL
+        """SELECT o.id,o.control,o.payload,p.source,o.state,o.error FROM offers o JOIN posts p ON p.id=o.post
+           WHERE ((o.state='approved' AND o.vote=1) OR o.state='duplicate'
+                  OR (o.state='pending' AND o.error='overlap')) AND o.control IS NOT NULL
            AND p.invalid=0 AND p.history=0 AND (? IS NULL OR o.id=?)""", (oid, oid)
     )
-    for key, control, raw, source in rows:
+    for key, control, raw, source, state, error in rows:
         payload = json.loads(raw)
+        if state in ("duplicate", "pending"):
+            if (payload.get("route") == s.route and payload.get("epoch") == epoch
+                    and (state == "duplicate" or "draft" not in payload)):
+                cards[key] = {"control": control, "duplicate": error,
+                              "rev": payload.get("edit_rev", 0)}
+            continue
         if (
             payload.get("route") != s.route
             or payload.get("epoch") != epoch
@@ -446,7 +458,8 @@ def queue_cards(s, oid=None):
     if cards:
         plan = due(s)
         for key, card in cards.items():
-            card["when"] = plan.get(key)
+            if not card.get("duplicate"):
+                card["when"] = plan.get(key)
     return cards
 
 
