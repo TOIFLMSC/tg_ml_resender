@@ -15,7 +15,7 @@ from PIL import Image, ImageDraw
 from telethon import functions as f
 from telethon import types as t
 from telethon import utils
-from telethon.errors import FloodWaitError, RPCError
+from telethon.errors import ChannelsTooMuchError, FloodWaitError, RPCError
 
 from . import publishing as pub
 from . import reactions
@@ -125,6 +125,11 @@ class Pilot:
                             title, "Private TG ML Resender test", broadcast=True
                         )
                     )
+                except ChannelsTooMuchError:
+                    self.record(creating=None)
+                    if key == "target":
+                        return
+                    raise
                 except FloodWaitError:
                     self.record(creating=None)
                     raise
@@ -227,6 +232,8 @@ class Pilot:
             raise ValueError("identity")
         self.record(verified=True)
         for key in TITLES:
+            if key not in self.s:
+                continue
             self.record(stage="admin-" + key)
             channel = await self.check(key)
             if key not in self.s.get("admins", []):
@@ -242,7 +249,7 @@ class Pilot:
             if {p.id for p in participants} != {identity.id, self.owner}:
                 raise ValueError("participants")
             self.record(admins=list(dict.fromkeys([*self.s.get("admins", []), key])))
-        self.record(stage="ready")
+        self.record(stage="ready" if "target" in self.s else "channel-limit")
 
     def config(self):
         return {k: self.s[k] for k in ("owner", "review", "target")} | {
@@ -258,6 +265,8 @@ class Pilot:
         if self.s.get("retry", 0) > time.time():
             return
         await self.bind()
+        if self.s.get("error") == "ChannelsTooMuchError" and self.s.get("creating") == "target":
+            self.record(creating=None)
         self.record(error=None, retry=0)
         if action == "prepare":
             await self.channels()
@@ -266,7 +275,7 @@ class Pilot:
             raise ValueError("missing")
         async with Bot(self.secret.read_text()) as bot:
             await self.admin(bot)
-            if action != "prepare":
+            if action != "prepare" and "target" in self.s:
                 await self.exercise(bot, action)
 
     async def click(self, publi, bot, oid, mid, command):
