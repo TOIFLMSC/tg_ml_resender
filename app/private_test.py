@@ -74,6 +74,10 @@ class Pilot:
         }
 
     async def bind(self):
+        for _ in range(30):
+            if self.link.ready:
+                break
+            await asyncio.sleep(1)
         if not self.link.ready:
             raise ValueError("offline")
         self.c = self.link.reader.client
@@ -85,7 +89,7 @@ class Pilot:
             or self.s.get("owner", me.id) != me.id
         ):
             raise ValueError("owner")
-        if not self.s:
+        if "owner" not in self.s:
             self.record(
                 owner=me.id, username="TGML_Test_" + secrets.token_hex(5) + "_bot", stage="start"
             )
