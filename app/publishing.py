@@ -333,7 +333,51 @@ def restore(s, oid):
     s.db.execute("DELETE FROM offers WHERE id=?", (oid,))
 
 
+def reaction_caption(v, icons):
+    if not v.startswith("custom:"):
+        return v
+    return f"№ {icons.index(v)+1}" if v in icons else "Недоступна"
+
+
+def queue_cards(s, oid=None):
+    """Only live scheduled approvals have a Telegram status keyboard."""
+    if s.get("mode", "closed") == "closed":
+        return {}
+    c = config(s)
+    epoch = s.get("epoch", 0)
+    sources = s.get("sources", {})
+    icons = [item["id"] for item in s.get("reaction_icons", [])]
+    cards = {}
+    rows = s.db.execute(
+        """SELECT o.id,o.control,o.payload,p.source FROM offers o JOIN posts p ON p.id=o.post
+           WHERE o.state='approved' AND o.vote=1 AND o.control IS NOT NULL
+           AND p.invalid=0 AND p.history=0 AND (? IS NULL OR o.id=?)""", (oid, oid)
+    )
+    for key, control, raw, source in rows:
+        payload = json.loads(raw)
+        if (
+            payload.get("route") != s.route
+            or payload.get("epoch") != epoch
+            or source not in sources
+            or payload.get("immediate")
+            or not (c["scheduled"] or payload.get("hold_schedule"))
+        ):
+            continue
+        cards[key] = {
+            "control": control,
+            "icons": [reaction_caption(v, icons) for v in payload.get("choice", {}).get("icons", [])],
+            "enabled": c["reactions"],
+        }
+    if cards:
+        plan = due(s)
+        for key, card in cards.items():
+            card["when"] = plan.get(key)
+    return cards
+
+
 def queue(s):
+    cards = queue_cards(s)
+    known = s.get("queue_cards", {})
     return [
         {
             "id": r["id"],
@@ -342,6 +386,7 @@ def queue(s):
             "post": r["post"],
             "series": json.loads(r["payload"]).get("series"),
             "items": json.loads(r["items"]),
+            "card_synced": r["id"] in cards and known.get(r["id"]) == cards[r["id"]],
             "reaction": s.get("react:" + r["id"], {}).get("state"),
             "origin": json.loads(r["payload"]).get("origin"),
             "choice": json.loads(r["payload"]).get("choice"),

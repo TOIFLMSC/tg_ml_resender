@@ -13,7 +13,7 @@ from functools import cached_property
 from itertools import groupby
 
 from aiogram import Bot
-from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRetryAfter
 from aiogram.types import (
     FSInputFile,
     InaccessibleMessage,
@@ -24,7 +24,7 @@ from telethon import TelegramClient, functions, utils
 from telethon.errors import AuthKeyError, FloodWaitError, RPCError, UnauthorizedError
 
 from app import publishing, reactions
-from app.album import display, keyboard, publication_buttons, queued_buttons
+from app.album import display, keyboard, publication_buttons, queue_label, queued_buttons
 from app.models.config_models import CleanerConfig
 from app.models.domain import TextEntity
 from app.services.text_cleaner import TextCleaner
@@ -827,6 +827,72 @@ class Publisher:
         self.s = s
         self.cfg = cfg
         self.bot = bot or Bot(cfg["token"])
+        self.card_retry = {}
+        self.card_retry_until = 0
+
+    def queue_card(self, oid, control):
+        card = publishing.queue_cards(self.s, oid).get(oid)
+        return card if card and card["control"] == control else None
+
+    async def update_card(self, oid, card, msg=None):
+        if time.monotonic() < self.card_retry_until:
+            return
+        mark = queued_buttons(oid, queue_label(card))
+        try:
+            if msg is None:
+                await self.bot.edit_message_reply_markup(
+                    chat_id=self.cfg["review"], message_id=card["control"], reply_markup=mark
+                )
+            elif getattr(msg, "reply_markup", None) != mark:
+                await msg.edit_reply_markup(reply_markup=mark)
+        except TelegramRetryAfter as exc:
+            self.card_retry_until = time.monotonic() + exc.retry_after + 1
+            return
+        except TelegramBadRequest as exc:
+            if "message is not modified" not in str(exc).lower():
+                raise
+        known = self.s.get("queue_cards", {})
+        if known.get(oid) != card:
+            with self.s.db:
+                self.s.put("queue_cards", {**known, oid: card})
+        self.card_retry.pop(oid, None)
+
+    async def sync_queue_card(self):
+        """Repair one missing or outdated keyboard between callback polls."""
+        if self.route != self.s.route or not self.cfg.get("delivery_enabled"):
+            return False
+        if time.monotonic() < self.card_retry_until:
+            return False
+        cards = publishing.queue_cards(self.s)
+        known = self.s.get("queue_cards", {})
+        if known.keys() - cards.keys():
+            with self.s.db:
+                self.s.put("queue_cards", {k: v for k, v in known.items() if k in cards})
+        now = time.monotonic()
+        self.card_retry = {k: t for k, t in self.card_retry.items() if k in cards and t > now}
+        for oid, card in cards.items():
+            if known.get(oid) == card or oid in self.card_retry:
+                continue
+            try:
+                await self.update_card(oid, card)
+            except (TelegramAPIError, OSError, ValueError) as exc:
+                self.card_retry[oid] = now + 60
+                with self.s.db:
+                    self.s.put("callback_error", type(exc).__name__)
+            return True
+        return False
+
+    async def show_queue(self, q, oid, card, *, repeat):
+        label = queue_label(card)
+        text = ("Уже в очереди · " if repeat else "В очереди · ") + label
+        if repeat and card["when"]:
+            plan = publishing.due(self.s)
+            if oid in plan:
+                text += f" · Позиция {list(plan).index(oid) + 1}"
+        await q.answer(text)
+        current = self.queue_card(oid, q.message.message_id)
+        if current:
+            await self.update_card(oid, current, q.message)
 
     async def callback(self, q):
         msg = q.message
@@ -849,13 +915,12 @@ class Publisher:
                 await q.answer("Публикация отменена")
                 await msg.edit_reply_markup(reply_markup=None)
                 return
-            if action=="status":
-                plan=publishing.due(self.s)
-                if oid not in plan:
-                    await q.answer("Проверьте статус в панели")
-                else:
-                    await q.answer(f"Позиция {list(plan).index(oid)+1}")
-                    await msg.edit_reply_markup(reply_markup=queued_buttons(oid,plan[oid]))
+            card = self.queue_card(oid, msg.message_id)
+            if card:
+                await self.show_queue(q, oid, card, repeat=True)
+                return
+            if action == "status":
+                await q.answer("Проверьте статус в панели")
                 return
             if action in ("queueyes","queuepublish") and not publishing.config(self.s)["scheduled"]:
                 post,original,payload=self.s.pending_offer(oid,msg.message_id)
@@ -878,10 +943,13 @@ class Publisher:
                 await display(msg, oid, post, original, payload, self.s.flow.preview, self.reader,
                               icons=icons,scheduled=timed)
             return
+        if action in ("yes", "publish"):
+            card = self.queue_card(oid, msg.message_id)
+            if card:
+                await self.show_queue(q, oid, card, repeat=False)
+                return
         await q.answer("Отклонено" if action == "no" else "В очереди")
-        if action in ("yes","publish") and publishing.config(self.s)["scheduled"]:
-            await msg.edit_reply_markup(reply_markup=queued_buttons(oid,publishing.due(self.s).get(oid)))
-        elif action == "publish":
+        if action == "publish":
             row = self.s.db.execute("SELECT items FROM offers WHERE id=?", (oid,)).fetchone()
             positions = ", ".join(str(i["pos"]) for i in json.loads(row[0]))
             await msg.edit_caption(caption=f"В очереди на публикацию · № {positions}", reply_markup=None)
@@ -892,8 +960,9 @@ class Publisher:
         offset = self.s.get("offset")
         while True:
             try:
+                repairing = await self.sync_queue_card()
                 for u in await self.bot.get_updates(
-                    offset=offset, timeout=20, allowed_updates=["callback_query"]
+                    offset=offset, timeout=1 if repairing else 20, allowed_updates=["callback_query"]
                 ):
                     if u.callback_query:
                         try:

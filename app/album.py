@@ -11,6 +11,8 @@ from aiogram.types import (
 )
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+from .publishing import reaction_caption
+
 
 def button(label, action, oid, rev):
     suffix = f":{rev}" if rev else ""
@@ -109,6 +111,7 @@ async def display(msg, oid, post, original, payload, preview, reader, *, icons=(
     media = InputMediaPhoto(media=BufferedInputFile(blob, filename="album.jpg"), caption=text)
     await msg.edit_media(media=media, reply_markup=mark)
 
+
 def publication_buttons(mark,oid,payload,icons,scheduled):
     """Render only the current revision. Callback payloads contain no Telegram data."""
     rev=payload.get("edit_rev",0)
@@ -123,15 +126,13 @@ def publication_buttons(mark,oid,payload,icons,scheduled):
                 b.callback_data="queue"+b.callback_data
             if archive and op=="no":
                 b.text="Не публиковать"
-    def caption(v):
-        return v if not v.startswith("custom:") else f"№ {icons.index(v)+1}" if v in icons else "Недоступна"
     if icons:
         from .reactions import token
-        title=" ".join(caption(v) for v in selected) or "Без реакции"
+        title=" ".join(reaction_caption(v, icons) for v in selected) or "Без реакции"
         mark.inline_keyboard.append([button("Реакции · "+title,"palette",oid,rev)])
         if payload.get("palette"):
             for i in range(0,len(icons),5):
-                mark.inline_keyboard.append([button(("✓ " if v in selected else "")+caption(v),
+                mark.inline_keyboard.append([button(("✓ " if v in selected else "")+reaction_caption(v, icons),
                     token(v),oid,rev) for v in icons[i:i+5]])
             mark.inline_keyboard.append([button("Без реакции","clear",oid,rev),button("Готово","palette",oid,rev)])
     if scheduled and "draft" not in payload:
@@ -139,10 +140,21 @@ def publication_buttons(mark,oid,payload,icons,scheduled):
     return mark
 
 
-def queued_buttons(oid,when):
+def queue_label(card):
     from datetime import datetime
 
     from .store import MOSCOW
-    label=datetime.fromtimestamp(when,MOSCOW).strftime("%d.%m %H:%M МСК") if when else "Пауза"
-    return InlineKeyboardMarkup(inline_keyboard=[[button("В очереди · "+label,"status",oid,0)],
-                                  [button("Отменить публикацию","unsend",oid,0)]])
+
+    when = card["when"]
+    label = datetime.fromtimestamp(when, MOSCOW).strftime("%d.%m %H:%M МСК") if when else "Пауза"
+    selected = " ".join(card["icons"]) or "Без реакции"
+    if not card["enabled"] and card["icons"]:
+        selected += " (выкл.)"
+    return f"{selected} · {label}"
+
+
+def queued_buttons(oid, label):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [button("В очереди · " + label, "status", oid, 0)],
+        [button("Отменить публикацию", "unsend", oid, 0)],
+    ])
