@@ -27,9 +27,17 @@ from telethon import TelegramClient, functions, utils
 from telethon.errors import AuthKeyError, FloodWaitError, RPCError, UnauthorizedError
 
 from app import card_actions, dedup, publishing, reactions
-from app.album import display, keyboard, publication_buttons, queue_label, queued_buttons
+from app.album import (
+    display,
+    keyboard,
+    publication_buttons,
+    queue_label,
+    queue_status,
+    queued_buttons,
+)
 from app.models.config_models import CleanerConfig
 from app.models.domain import TextEntity
+from app.outbound import Outbound
 from app.services.text_cleaner import TextCleaner
 from app.store import Conflict, dump, history_start, upload_limit
 from app.utils.entities import domain_entities_to_aiogram, utf16_len
@@ -839,14 +847,20 @@ class Publisher:
         self.refill_requested = asyncio.Event()
         self.send_requested = asyncio.Event()
         self.card_retry = {}
-        self.card_retry_until = 0
+        self.pace = Outbound()
+        self.redraws = {}
+        remaining = s.get("telegram_retry_until", 0) - time.time()
+        if remaining > 0:
+            self.pace.throttle(remaining)
 
     def queue_card(self, oid, control):
         card = publishing.queue_cards(self.s, oid).get(oid)
         return card if card and card["control"] == control else None
 
     async def update_card(self, oid, card, msg=None):
-        if time.monotonic() < self.card_retry_until:
+        if not await self.pace.acquire(Outbound.CARD if msg else Outbound.REPAIR):
+            return
+        if self.queue_card(oid, card["control"]) != card:
             return
         if card.get("duplicate"):
             overlap = card["duplicate"] == "overlap"
@@ -864,7 +878,7 @@ class Publisher:
             elif getattr(msg, "reply_markup", None) != mark:
                 await msg.edit_reply_markup(reply_markup=mark)
         except TelegramRetryAfter as exc:
-            self.card_retry_until = time.monotonic() + exc.retry_after + 1
+            self.record_error(exc)
             return
         except TelegramBadRequest as exc:
             if "message is not modified" not in str(exc).lower():
@@ -879,7 +893,7 @@ class Publisher:
         """Repair one missing or outdated keyboard between callback polls."""
         if self.route != self.s.route or not self.cfg.get("delivery_enabled"):
             return False
-        if time.monotonic() < self.card_retry_until:
+        if self.cooldown():
             return False
         cards = publishing.queue_cards(self.s)
         known = self.s.get("queue_cards", {})
@@ -888,7 +902,9 @@ class Publisher:
                 self.s.put("queue_cards", {k: v for k, v in known.items() if k in cards})
         now = time.monotonic()
         self.card_retry = {k: t for k, t in self.card_retry.items() if k in cards and t > now}
-        for oid, card in cards.items():
+        # Fresh approvals outrank the one-time migration of timestamped keyboards.
+        for oid in sorted(cards, key=lambda key: key in known):
+            card = cards[oid]
             if known.get(oid) == card or oid in self.card_retry:
                 continue
             try:
@@ -906,21 +922,106 @@ class Publisher:
         return False
 
     async def show_queue(self, q, oid, card, *, repeat):
-        label = queue_label(card)
-        text = ("Уже в очереди · " if repeat else "В очереди · ") + label
-        if repeat and card["when"]:
-            plan = publishing.due(self.s)
-            if oid in plan:
-                text += f" · Позиция {list(plan).index(oid) + 1}"
+        text = ("Уже в очереди · " if repeat else "В очереди · ")
+        text += queue_status(card, oid, publishing.due(self.s))
+        known = self.s.get("queue_cards", {}).get(oid)
+        if self.cooldown() and known != card:
+            text += " · Кнопки обновятся позже"
         await q.answer(text)
-        current = self.queue_card(oid, q.message.message_id)
-        if current:
-            await self.update_card(oid, current, q.message)
+        if known != card and self.queue_card(oid, q.message.message_id) == card:
+            await self.update_card(oid, card, q.message)
+
+    def cooldown(self):
+        return max(0, self.pace.retry_until - time.monotonic())
+
+    def defer_render(self, oid, control, payload, render):
+        """Only collapse redraws. Every tap already passed compose() and was saved."""
+        token = object()
+        self.redraws[oid] = token
+
+        async def later():
+            try:
+                await asyncio.sleep(.25)
+                if self.redraws.get(oid) is not token or self.cooldown():
+                    return
+                if not await self.pace.acquire(Outbound.CARD, valid=lambda: self.redraws.get(oid) is token):
+                    return
+                async with self.card_lock(control):
+                    if self.redraws.get(oid) is not token or self.cooldown():
+                        return
+                    _, _, current = self.s.pending_offer(oid, control)
+                    if (card_actions.stamp(current) != card_actions.stamp(payload)
+                            or current.get("needs_caption")):
+                        return
+                    await render(reserved=True)
+            except Conflict:
+                pass  # The offer was resolved, invalidated or replaced.
+            except (TelegramAPIError, OSError, ValueError) as exc:
+                self.record_error(exc)
+            finally:
+                if self.redraws.get(oid) is token:
+                    self.redraws.pop(oid, None)
+
+        task = asyncio.create_task(later())
+        self.inflight.add(task)
+        task.add_done_callback(self.inflight.discard)
+
+    async def clear_buttons(self, oid, msg=None):
+        row = self.s.db.execute("""SELECT control,payload FROM offers
+            WHERE id=? AND state IN ('cancelled','rejected','approved','publishing','sent')
+            AND json_extract(payload,'$.clear_buttons')=1""", (oid,)).fetchone()
+        if (not row or self.route != self.s.route or not self.cfg.get("delivery_enabled")
+                or self.s.get("mode", "closed") == "closed" or not row["control"]
+                or (msg and msg.message_id != row["control"]) or self.queue_card(oid, row["control"])):
+            return False
+        payload = json.loads(row["payload"])
+        if payload.get("route") != self.route or payload.get("epoch") != self.s.get("epoch", 0):
+            return False
+        if not await self.pace.acquire(Outbound.CARD if msg else Outbound.REPAIR):
+            return False
+        try:
+            if msg:
+                await msg.edit_reply_markup(reply_markup=None)
+            else:
+                await self.bot.edit_message_reply_markup(
+                    chat_id=self.cfg["review"], message_id=row["control"], reply_markup=None
+                )
+        except TelegramBadRequest as exc:
+            if "message is not modified" not in str(exc).lower():
+                raise
+        self.acknowledge_clear(oid)
+        return True
+
+    def acknowledge_clear(self, oid):
+        with self.s.db:
+            self.s.db.execute("UPDATE offers SET payload=json_remove(payload,'$.clear_buttons') WHERE id=?", (oid,))
+
+    async def repair_cleared(self):
+        for oid, control in self.s.db.execute("""SELECT id,control FROM offers
+                WHERE state IN ('cancelled','rejected','approved','publishing','sent')
+                AND json_extract(payload,'$.clear_buttons')=1 AND control IS NOT NULL
+                AND json_extract(payload,'$.epoch')=? AND json_extract(payload,'$.route')=json(?)""",
+                (self.s.get("epoch", 0), dump(self.route))).fetchall():
+            if self.pending_retry.get(oid, 0) > time.monotonic():
+                continue
+            lock = self.card_lock(control)
+            if not lock.locked():
+                async with lock:
+                    try:
+                        if await self.clear_buttons(oid):
+                            return True
+                    except (TelegramAPIError, OSError, ValueError) as exc:
+                        self.record_error(exc)
+                        self.pending_retry[oid] = time.monotonic() + 60
+        return False
 
     def record_error(self, exc):
         self.s.last_button_error = {"at": int(time.time()), "type": type(exc).__name__}
         if isinstance(exc, TelegramRetryAfter):
-            self.card_retry_until = max(self.card_retry_until, time.monotonic() + exc.retry_after + 1)
+            self.pace.throttle(exc.retry_after)
+            self.s.last_button_error.update(seconds=exc.retry_after, method=type(exc.method).__name__)
+            with self.s.db:
+                self.s.put("telegram_retry_until", time.time() + self.cooldown())
         with self.s.db:
             self.s.put("callback_error", type(exc).__name__)
 
@@ -932,7 +1033,7 @@ class Publisher:
 
     async def repair_pending(self):
         if (self.s.get("mode", "closed") == "closed" or self.route != self.s.route
-                or not self.cfg.get("delivery_enabled") or time.monotonic() < self.card_retry_until):
+                or not self.cfg.get("delivery_enabled") or self.cooldown()):
             return False
         for oid, control, raw in self.s.db.execute("""SELECT id,control,payload FROM offers
             WHERE state='pending' AND control IS NOT NULL AND error IS NULL
@@ -940,7 +1041,7 @@ class Publisher:
             AND (json_extract(payload,'$.edit_rev') IS NOT NULL
                  OR json_extract(payload,'$.palette') IS NOT NULL)""").fetchall():
             payload = json.loads(raw)
-            if (payload.get("ui_ack") == card_actions.stamp(payload)
+            if (oid in self.redraws or payload.get("ui_ack") == card_actions.stamp(payload)
                     or self.pending_retry.get(oid, 0) > time.monotonic()):
                 continue
             lock = self.card_lock(control)
@@ -949,6 +1050,8 @@ class Publisher:
             async with lock:
                 try:
                     post, original, payload = self.s.pending_offer(oid, control)
+                    if not await self.pace.acquire(Outbound.REPAIR):
+                        return False
                     mark = card_actions.controls(oid, post, original, payload,
                                                  reactions.catalog_ids(self.s),
                                                  publishing.config(self.s)["scheduled"])
@@ -965,14 +1068,16 @@ class Publisher:
                     continue
                 except (TelegramAPIError, OSError, ValueError) as exc:
                     self.record_error(exc)
-                    self.pending_retry[oid] = time.monotonic() + 30
+                    self.pending_retry[oid] = time.monotonic() + (self.cooldown() or 30)
                 return True
         return False
 
     async def maintenance(self):
         while True:
-            repaired = await self.sync_queue_card() or await self.repair_pending()
-            await asyncio.sleep(1 if repaired else 4)
+            if (not self.pace.delay(Outbound.REPAIR) and not await self.repair_pending()
+                    and not await self.repair_cleared()):
+                await self.sync_queue_card()
+            await asyncio.sleep(1)
 
     def card_lock(self, control):
         return self.locks.setdefault(control, asyncio.Lock())
@@ -1011,7 +1116,7 @@ class Publisher:
                     publishing.cancel(self.s,oid,msg.message_id)
                 committed()
                 await q.answer("Публикация отменена")
-                await msg.edit_reply_markup(reply_markup=None)
+                await self.clear_buttons(oid, msg)
                 return
             card = self.queue_card(oid, msg.message_id)
             if card and card.get("duplicate") == "overlap" and action == "edit":
@@ -1026,16 +1131,24 @@ class Publisher:
                 committed()
                 await self.show_queue(q, oid, card, repeat=True)
                 return
+            if self.s.db.execute("""SELECT 1 FROM offers WHERE id=? AND control=? AND state='approved'
+                    AND json_extract(payload,'$.epoch')=? AND json_extract(payload,'$.route')=json(?)
+                    AND json_extract(payload,'$.clear_buttons')=1""",
+                    (oid, msg.message_id, self.s.get("epoch", 0), dump(self.route))).fetchone() and self.s.get("mode") != "closed":
+                committed()
+                await q.answer("Уже в очереди на публикацию")
+                return
             if action == "status":
                 committed()
                 await q.answer("Проверьте статус в панели")
                 return
-            if (time.monotonic() < self.card_retry_until
-                    and action not in ("yes", "queueyes", "publish", "queuepublish", "now", "no")):
-                committed()
-                seconds = int(self.card_retry_until - time.monotonic()) + 1
-                await q.answer(f"Telegram ограничил обновления. Повторите через {seconds} с.")
-                return
+            if self.cooldown() and action not in ("yes", "queueyes", "publish", "queuepublish", "now", "no"):
+                _, _, pending = self.s.pending_offer(oid, msg.message_id)
+                if ("draft" in pending or pending.get("needs_caption") or
+                        not (action.startswith("rx") or action in ("clear", "palette", "openrx", "donerx"))):
+                    committed()
+                    await q.answer(f"Telegram ограничил обновления. Повторите через {int(self.cooldown()) + 1} с.")
+                    return
             if action in ("queueyes","queuepublish") and not publishing.config(self.s)["scheduled"]:
                 post,original,payload=self.s.pending_offer(oid,msg.message_id)
                 view=post,original,payload,"Расписание отключено. Проверьте действие."
@@ -1046,6 +1159,7 @@ class Publisher:
             committed()
             await q.answer(str(exc), show_alert=True)
             return
+        self.redraws.pop(oid, None)
         if not view:
             self.refill_requested.set()
         committed()  # Telegram rendering may still be in flight.
@@ -1054,14 +1168,17 @@ class Publisher:
             icons = reactions.catalog_ids(self.s)
             timed = publishing.config(self.s)["scheduled"]
 
-            async def render():
+            async def render(reserved=False):
                 if len(post["items"]) > 1 and (
                     payload.get("needs_caption") or action in ("edit", "cancel") or action.startswith("pick")
                     or ("draft" in payload and (notice or not getattr(msg, "photo", None)))
                 ):
-                    await display(msg, oid, post, original, payload, self.s.flow.preview, self.reader,
-                                  icons=icons, scheduled=timed)
+                    if not await display(msg, oid, post, original, payload, self.s.flow.preview, self.reader,
+                                         permit=lambda: self.pace.acquire(Outbound.CARD), icons=icons, scheduled=timed):
+                        return
                 else:
+                    if not reserved and not await self.pace.acquire(Outbound.CARD):
+                        return
                     mark = card_actions.controls(oid, post, original, payload, icons, timed)
                     try:
                         await msg.edit_reply_markup(reply_markup=mark)
@@ -1069,6 +1186,16 @@ class Publisher:
                         if "message is not modified" not in str(exc).lower():
                             raise
                 self.acknowledge(oid, payload)
+
+            if self.cooldown():
+                detail = "Кнопки обновятся после паузы Telegram."
+                await q.answer((notice or "Выбор сохранён.") + " " + detail)
+                return
+            if (accepted is not None and (action.startswith("rx") or action == "clear")
+                    and not payload.get("needs_caption") and "draft" not in payload):
+                self.defer_render(oid, msg.message_id, payload, render)
+                await q.answer(notice or None)
+                return
 
             async def answer_query():
                 # aiogram returns an unhashable TelegramMethod. gather indexes its inputs.
@@ -1088,11 +1215,14 @@ class Publisher:
                 return
         await q.answer("Отклонено" if action == "no" else "В очереди")
         if action == "publish":
+            if not await self.pace.acquire(Outbound.CARD):
+                return
             row = self.s.db.execute("SELECT items FROM offers WHERE id=?", (oid,)).fetchone()
             positions = ", ".join(str(i["pos"]) for i in json.loads(row[0]))
             await msg.edit_caption(caption=f"В очереди на публикацию · № {positions}", reply_markup=None)
+            self.acknowledge_clear(oid)
         else:
-            await msg.edit_reply_markup(reply_markup=None)
+            await self.clear_buttons(oid, msg)
 
     async def dispatch(self, updates):
         """Fetch again after durable decisions, without waiting for unrelated redraws."""
@@ -1177,7 +1307,10 @@ class Publisher:
                 caption=text, entities=[e.model_dump(exclude_none=True) for e in ent or []]
             )
             with self.s.db:
-                self.s.db.execute("UPDATE offers SET payload=? WHERE id=?", (dump(payload), oid))
+                self.s.db.execute(
+                    """UPDATE offers SET payload=json_set(payload,'$.caption',?,'$.entities',json(?))
+                       WHERE id=?""", (text, dump(payload["entities"]), oid)
+                )
         text = payload["caption"]
         ent = payload["entities"]
         if utf16_len(text) > 4096:
@@ -1199,9 +1332,13 @@ class Publisher:
                         payload.setdefault("file_ids", {})[item["key"]] = media.file_id
             log[step] = [m.message_id for m in msgs]
             with self.s.db:
-                self.s.db.execute(
-                    "UPDATE offers SET log=?,payload=? WHERE id=?", (dump(log), dump(payload), oid)
-                )
+                # The callback can acknowledge a button edit while the publication is in flight.
+                if final:
+                    self.s.db.execute("UPDATE offers SET log=? WHERE id=?", (dump(log), oid))
+                else:
+                    self.s.db.execute(
+                        "UPDATE offers SET log=?,payload=? WHERE id=?", (dump(log), dump(payload), oid)
+                    )
 
         ids = payload.get("file_ids", {}) if final else {}
         for item in items:
@@ -1243,8 +1380,12 @@ class Publisher:
             ):
                 raise ValueError("Paused")
 
-        for i, group in enumerate(parts):
+        async def permit():
+            await self.pace.acquire(Outbound.PUBLICATION if final else Outbound.REFILL)
             check_active()
+
+        for i, group in enumerate(parts):
+            await permit()
 
             def media(x):
                 if x["key"] in ids:
@@ -1281,12 +1422,12 @@ class Publisher:
         ):
             raise ValueError("Missing Telegram media receipt")
         if overflow and not final and album:
-            check_active()
+            await permit()
             caption = await self.bot.send_message(chat, text, entities=ent)
             archive("sendingcaption", [caption])
             overflow = False
         if overflow or (not final and not single):
-            check_active()
+            await permit()
             last = await self.bot.send_message(
                 chat,
                 text if overflow else f"{heading}Вложений · {len(items)}",
@@ -1381,6 +1522,14 @@ class Publisher:
                     await asyncio.sleep(1)
                     continue
                 self.send_requested.clear()
+                # Do not claim a refill early when a scheduled slot is about to open.
+                due = min(publishing.due(self.s).values(), default=None)
+                if self.cooldown() or ((due is None or due > time.time()) and (
+                    self.pace.delay(Outbound.REFILL) or self.redraws
+                    or (due is not None and due - time.time() < 5)
+                )):
+                    await asyncio.sleep(.25)
+                    continue
                 row = self.s.claim()
                 if not row:
                     try:
@@ -1391,6 +1540,8 @@ class Publisher:
                 try:
                     await self.send(row)
                 except Exception as e:  # noqa: BLE001 - never replay an ambiguous external write
+                    if isinstance(e, TelegramRetryAfter):
+                        self.record_error(e)
                     retry = isinstance(e, TelegramRetryAfter) and not any(
                         x.startswith(row["state"])
                         for x in json.loads(

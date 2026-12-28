@@ -59,7 +59,8 @@ async def test_restore_after_interrupted_edit(tmp_path, monkeypatch, stale):
     text = q.answer.await_args.args[0]
     assert "Уже в очереди" in text and "28.12 19:12" in text and "МСК" in text
     mark = q.message.edit_reply_markup.await_args.kwargs["reply_markup"].inline_keyboard
-    assert "😍" in mark[0][0].text and "19:12" in mark[0][0].text
+    assert "😍" in mark[0][0].text and "19:12" not in mark[0][0].text
+    assert "Позиция 1 из 1" in text
     assert [b.callback_data for row in mark for b in row] == [f"status:{oid}", f"unsend:{oid}"]
     assert snapshot(pub.s) == before
     assert not pub.s.claim()
@@ -83,7 +84,7 @@ async def test_status_checks_binding_and_terminal_states(tmp_path, monkeypatch):
     q.message.edit_reply_markup.assert_not_awaited()
 
 
-async def test_existing_cards_resync_on_schedule_change(tmp_path, monkeypatch):
+async def test_existing_cards_stay_static_on_schedule_change(tmp_path, monkeypatch):
     pub, q, oid = ready(tmp_path, monkeypatch)
     s = pub.s
     s.compose(oid, 11, reactions.token("🔥"), "2")
@@ -100,13 +101,22 @@ async def test_existing_cards_resync_on_schedule_change(tmp_path, monkeypatch):
     with s.db:
         publishing.schedule(s, dict(publishing.config(s), pause=True))
     await pub.sync_queue_card()
-    assert "Пауза" in edit.await_args.kwargs["reply_markup"].inline_keyboard[0][0].text
+    assert edit.await_count == 1
+    q.data = f"status:{oid}"
+    await pub.callback(q)
+    assert "Пауза" in q.answer.await_args.args[0]
+    q.message.edit_reply_markup.assert_not_awaited()
     with s.db:
         publishing.schedule(s, dict(publishing.config(s), pause=False))
+    await pub.sync_queue_card()
+    assert edit.await_count == 1
+    with s.db:
+        s.put("queue_cards", {})
+    pub.pace = type(pub.pace)()
     edit.side_effect = TelegramBadRequest(method=None, message="message is not modified")
     await pub.sync_queue_card()
     await pub.sync_queue_card()
-    assert edit.await_count == 3
+    assert edit.await_count == 2
     q.data = f"unsend:{oid}"
     await pub.callback(q)
     assert not publishing.due(s)
@@ -146,7 +156,7 @@ async def test_retry_after_applies_to_callback_and_background(tmp_path, monkeypa
     assert list(publishing.due(pub.s)) == [oid]
     pub.bot.edit_message_reply_markup.assert_not_awaited()
     assert not publishing.queue(pub.s)[0]["card_synced"]
-    pub.card_retry_until = 0
+    pub.pace = type(pub.pace)()
     await pub.sync_queue_card()
     assert publishing.queue(pub.s)[0]["card_synced"]
 
@@ -164,6 +174,7 @@ async def test_catalog_renumbering_and_schedule_hold(tmp_path, monkeypatch):
     with s.db:
         s.put("reaction_icons", [{"id": "custom:42"}])
     assert not publishing.queue(s)[0]["card_synced"]
+    pub.pace = type(pub.pace)()
     await pub.sync_queue_card()
     edit = pub.bot.edit_message_reply_markup
     assert "№ 1" in edit.await_args.kwargs["reply_markup"].inline_keyboard[0][0].text

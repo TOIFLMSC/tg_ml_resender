@@ -91,14 +91,16 @@ def sheet(items, preview, thumbs):
     return result.getvalue()
 
 
-async def display(msg, oid, post, original, payload, preview, reader, *, icons=(), scheduled=False):
+async def display(msg, oid, post, original, payload, preview, reader, *, permit, icons=(), scheduled=False):
     text, mark = picker(oid, post, original, payload)
     publication_buttons(mark,oid,payload,icons,scheduled)
     if payload.get("origin")=="archive":
         text=text.replace("Модель выбрала","Выбрано").replace("Выбор модели","Ваш выбор")
     if msg.photo:
+        if not await permit():
+            return False
         await msg.edit_caption(caption=text, reply_markup=mark)
-        return
+        return True
     missing = [
         i["pos"]
         for i in post["items"]
@@ -109,7 +111,10 @@ async def display(msg, oid, post, original, payload, preview, reader, *, icons=(
         thumbs = await reader.album_thumbs(post, missing)
     blob = await asyncio.to_thread(sheet, post["items"], preview, thumbs)
     media = InputMediaPhoto(media=BufferedInputFile(blob, filename="album.jpg"), caption=text)
+    if not await permit():
+        return False
     await msg.edit_media(media=media, reply_markup=mark)
+    return True
 
 
 def publication_buttons(mark,oid,payload,icons,scheduled):
@@ -141,16 +146,22 @@ def publication_buttons(mark,oid,payload,icons,scheduled):
 
 
 def queue_label(card):
+    selected = " ".join(card["icons"]) or "Без реакции"
+    if not card["enabled"] and card["icons"]:
+        selected += " (выкл.)"
+    return selected
+
+
+def queue_status(card, oid, plan):
     from datetime import datetime
 
     from .store import MOSCOW
 
-    when = card["when"]
-    label = datetime.fromtimestamp(when, MOSCOW).strftime("%d.%m %H:%M МСК") if when else "Пауза"
-    selected = " ".join(card["icons"]) or "Без реакции"
-    if not card["enabled"] and card["icons"]:
-        selected += " (выкл.)"
-    return f"{selected} · {label}"
+    when = plan.get(oid)
+    if not when:
+        return queue_label(card) + " · Пауза"
+    label = datetime.fromtimestamp(when, MOSCOW).strftime("%d.%m %H:%M МСК")
+    return f"{queue_label(card)} · {label} · Позиция {list(plan).index(oid) + 1} из {len(plan)}"
 
 
 def queued_buttons(oid, label):

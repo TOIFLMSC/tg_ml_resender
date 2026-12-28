@@ -694,6 +694,8 @@ class Store:
                 card_actions.reset_choices(payload)
                 self.db.execute("UPDATE offers SET payload=? WHERE id=?", (dump(payload), oid))
                 return post, original, payload, ""
+            if vote == -1 or payload.get("immediate") or not publishing.config(self)["scheduled"]:
+                payload["clear_buttons"] = True
             if vote == 1 and any(k in self.photos.links for k in chosen):
                 from .dedup import conflicts
                 if oid in conflicts(self, override=(oid, chosen)):

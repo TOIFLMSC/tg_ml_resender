@@ -14,6 +14,7 @@ from .test_composition import find, offer, press
 
 async def prepared(tmp_path):
     pub, q = await offer(tmp_path)
+    pub.pace.at -= 5  # The reviewer opens an already delivered card.
     s = pub.s
     with s.db:
         s.put("reaction_icons", [{"id": "❤"}, {"id": "🔥"}])
@@ -87,6 +88,8 @@ async def test_failed_answer_and_repair_after_lost_edit(tmp_path):
     q.message.edit_reply_markup.side_effect = OSError()
     with pytest.raises(OSError):
         await pub.callback(q)
+    assert not await pub.repair_pending()
+    pub.pace.at -= 5  # Background repairs wait for the burst to refill.
     assert await pub.repair_pending()
     assert not await pub.repair_pending()
     msg = pub.bot.edit_message_reply_markup.await_args.kwargs
@@ -217,7 +220,7 @@ async def test_pending_retry_after_defers_new_edits(tmp_path):
     await asyncio.gather(*list(pub.inflight))
     assert edit.await_count == 1
     assert not await pub.repair_pending()
-    pub.card_retry_until = 0
+    pub.pace = type(pub.pace)()
     assert await pub.repair_pending()
     assert publishing.queue(pub.s)[0]["controls"]["synced"]
     assert pub.s.pending_offer(oid, 7)[2]["palette"]

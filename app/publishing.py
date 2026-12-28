@@ -360,6 +360,7 @@ def status(s, coverage=False):
         "pace": s.get("pace") if config(s)["adaptive"] else None,
         "counts": counts,
         "buttons": {"last_poll": getattr(s, "last_bot_poll", None),
+                    "retry_seconds": max(0, math.ceil(s.get("telegram_retry_until", 0) - time.time())),
                     "error": getattr(s, "last_button_error", None)},
         "photo_index": {"indexed": len(s.photos.known), "pairs": sum(map(len, s.photos.links.values())) // 2,
                         "missing": sum(len(todo) for _, todo in dedup.missing(s)) if coverage else None,
@@ -405,7 +406,7 @@ def label(s, post, items, choice):
 
 def cancel(s, oid, control=None):
     changed = s.db.execute(
-        """UPDATE offers SET state='cancelled',updated=? WHERE id=?
+        """UPDATE offers SET state='cancelled',updated=?,payload=json_set(payload,'$.clear_buttons',1) WHERE id=?
         AND state='approved' AND (? IS NULL OR control=?)""",
         (int(time.time()), oid, control, control),
     )
@@ -464,11 +465,6 @@ def queue_cards(s, oid=None):
             "icons": [reaction_caption(v, icons) for v in payload.get("choice", {}).get("icons", [])],
             "enabled": c["reactions"],
         }
-    if cards:
-        plan = due(s)
-        for key, card in cards.items():
-            if not card.get("duplicate"):
-                card["when"] = plan.get(key)
     return cards
 
 
