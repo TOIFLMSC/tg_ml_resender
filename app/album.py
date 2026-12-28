@@ -89,8 +89,11 @@ def sheet(items, preview, thumbs):
     return result.getvalue()
 
 
-async def display(msg, oid, post, original, payload, preview, reader):
+async def display(msg, oid, post, original, payload, preview, reader, *, icons=(), scheduled=False):
     text, mark = picker(oid, post, original, payload)
+    publication_buttons(mark,oid,payload,icons,scheduled)
+    if payload.get("origin")=="archive":
+        text=text.replace("Модель выбрала","Выбрано").replace("Выбор модели","Ваш выбор")
     if msg.photo:
         await msg.edit_caption(caption=text, reply_markup=mark)
         return
@@ -105,3 +108,41 @@ async def display(msg, oid, post, original, payload, preview, reader):
     blob = await asyncio.to_thread(sheet, post["items"], preview, thumbs)
     media = InputMediaPhoto(media=BufferedInputFile(blob, filename="album.jpg"), caption=text)
     await msg.edit_media(media=media, reply_markup=mark)
+
+def publication_buttons(mark,oid,payload,icons,scheduled):
+    """Render only the current revision. Callback payloads contain no Telegram data."""
+    rev=payload.get("edit_rev",0)
+    choice=payload.get("choice",{})
+    selected=choice.get("icons",[])
+    archive=payload.get("origin")=="archive"
+    for row in mark.inline_keyboard:
+        for b in row:
+            op=(b.callback_data or "").split(":")[0]
+            if scheduled and op in ("yes","publish"):
+                b.text="👍 В очередь"
+                b.callback_data="queue"+b.callback_data
+            if archive and op=="no":
+                b.text="Не публиковать"
+    def caption(v):
+        return v if not v.startswith("custom:") else f"№ {icons.index(v)+1}" if v in icons else "Недоступна"
+    if icons:
+        from .reactions import token
+        title=" ".join(caption(v) for v in selected) or "Без реакции"
+        mark.inline_keyboard.append([button("Реакции · "+title,"palette",oid,rev)])
+        if payload.get("palette"):
+            for i in range(0,len(icons),5):
+                mark.inline_keyboard.append([button(("✓ " if v in selected else "")+caption(v),
+                    token(v),oid,rev) for v in icons[i:i+5]])
+            mark.inline_keyboard.append([button("Без реакции","clear",oid,rev),button("Готово","palette",oid,rev)])
+    if scheduled and "draft" not in payload:
+        mark.inline_keyboard.append([button("Опубликовать сейчас","now",oid,rev)])
+    return mark
+
+
+def queued_buttons(oid,when):
+    from datetime import datetime
+
+    from .store import MOSCOW
+    label=datetime.fromtimestamp(when,MOSCOW).strftime("%d.%m %H:%M МСК") if when else "Пауза"
+    return InlineKeyboardMarkup(inline_keyboard=[[button("В очереди · "+label,"status",oid,0)],
+                                  [button("Отменить публикацию","unsend",oid,0)]])

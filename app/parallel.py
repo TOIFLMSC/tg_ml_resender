@@ -7,7 +7,7 @@ from . import clips
 
 
 def enabled(store):
-    return store.get("parallel", False) and store.get("mode", "closed") == "closed"
+    return store.get("parallel", False) and store.get("mode", "closed") != "auto"
 
 
 def targets(store):

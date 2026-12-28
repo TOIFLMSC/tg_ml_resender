@@ -1409,31 +1409,152 @@ function metrics(){
  $('resultScope').onchange=draw
  draw()
 }
-function invalidate(){tag='';$('release').disabled=true;$('count').textContent='';$('preview').replaceChildren();$('thr').textContent=$('threshold').value}
-$('threshold').oninput=invalidate
-const params=()=>({threshold:+$('threshold').value})
-action('previewBtn',async()=>{
- invalidate();clearMedia();let opts=params();const b=await request('preview',opts)
- if(JSON.stringify(opts)!==JSON.stringify(params()))return
- $('count').textContent='Исходных постов · '+new Set(b.rows.map(r=>r.post)).size+' / Предложений · '+b.rows.length+' / Вложений · '+b.rows.reduce((n,r)=>n+r.items.length,0)
- for(const row of b.rows){
- let block=document.createElement('div');block.className='entry';block.textContent=(row.series?row.series+' · ':'')+'Позиции '+row.items.map(i=>i.pos).join(', ')
- let cards=document.createElement('div');cards.className='cards';block.append(cards);$('preview').append(block)
- for(const item of row.items)media(item,cards)
+let shelf=0,listRevision=0
+const shelves=[[],['queued','sending','pending'],['approved','publishing','cancelled','uncertain'],['sent']]
+const params=()=>({archive:true,limit:+$('batchSize').value})
+function invalidate(){
+ listRevision++;tag='';$('release').disabled=true;$('count').textContent='';$('preview').replaceChildren()
+}
+function shelfButton(parent,title,run){
+ const b=document.createElement('button');b.textContent=title
+ b.onclick=async()=>{b.disabled=true;try{await run()}catch(e){notice(e.message)}finally{b.disabled=false}}
+ parent.append(b);return b
+}
+function editIcons(block,row){
+ const p=state.publication
+ if(!p?.icons.length||!row.choice)return
+ let picked=[...row.choice.icons]
+ const controls=document.createElement('div');controls.className='iconChoices'
+ block.append(controls)
+ function render(){
+  const head=document.createElement('span')
+  head.textContent=({empty:'Без подсказки',manual:'Ваш выбор',model:'Прогноз модели'})[row.choice.origin]||'Реакции'
+  controls.replaceChildren(head)
+  for(const icon of p.icons){
+   const b=shelfButton(controls,'',()=>{
+    if(picked.includes(icon.id))picked=picked.filter(x=>x!==icon.id)
+    else if(p.maximum===1)picked=[icon.id]
+    else if(picked.length<p.maximum)picked.push(icon.id)
+    else throw Error('Сначала снимите одну из двух реакций')
+    render();controls.children[1+p.icons.indexOf(icon)].focus()
+   })
+   const img=new Image(30,30);img.alt=icon.id;img.src='data:image/png;base64,'+icon.image
+   b.append(img);b.setAttribute('aria-pressed',picked.includes(icon.id))
+  }
+  const save=async values=>{
+   const rev=listRevision
+   const choice=await request('choose-reaction',{ref:row.ref,rev:row.choice.rev,icons:values})
+   if(rev!==listRevision)return
+   row.choice=choice;picked=choice.icons;render();tag='';$('release').disabled=true
+   $('batchHint').textContent='Выбор сохранён. Обновите состав перед отправкой.'
+  }
+  shelfButton(controls,'Подтвердить',()=>save(picked))
+  shelfButton(controls,'Без реакции',()=>save([]))
  }
- tag=state.can_send&&state.mode!=='closed'&&b.rows.length?b.tag:''
+ render()
+}
+function paintList(rows){
+ let cursor=0
+ function next(){
+  for(const row of rows.slice(cursor,cursor+10)){
+   const block=document.createElement('div');block.className='entry'
+   block.textContent=(row.series?row.series+' · ':'')+'Позиции '+row.items.map(i=>i.pos).join(', ')
+   $('preview').append(block)
+   const cards=document.createElement('div');cards.className='cards';block.append(cards)
+   if(!shelf){
+    for(const item of row.items)media(item,cards)
+    editIcons(block,row)
+   }else{
+    const when=state.publication.plan[row.id]
+    cards.textContent=labels[row.state]+' · '+new Date(1000*(when||row.updated)).toLocaleString('ru',{timeZone:'Europe/Moscow'})+' МСК'+(row.reaction?' · Реакция '+row.reaction:'')
+    if(['approved','cancelled'].includes(row.state)&&(row.state==='approved'||row.origin==='archive')){
+     const cancel=row.state==='approved'
+     shelfButton(block,cancel?'Отменить публикацию':'Вернуть в архив',async()=>{
+      await request(cancel?'cancel-send':'restore-offer',{id:row.id});await showShelf(shelf)
+     })
+    }
+   }
+  }
+  cursor+=10
+  if(cursor<rows.length){
+   const more=shelfButton($('preview'),'Показать ещё',()=>{more.remove();next()})
+  }
+ }
+ next()
+}
+async function showShelf(index){
+ clearMedia();invalidate();shelf=index
+ Array.from($('shelves').children).forEach((b,i)=>b.setAttribute('aria-pressed',i===index))
+ $('batchCommit').hidden=$('archiveBar').hidden=index!==0
+ if(!index)return
+ const rev=listRevision
+ const p=await request('publication-queue',{})
+ if(rev!==listRevision)return
+ state.publication=p
+ const rows=p.rows.filter(r=>shelves[index].includes(r.state))
+ if(index===2)rows.sort((a,b)=>(p.plan[a.id]||Infinity)-(p.plan[b.id]||Infinity))
+ $('count').textContent=rows.length?'Постов · '+rows.length:'Здесь пока нет постов.'
+ paintList(rows)
+}
+Array.from($('shelves').children).forEach((b,i)=>b.onclick=()=>showShelf(i).catch(e=>notice(e.message)))
+$('batchSize').onchange=()=>{invalidate();clearMedia()}
+action('previewBtn',async()=>{
+ invalidate();clearMedia();const rev=listRevision,b=await request('preview',params())
+ if(listRevision!==rev)return
+ $('count').textContent='Исходных постов · '+new Set(b.rows.map(r=>r.post)).size+' / Предложений · '+b.rows.length+' / Вложений · '+b.rows.reduce((n,r)=>n+r.items.length,0)+(b.count?' / В архиве · '+b.count:'')
+ paintList(b.rows)
+ tag=state.can_send&&state.mode!=='closed'&&!state.publication?.config.pause&&b.rows.length?b.tag:''
  $('release').disabled=!tag
- if(!tag)$('status').textContent=b.rows.length?'Отправка закрыта. Проверьте настройки потока.':'Нет подходящих работ.'
+ $('batchHint').textContent=tag?'В основной канал попадут только подтверждённые посты.':b.rows.length?'Отправка закрыта. Проверьте настройки потока.':'Нет подходящих работ.'
 })
 action('release',async()=>{
  if(!tag||!confirm('Отправить отобранные посты в канал проверки?'))return
  const b=await request('release',{...params(),tag});invalidate();await load('В очереди на проверку · '+b.count)
 })
-const labels={queued:'В очереди',sending:'Отправляем на проверку',pending:'Ждёт решения',approved:'Одобрено',publishing:'Публикуем',sent:'Опубликовано',unsupported:'Превышен лимит отправки ботом',uncertain:'Проверить доставку вручную',revoked:'Снято с проверки',rejected:'Отклонено'}
+const labels={cancelled:'Отменено',queued:'В очереди',sending:'Отправляем на проверку',pending:'Ждёт решения',approved:'Одобрено',publishing:'Публикуем',sent:'Опубликовано',unsupported:'Превышен лимит отправки ботом',uncertain:'Проверить доставку вручную',revoked:'Снято с проверки',rejected:'Отклонено'}
 function modelOptions(selected){
  $('model').replaceChildren(new Option('Выберите версию',''),...state.versions.map(v=>new Option(v,v)))
  $('model').value=selected||''
 }
+function pubConfig(){
+ const c={}
+ for(const name of Object.keys(state.publication.config)){
+  const input=$('pub-'+name)
+  if(!input.value||!input.checkValidity())throw Error('Проверьте параметры расписания и реакций')
+  const [h,m]=input.value.split(':').map(Number)
+  c[name]=input.type==='checkbox'?input.checked:input.type==='time'?60*h+m:h
+ }
+ return c
+}
+function publication(){
+ const p=state.publication
+ if(!p)return
+ $('mode').onchange=()=>{$('versionLine').hidden=$('thresholdLine').hidden=$('mode').value!=='auto'}
+ $('mode').onchange()
+ $('quota').textContent='За сегодня · '+p.today+' из '+p.config.daily+' · МСК'
+ $('reactionModel').value=p.model
+ for(const [name,value] of Object.entries(p.config)){
+  const input=$('pub-'+name)
+  if(input.type==='checkbox')input.checked=value
+  else input.value=input.type==='time'?[Math.floor(value/60),value%60].map(n=>String(n).padStart(2,'0')).join(':'):value
+ }
+ $('publishFields').oninput=()=>{
+  try{
+   const c=pubConfig(),max=1+Math.floor((c.end-c.start)/c.interval)
+   $('timing').textContent=c.end<=c.start?'Конец окна должен быть позже начала':(max<c.daily?'Уменьшите лимит. ':'')+'В окне поместится до '+max+' постов'
+  }catch(e){$('timing').textContent=e.message}
+ }
+ $('publishFields').oninput()
+ const inv=p.inventory
+ $('historyInfo').textContent=inv.state==='done'?'Личных примеров · '+inv.matched+' / Пар · '+inv.pairs+' / Значков · '+p.icons.length+' / Пропущено · '+inv.skipped:
+ inv.state==='running'?'Проверено постов · '+(inv.checked||0)+' из '+(inv.total||'…'):
+ inv.state?'Сбор остановлен. Проверьте подключение Telegram.':'История ещё не собрана.'
+ $('reactionReport').innerHTML=Object.entries(p.report).filter(([n])=>n!=='version').map(([n,r])=>line(n,'Обучение · '+r.train,r.n?'Полное совпадение · '+r.exact+'% / Первая · '+r.top1+'% / Примеров · '+r.n:'Мало данных')).join('')
+}
+action('collectReactions',async()=>{
+ await request('inventory-reactions',{})
+ await load('Начат сбор личных реакций')
+})
 function stream(){
  const starts=new Set(state.training.map(id=>state.training_dates[id]||state.default_day))
  const first=[...starts][0]
@@ -1442,14 +1563,14 @@ function stream(){
  $('worker').textContent=state.worker?'Последняя связь · '+new Date(state.worker*1000).toLocaleString('ru'):'Нет связи'
  $('mode').value=state.mode;$('only').checked=state.footer_only
  modelOptions(state.model)
- $('threshold').value=$('autoThreshold').value=state.threshold
+ publication();$('autoThreshold').value=state.threshold
  $('autoThreshold').oninput=()=>$('autoValue').textContent=$('autoThreshold').value;$('autoThreshold').oninput()
  $('connection').textContent=state.can_send?'Бот подключён к очереди':'Отправка отключена на сервере'
  $('offers').innerHTML=state.offers.map(o=>'<div class="line"><b>'+safe(labels[o.state])+'</b><span>'+new Date(o.updated*1000).toLocaleString('ru')+'</span><small>'+safe(o.error||o.id)+'</small></div>').join('')||'Предложения ещё не отправлялись.'
 }
 action('settings',async()=>{
  if($('mode').value!=='closed'&&!confirm('Разрешить выдачу в канал проверки с выбранными настройками?'))return
- await request('settings',{model:$('model').value,mode:$('mode').value,threshold:+$('autoThreshold').value,footer_only:$('only').checked})
+ await request('settings',{publication:pubConfig(),reaction_model:$('reactionModel').value,model:$('model').value,mode:$('mode').value,threshold:+$('autoThreshold').value,footer_only:$('only').checked})
  await load('Настройки сохранены')
 })
 const fmt=n=>Number(n).toLocaleString('ru')
@@ -1608,7 +1729,7 @@ function view(){
  document.querySelectorAll('.flowTabs a').forEach(a=>a.hash==='#'+name?a.setAttribute('aria-current','page'):a.removeAttribute('aria-current'))
  refreshFlow()
  if(name==='quality')resultProgress()
- clearMedia();invalidate();if(name==='round')round();notice('');$('status').textContent='';scrollTo(0,0)
+ clearMedia();invalidate();if(name==='batch')showShelf(0);if(name==='round')round();notice('');$('status').textContent='';scrollTo(0,0)
  if(name==='round')positionReview()
 }
 function positionReview(){

@@ -23,7 +23,8 @@ from aiogram.types import (
 from telethon import TelegramClient, functions, utils
 from telethon.errors import AuthKeyError, FloodWaitError, RPCError, UnauthorizedError
 
-from app.album import display, keyboard
+from app import publishing, reactions
+from app.album import display, keyboard, publication_buttons, queued_buttons
 from app.models.config_models import CleanerConfig
 from app.models.domain import TextEntity
 from app.services.text_cleaner import TextCleaner
@@ -535,6 +536,7 @@ class Reader:
                 "origin": [a.id for a in part],
                 "fingerprint": signature,
                 "media_id": getattr(web_document(m) or m.photo or m.document, "id", None),
+                "rgb": reactions.color(m),
                 "bytes": f.size or 0,
                 "mime": f.mime_type or "application/octet-stream",
             }
@@ -841,17 +843,45 @@ class Publisher:
         action, _, ref = (q.data or "").partition(":")
         oid, sep, rev = ref.partition(":")
         try:
-            view = self.s.compose(oid, msg.message_id, action, rev if sep else "0")
+            if action=="unsend":
+                with self.s.db:
+                    publishing.cancel(self.s,oid,msg.message_id)
+                await q.answer("Публикация отменена")
+                await msg.edit_reply_markup(reply_markup=None)
+                return
+            if action=="status":
+                plan=publishing.due(self.s)
+                if oid not in plan:
+                    await q.answer("Проверьте статус в панели")
+                else:
+                    await q.answer(f"Позиция {list(plan).index(oid)+1}")
+                    await msg.edit_reply_markup(reply_markup=queued_buttons(oid,plan[oid]))
+                return
+            if action in ("queueyes","queuepublish") and not publishing.config(self.s)["scheduled"]:
+                post,original,payload=self.s.pending_offer(oid,msg.message_id)
+                view=post,original,payload,"Расписание отключено. Проверьте действие."
+            else:
+                action=action.removeprefix("queue")
+                view = self.s.compose(oid, msg.message_id, action, rev if sep else "0")
         except Conflict as exc:
             await q.answer(str(exc), show_alert=True)
             return
         if view:
             post, original, payload, notice = view
             await q.answer(notice or None)
-            await display(msg, oid, post, original, payload, self.s.flow.preview, self.reader)
+            icons=reactions.catalog_ids(self.s)
+            timed=publishing.config(self.s)["scheduled"]
+            if len(post["items"])==1:
+                mark=keyboard(oid,False,payload.get("edit_rev",0))
+                await msg.edit_reply_markup(reply_markup=publication_buttons(mark,oid,payload,icons,timed))
+            else:
+                await display(msg, oid, post, original, payload, self.s.flow.preview, self.reader,
+                              icons=icons,scheduled=timed)
             return
         await q.answer("Отклонено" if action == "no" else "В очереди")
-        if action == "publish":
+        if action in ("yes","publish") and publishing.config(self.s)["scheduled"]:
+            await msg.edit_reply_markup(reply_markup=queued_buttons(oid,publishing.due(self.s).get(oid)))
+        elif action == "publish":
             row = self.s.db.execute("SELECT items FROM offers WHERE id=?", (oid,)).fetchone()
             positions = ", ".join(str(i["pos"]) for i in json.loads(row[0]))
             await msg.edit_caption(caption=f"В очереди на публикацию · № {positions}", reply_markup=None)
@@ -902,7 +932,13 @@ class Publisher:
         if payload.get("route") != self.route or not cfg.get("delivery_enabled"):
             raise ValueError("Route changed")
         if not self.reader or not await self.reader.verify(post):
-            self.s.invalidate(row["post"])
+            if not payload.get("origin"):
+                self.s.invalidate(row["post"])
+            else:
+                with self.s.db:
+                    self.s.db.execute("UPDATE offers SET state='unsupported',error='Original changed' WHERE id=?",(oid,))
+                self.s.flow.decision(row["post"])
+                return
             raise ValueError("Original changed")
         log = json.loads(row["log"])
         if "caption" not in payload:
@@ -920,7 +956,8 @@ class Publisher:
         album = len(payload.get("scope") or post["items"]) > 1
         series = payload.get("series")
         heading = f"{series} · " if series else ""
-        mark = None if final else keyboard(oid, album)
+        mark = None if final else publication_buttons(keyboard(oid,album),oid,payload,
+                    reactions.catalog_ids(self.s),publishing.config(self.s)["scheduled"])
 
         def archive(step, msgs, group=None):
             if group and not final and len(msgs) == len(group):
@@ -963,6 +1000,8 @@ class Publisher:
 
         def check_active():
             self.s.post(row["post"])
+            if publishing.config(self.s)["pause"]:
+                raise ValueError("Paused")
             if self.s.get("mode", "closed") == "closed" or payload["epoch"] != self.s.get(
                 "epoch", 0
             ):
@@ -1031,18 +1070,24 @@ class Publisher:
                 ),
             )
 
+            if final:
+                reactions.enqueue(self.s,oid,payload,log["publishing0"][0],cfg)
         self.s.flow.decision(row["post"])
         for item in items:
             if item.get("transfer") and item["key"] not in restored:
                 self.s.flow.drop(item["key"])
 
     async def run(self):
+        refill_at=0
         task = asyncio.create_task(self.poll())
         try:
             while True:
                 if not self.reader or not self.reader.ready:
                     await asyncio.sleep(1)
                     continue
+                if time.monotonic()>=refill_at:
+                    refill_at=time.monotonic()+15
+                    publishing.refill(self.s)
                 row = self.s.claim()
                 if not row:
                     await asyncio.sleep(1)

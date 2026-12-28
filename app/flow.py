@@ -191,7 +191,7 @@ class Flow:
 
     def round_room(self):
         """Reserve one place per pending post, including partially transferred albums."""
-        if self.s.get("mode", "closed") != "closed":
+        if self.s.get("mode", "closed") == "auto":
             return None
         room = self.limits["round_posts"] - self.s.reviewed()
         if parallel.enabled(self.s):

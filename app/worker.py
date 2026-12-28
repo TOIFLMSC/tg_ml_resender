@@ -670,6 +670,16 @@ def main():
                     return
                 time.sleep(1)
                 continue
+            if not fitting and not busy:
+                from . import reaction_ml
+                try:
+                    reaction_ml.cycle(rep,gate,pipeline.hub)
+                except CoolingDown:
+                    pass
+                except (Deferred, InterruptedError) as exc:
+                    delayed(exc)
+                except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+                    print("reaction",type(exc).__name__,flush=True)
             round_id = (rep.round, rep.epoch)
             ready = []
             for recipe in cfg["recipes"]:

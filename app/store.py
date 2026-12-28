@@ -228,6 +228,9 @@ class Store:
                 self.db.execute(
                     "UPDATE posts SET invalid=1 WHERE history=1 AND source=?", (source,)
                 )
+            if old or self.get("reaction_inventory"):
+                self.db.execute("""DELETE FROM settings WHERE key LIKE 'reaction_%'
+                       AND key NOT IN ('reaction_model') OR key LIKE 'choice:%' AND json_extract(value,'$.origin')='model'""")
             self.put("training", new)
             self.put("training_rev", expected + 1)
             self.put(
@@ -493,9 +496,10 @@ class Store:
         seen = self.reserved_keys()
         for row in self.db.execute(
             """SELECT p.id,scores,series FROM posts p JOIN predictions m ON m.post=p.id
-          LEFT JOIN offers o ON o.post=p.id WHERE p.history=0 AND p.invalid=0 AND o.id IS NULL AND m.version=?
+          WHERE p.history=0 AND p.invalid=0 AND m.version=? AND
+          (? OR NOT EXISTS (SELECT 1 FROM offers o WHERE o.post=p.id))
           ORDER BY p.stamp,p.id""",
-            (version,),
+            (version,auto),
         ):
             r = self.post(row[0])
             if r["source"] not in self.get("sources", {}):
@@ -614,6 +618,36 @@ class Store:
             draft = payload.get("draft")
             if rev != str(current):
                 return post, original, payload, "Состав уже изменился. Проверьте выбор."
+            from . import publishing, reactions
+            if action in ("palette","clear") or action.startswith("rx"):
+                icons=reactions.catalog_ids(self)
+                if action=="palette":
+                    payload["palette"]=not payload.get("palette")
+                else:
+                    values=list(payload.get("choice",{}).get("icons",[]))
+                    if action=="clear":
+                        values=[]
+                    else:
+                        icon=next((v for v in icons if reactions.token(v)==action),None)
+                        if icon is None:
+                            raise Conflict("Список реакций изменился")
+                        if icon in values:
+                            values.remove(icon)
+                        else:
+                            values.append(icon)
+                    reactions.allowed(self,values)
+                    payload["choice"]={"origin": "manual","icons": values,
+                        "prediction": payload.get("choice",{}).get("icons",[])}
+                payload["edit_rev"]=current+1
+                self.db.execute("UPDATE offers SET payload=? WHERE id=?",(dump(payload),oid))
+                return post,original,payload,""
+            if action in ("now","yes","publish"):
+                reactions.allowed(self,payload.get("choice",{}).get("icons",[]))
+            if action == "now" and draft is None:
+                if publishing.usage(self,int(time.time()))[0]>=publishing.config(self)["daily"]:
+                    raise Conflict("Дневной лимит исчерпан")
+                payload["immediate"]=True
+                action="yes"
             if action in ("yes", "no") and draft is None:
                 vote = 1 if action == "yes" else -1
                 feedback = {"vote": vote, "keys": original}
@@ -653,6 +687,12 @@ class Store:
                     payload["draft"] = [key for key in keys if key in selected]
                 else:
                     raise Conflict("Проверьте выбранные вложения")
+                if action == "cancel" and "before_edit" in payload:
+                    payload["choice"]=payload.pop("before_edit")
+                if action=="edit":
+                    payload["before_edit"]=payload.get("choice",{})
+                if action.startswith("pick"):
+                    payload["choice"]=publishing.choices(self,[x for x in items if x["key"] in payload["draft"]])
                 payload["edit_rev"] = current + 1
                 self.db.execute("UPDATE offers SET payload=? WHERE id=?", (dump(payload), oid))
                 return post, original, payload, ""
@@ -661,7 +701,12 @@ class Store:
                 (vote, "approved" if vote == 1 else "rejected", int(time.time()),
                  dump([x for x in items if x["key"] in chosen]), dump(payload), oid),
             )
-            self.event(post["id"], "telegram", feedback)
+            if vote==1:
+                publishing.label(self,post["id"],[i for i in items if i["key"] in chosen],payload.get("choice",{}))
+            if payload.get("origin")=="archive" and action!="publish":
+                self.event(post["id"],"publication",{"vote":vote,"offer":oid})
+            else:
+                self.event(post["id"], "telegram", feedback)
             return None
 
     def vote(self, oid, control, positive):
@@ -671,16 +716,5 @@ class Store:
             return False
 
     def claim(self):
-        with self.db:
-            if self.get("mode", "closed") == "closed":
-                return None
-            states = ["approved", "queued"]
-            for state in states:
-                row = self.db.execute(
-                    """UPDATE offers SET state=? WHERE id=(SELECT o.id FROM offers o JOIN posts p ON p.id=o.post
-                WHERE state=? AND invalid=0 AND history=0 AND (state='queued' OR vote=1) ORDER BY updated,o.rowid LIMIT 1)
-                RETURNING *""",
-                    ("publishing" if state == "approved" else "sending", state),
-                ).fetchone()
-                if row:
-                    return dict(row)
+        from .publishing import claim
+        return claim(self)

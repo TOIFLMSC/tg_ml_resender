@@ -1,7 +1,7 @@
 {
  "schema_version": 1,
  "project_id": "tg-ml-resender",
- "revision": 3,
+ "revision": 4,
  "models": [
   {
    "family_id": "clip-b32",
@@ -58,6 +58,17 @@
    "title": "media-preference",
    "versions": [
     "preference-v1"
+   ]
+  },
+  {
+   "family_id": "reaction-preference",
+   "title": "reaction-preference",
+   "versions": [
+    "reaction-v1",
+    "color-v1",
+    "clip-v1",
+    "siglip-v1",
+    "hybrid-v1"
    ]
   }
  ],
@@ -803,6 +814,112 @@
    ],
    "decision_ref": "README.md",
    "integration_ref": "tg-ml-resender.eval"
+  },
+  {
+   "profile_id": "tg-ml-resender.reaction-fit",
+   "family_id": "reaction-preference",
+   "operation": "train",
+   "version": "reaction-v1",
+   "route": {
+    "execution": "host",
+    "host_ref": "owned-pc",
+    "device": "cpu",
+    "billing": "none"
+   },
+   "inputs": {
+    "categories": [
+     "features"
+    ],
+    "egress": "none",
+    "owner": "tg-ml-resender"
+   },
+   "triggers": [
+    "manual",
+    "background"
+   ],
+   "schedule_owner": "tg-ml-resender",
+   "entrypoints": [
+    "worker"
+   ],
+   "resources": {
+    "cpu_threads": 2,
+    "max_parallel": 1,
+    "ram_mib": 2048,
+    "vram_mib": 0
+   },
+   "capabilities": [
+    "observe",
+    "drain",
+    "unload"
+   ],
+   "stop_policy": {
+    "boundary": "batch",
+    "without_checkpoint": "defer",
+    "game_scope": "host"
+   },
+   "queue_policy": {
+    "background": "latest_changed"
+   },
+   "metrics": [
+    "calls",
+    "items",
+    "compute_ms"
+   ],
+   "decision_ref": "README.md",
+   "integration_ref": "tg-ml-resender.reaction-fit"
+  },
+  {
+   "profile_id": "tg-ml-resender.reaction-rank",
+   "family_id": "reaction-preference",
+   "operation": "rank",
+   "version": "reaction-v1",
+   "route": {
+    "execution": "host",
+    "host_ref": "owned-pc",
+    "device": "cpu",
+    "billing": "none"
+   },
+   "inputs": {
+    "categories": [
+     "features"
+    ],
+    "egress": "none",
+    "owner": "tg-ml-resender"
+   },
+   "triggers": [
+    "manual",
+    "background"
+   ],
+   "schedule_owner": "tg-ml-resender",
+   "entrypoints": [
+    "worker"
+   ],
+   "resources": {
+    "cpu_threads": 2,
+    "max_parallel": 1,
+    "ram_mib": 1024,
+    "vram_mib": 0
+   },
+   "capabilities": [
+    "observe",
+    "drain",
+    "unload"
+   ],
+   "stop_policy": {
+    "boundary": "batch",
+    "without_checkpoint": "defer",
+    "game_scope": "host"
+   },
+   "queue_policy": {
+    "background": "latest_changed"
+   },
+   "metrics": [
+    "calls",
+    "items",
+    "compute_ms"
+   ],
+   "decision_ref": "README.md",
+   "integration_ref": "tg-ml-resender.reaction-rank"
   }
  ]
 }

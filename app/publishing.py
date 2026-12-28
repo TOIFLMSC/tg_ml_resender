@@ -1,0 +1,352 @@
+"""Persistent publication queue. Caller owns each write transaction."""
+
+import hashlib
+import json
+import secrets
+import time
+from datetime import datetime
+
+from .store import MOSCOW, Conflict, dump, series_rows
+
+DEFAULT = {
+    "refill": False,
+    "stock": 10,
+    "scheduled": False,
+    "daily": 10,
+    "interval": 60,
+    "start": 600,
+    "end": 1380,
+    "reactions": False,
+    "views": 5,
+    "delay": 3,
+    "pause": False,
+}
+
+
+def validate(cfg):
+    if (
+        not isinstance(cfg, dict)
+        or cfg.keys() != DEFAULT.keys()
+        or any(type(cfg[k]) is not type(v) for k, v in DEFAULT.items())
+    ):
+        raise Conflict("Проверьте параметры выдачи")
+    if not (
+        1 <= cfg["stock"] <= 50
+        and 1 <= cfg["daily"] <= 100
+        and 1 <= cfg["interval"] <= 1440
+        and 0 <= cfg["start"] < cfg["end"] < 1440
+        and 1 <= cfg["views"] <= 1000000
+        and 0 <= cfg["delay"] < 1440
+    ):
+        raise Conflict("Проверьте окно, интервал и лимиты")
+    capacity = 1 + (cfg["end"] - cfg["start"]) // cfg["interval"]
+    if cfg["daily"] > capacity:
+        raise Conflict(f"В этом окне поместится до {capacity} публикаций")
+
+
+def midnight(t):
+    return int(
+        datetime.fromtimestamp(t, MOSCOW)
+        .replace(hour=0, minute=0, second=0, microsecond=0)
+        .timestamp()
+    )
+
+
+def slots(c, t):
+    n = c["daily"]
+    return [
+        midnight(t) + 60 * c["start"] + round(i * 60 * (c["end"] - c["start"]) / max(n - 1, 1))
+        for i in range(n)
+    ]
+
+
+def config(s):
+    return {**DEFAULT, **s.get("publication", {})}
+
+
+def fingerprint(value):
+    return hashlib.sha256(dump(value).encode()).hexdigest()
+
+
+def signature(items):
+    return fingerprint([i["key"] for i in items])
+
+
+def archive(s):
+    reserved = s.reserved_keys()
+    sources = s.get("sources", {})
+    panel = {}
+    for r in s.db.execute(
+        """SELECT id,round,review,items,revision,source FROM posts
+        WHERE invalid=0 AND history=0 AND review IS NOT NULL AND round<?
+        ORDER BY stamp DESC,id""",
+        (s.get("round", 1),),
+    ):
+        if r["source"] not in sources:
+            continue
+        review = json.loads(r["review"])
+        if review.get("pending") or 1 not in review["votes"]:
+            continue
+        items = json.loads(r["items"])
+        selected = [
+            it
+            for it, v in zip(items, review["votes"], strict=True)
+            if v == 1 and it["key"] not in reserved
+        ]
+        if not selected:
+            continue
+        groups = review["groups"]
+        number = r["round"]
+        if "?" in groups:
+            if number not in panel:
+                panel[number] = s.get(f"panel:{number}", [])
+            preds = dict(
+                s.db.execute(
+                    "SELECT version,series FROM predictions WHERE post=? AND blind=1", (r["id"],)
+                )
+            )
+            groups = next((json.loads(preds[v]) for v in panel[number] if v in preds), groups)
+        post = {**r, "items": items, "review": review}
+        for row in series_rows(post, selected, groups):
+            yield {**row, "round": number}
+        reserved.update(i["key"] for i in selected)
+
+
+def choices(s, items):
+    return s.get("choice:" + signature(items), {"rev": 0, "icons": [], "origin": "empty"})
+
+
+def batch(s, limit, auto=False):
+    if type(limit) is not int or not 1 <= limit <= 50:
+        raise Conflict("Размер партии от 1 до 50")
+    source = s.preview(s.get("model"), s.get("threshold", 70), auto=True) if auto else archive(s)
+    rows = []
+    count = 0
+    for row in source:
+        count += 1
+        if len(rows) < limit:
+            rows.append({**row, "choice": choices(s, row["items"]), "ref": signature(row["items"])})
+    tag = fingerprint([s.get("epoch", 0), s.get("mode"), s.get("footer_only"), auto, rows])
+    return {"rows": rows, "count": count, "tag": tag}
+
+
+def release(s, limit, tag, auto=False):
+    with s.db:
+        mode = s.get("mode", "closed")
+        if mode == "closed" or (auto and mode != "auto") or config(s)["pause"]:
+            raise Conflict("Выдача закрыта")
+        b = batch(s, limit, auto)
+        if tag != b["tag"]:
+            raise Conflict("Состав изменился. Обновите отбор.")
+        for row in b["rows"]:
+            payload = {
+                "route": s.route,
+                "epoch": s.get("epoch", 0),
+                "version": s.get("model") if auto else "archive",
+                "scope": row.get("scope"),
+                "series": row.get("series"),
+                "footer_only": s.get("footer_only", True),
+                "origin": "auto" if auto else "archive",
+                "choice": row["choice"],
+            }
+            s.db.execute(
+                """INSERT INTO offers(id,post,items,state,payload,updated)
+                VALUES(?,?,?,'queued',?,?)""",
+                (
+                    secrets.token_hex(10),
+                    row["post"],
+                    dump(row["items"]),
+                    dump(payload),
+                    int(time.time()),
+                ),
+            )
+            s.event(row["post"], "offer", row)
+        return len(b["rows"])
+
+
+def refill(s):
+    c = config(s)
+    if not c["refill"] or c["pause"] or s.get("mode", "closed") == "closed":
+        return
+    free = (
+        c["stock"]
+        - s.db.execute(
+            "SELECT count(*) FROM offers WHERE state IN ('sending','pending','queued','uncertain')"
+        ).fetchone()[0]
+    )
+    if free > 0:
+        auto = s.get("mode") == "auto"
+        b = batch(s, free, auto)
+        if b["rows"]:
+            release(s, free, b["tag"], auto)
+
+
+def usage(s, t):
+    return s.db.execute(
+        """SELECT count(CASE WHEN ts>=? THEN 1 END),coalesce(max(ts),0)
+        FROM (SELECT CASE WHEN state='sent' THEN updated ELSE json_extract(payload,'$.reserved') END ts
+        FROM offers WHERE state IN ('sent','uncertain','publishing'))""",
+        (midnight(t),),
+    ).fetchone()
+
+
+def due(s, t=None):
+    t = int(time.time()) if t is None else t
+    c = config(s)
+    count, last = usage(s, t)
+    spacing = 60 * c["interval"]
+    result = {}
+    rows = s.db.execute("""SELECT id,updated,payload FROM offers WHERE state='approved' AND vote=1
+        ORDER BY coalesce(json_extract(payload,'$.immediate'),0) DESC, updated,rowid""").fetchall()
+    day = midnight(t)
+    times = slots(c, day)
+    for oid, approved, raw in rows:
+        payload = json.loads(raw)
+        if c["pause"] or s.get("mode", "closed") == "closed":
+            continue
+        if payload.get("immediate") or not c["scheduled"]:
+            if count < c["daily"] and not payload.get("hold_schedule"):
+                result[oid] = t
+                count += 1
+                last = t
+            continue
+        earliest = max(approved, s.get("calendar_start", 0), t - 60)
+        # Missed slots expire. Only a slot moved by the previous actual release can shift.
+        while True:
+            if count >= c["daily"] or not times:
+                day += 86400
+                times = slots(c, day)
+                count = 0
+                continue
+            slot = times.pop(0)
+            if (
+                slot <= last
+                or slot < max(approved, s.get("calendar_start", 0))
+                and day == midnight(t)
+            ):
+                continue
+            when = max(slot, last + spacing)
+            if when < earliest or when > day + c["end"] * 60:
+                continue
+            result[oid] = when
+            count += 1
+            last = when
+            break
+    return result
+
+
+def schedule(s, c):
+    validate(c)
+    old = config(s)
+    if old != c:
+        if old["scheduled"] != c["scheduled"]:
+            s.db.execute(
+                """UPDATE offers SET payload=json_set(payload,'$.hold_schedule',?)
+              WHERE state='approved' AND NOT coalesce(json_extract(payload,'$.immediate'),0)""",
+                (int(not c["scheduled"]),),
+            )
+        s.put("publication", c)
+        s.put("calendar_start", int(time.time()))
+
+
+def claim(s):
+    if s.get("mode", "closed") == "closed" or config(s)["pause"]:
+        return None
+    now = int(time.time())
+    plan = due(s, now)
+    selected = next((k for k, v in plan.items() if v <= now), None)
+    with s.db:
+        row = s.db.execute(
+            """UPDATE offers SET
+          state=CASE state WHEN 'approved' THEN 'publishing' ELSE 'sending' END,
+          payload=CASE state WHEN 'approved' THEN json_set(payload,'$.reserved',?) ELSE payload END
+          WHERE id=(SELECT o.id FROM offers o JOIN posts p ON p.id=o.post
+          WHERE (state='queued' OR (state='approved' AND o.id=? AND vote=1))
+          AND invalid=0 AND history=0 ORDER BY state='approved' DESC,updated,o.rowid LIMIT 1)
+          RETURNING *""",
+            (now, selected),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def status(s):
+    t = int(time.time())
+    plan = due(s, t)
+    counts = dict(s.db.execute("SELECT state,count(*) FROM offers GROUP BY state"))
+    return {
+        "config": config(s),
+        "counts": counts,
+        "today": usage(s, t)[0],
+        "plan": plan,
+        "model": s.get("reaction_model", "Hybrid"),
+        "inventory": s.get("reaction_inventory", {}),
+        "report": s.get("reaction_report", {}),
+        "icons": s.get("reaction_icons", []),
+        "maximum": s.get("reaction_cap", 1),
+    }
+
+
+def edit_choice(s, data):
+    from . import reactions
+
+    with s.db:
+        row = next((r for r in archive(s) if signature(r["items"]) == data["ref"]), None)
+        if not row:
+            raise Conflict("Состав уже отправлен или изменился")
+        items = row["items"]
+        value = reactions.save(s, items, data["rev"], data["icons"])
+        label(s, row["post"], items, value)
+        return value
+
+
+def label(s, post, items, choice):
+    if choice.get("origin") == "manual":
+        s.event(
+            post,
+            "reaction-label",
+            {
+                "keys": [i["key"] for i in items],
+                "post": post,
+                "stamp": int(time.time()),
+                "icons": choice["icons"],
+                "prediction": choice.get("prediction", []),
+            },
+        )
+
+
+def cancel(s, oid, control=None):
+    changed = s.db.execute(
+        """UPDATE offers SET state='cancelled',updated=? WHERE id=?
+        AND state='approved' AND (? IS NULL OR control=?)""",
+        (int(time.time()), oid, control, control),
+    )
+    if not changed.rowcount:
+        raise Conflict("Отмена недоступна. Обновите очередь.")
+
+
+def restore(s, oid):
+    row = s.db.execute("SELECT * FROM offers WHERE id=? AND state='cancelled'", (oid,)).fetchone()
+    if not row or json.loads(row["payload"]).get("origin") != "archive":
+        raise Conflict("Возврат недоступен")
+    s.post(row["post"])
+    s.event(row["post"], "return", {"offer": oid})
+    s.db.execute("DELETE FROM offers WHERE id=?", (oid,))
+
+
+def queue(s):
+    return [
+        {
+            "id": r["id"],
+            "state": r["state"],
+            "updated": r["updated"],
+            "post": r["post"],
+            "series": json.loads(r["payload"]).get("series"),
+            "items": json.loads(r["items"]),
+            "reaction": s.get("react:" + r["id"], {}).get("state"),
+            "origin": json.loads(r["payload"]).get("origin"),
+            "choice": json.loads(r["payload"]).get("choice"),
+        }
+        for r in s.db.execute("""SELECT * FROM offers WHERE state IN
+           ('queued','sending','pending','approved','publishing','sent','cancelled','uncertain')
+           ORDER BY updated DESC LIMIT 500""")
+    ]

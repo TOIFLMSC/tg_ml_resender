@@ -12,7 +12,7 @@ from pathlib import Path
 
 from aiohttp import web
 
-from . import parallel
+from . import parallel, publishing, reactions
 from .clips import Playback
 from .connection import TelegramConnection
 from .store import MOSCOW, Conflict, Store
@@ -407,6 +407,7 @@ def make_app(root, cfg):
                 "footer_only": db.get("footer_only", False),
                 "threshold": db.get("threshold", 70),
                 "can_send": bool(cfg.get("delivery_enabled")),
+                "publication": publishing.status(db),
                 "metrics": db.metrics(),
                 "last_result": {"summary": summary, "metrics": db.metrics(latest=True)}
                 if (summary := last_summary())
@@ -426,6 +427,24 @@ def make_app(root, cfg):
         data = await req.json()
         if not isinstance(data, dict):
             raise TypeError()
+        if name=="inventory-reactions":
+            if not connection.ready:
+                raise Conflict("Подключите Telegram")
+            with sql:
+                reactions.start(db,cfg)
+            return web.json_response({"ok":True})
+        if name=="choose-reaction":
+            return web.json_response(publishing.edit_choice(db,data))
+        if name=="publication-queue":
+            return web.json_response({"rows":publishing.queue(db),**publishing.status(db)})
+        if name=="restore-offer":
+            with sql:
+                publishing.restore(db,data["id"])
+            return web.json_response({"ok":True})
+        if name=="cancel-send":
+            with sql:
+                publishing.cancel(db,data["id"])
+            return web.json_response({"ok":True})
         if name == "telegram":
             return web.json_response(await connection.action(data))
         if name == "training":
@@ -509,14 +528,20 @@ def make_app(root, cfg):
             ):
                 raise ValueError()
             if mode != "closed" and (
-                not cfg.get("delivery_enabled") or not model or db.get("round", 1) < 2
+                not cfg.get("delivery_enabled") or (mode=="auto" and not model) or db.get("round", 1) < 2
             ):
                 raise Conflict("Сначала завершите сверку и подключите бот")
-            if mode != "closed" and parallel.enabled(db) and db.reviewed():
+            if (mode=="auto") != (db.get("mode")=="auto") and db.reviewed():
                 raise Conflict("Сначала закончите параллельную сверку")
             if mode == "auto" and model not in db.metrics():
                 raise Conflict("Нет независимой сверки этой версии")
             with sql:
+                if "publication" in data:
+                    publishing.schedule(db,data["publication"])
+                if "reaction_model" in data:
+                    if data["reaction_model"] not in ("Hybrid","Color","CLIP","SigLIP"):
+                        raise Conflict("Выберите модель реакций")
+                    db.put("reaction_model",data["reaction_model"])
                 if mode == "auto" and (mode != db.get("mode") or model != db.get("model")):
                     db.put("auto_since", int(time.time()))
                 for k, v in [
@@ -527,6 +552,12 @@ def make_app(root, cfg):
                 ]:
                     db.put(k, v)
         elif name in ("preview", "release"):
+            if data.get("archive"):
+                if name=="preview":
+                    return web.json_response(publishing.batch(db,data["limit"]))
+                if not cfg.get("delivery_enabled"):
+                    raise Conflict("Отправка отключена")
+                return web.json_response({"count":publishing.release(db,data["limit"],data["tag"])})
             args = (db.get("model"), data["threshold"])
             if not args[0]:
                 raise Conflict("Сначала выберите модель в разделе «Поток»")
@@ -578,7 +609,7 @@ def make_app(root, cfg):
         with sql:
             db.put("worker", int(time.time()))
             if (current and data.get("parallel") == 1 and db.get("history_done")
-                    and db.get("mode", "closed") == "closed" and not parallel.enabled(db)):
+                    and db.get("mode", "closed") != "auto" and not parallel.enabled(db)):
                 db.put("parallel", True)
             # Change rounds only on a plain poll so a final prediction batch
             # always receives an acknowledgement for its own round.
@@ -638,10 +669,7 @@ def make_app(root, cfg):
             and cfg.get("delivery_enabled")
             and db.get("mode") == "auto"
         ):
-            opts = (db.get("model"), db.get("threshold", 70))
-            batch = db.batch(*opts, auto=True)
-            if batch["rows"]:
-                db.release(*opts, batch["tag"], auto=True)
+            publishing.refill(db)
             db.flow.audit()
         for post in decided:
             db.flow.decision(post)
@@ -696,6 +724,7 @@ def make_app(root, cfg):
     async def manage(app):
         tasks = []
         connection.restore()
+        tasks.append(asyncio.create_task(reactions.run(db,connection,cfg)))
         if cfg.get("delivery_enabled"):
             tasks.append(asyncio.create_task(Publisher(db, cfg, reader=connection).run()))
         try:
@@ -721,6 +750,10 @@ def make_app(root, cfg):
     app.router.add_get("/api/pipeline", pipeline)
     app.router.add_post("/api/pipeline", pipeline)
     app.router.add_post("/api/worker/transfer", pipeline)
+    async def reaction_work(req):
+        return web.json_response(reactions.exchange(db,await req.json()))
+
+    app.router.add_post("/api/worker/reactions",reaction_work)
     app.router.add_post("/api/worker/sync", sync)
     app.router.add_post("/api/{name}", action)
     return app

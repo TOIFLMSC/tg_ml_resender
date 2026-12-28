@@ -1,0 +1,427 @@
+"""Telegram reactions: immutable history, editable recommendations, deferred delivery."""
+
+import asyncio
+import base64
+import io
+import json
+import time
+
+from PIL import Image, ImageStat
+from telethon import functions, types, utils
+from telethon.errors import FloodWaitError, RPCError
+
+from . import publishing as pub
+from .store import Conflict
+
+
+def token(value):
+    return "rx" + pub.fingerprint(value)[:16]
+
+
+def code(r):
+    if isinstance(r, types.ReactionEmoji):
+        return r.emoticon
+    if isinstance(r, types.ReactionCustomEmoji):
+        return "custom:" + str(r.document_id)
+
+
+def own(m):
+    entries = getattr(getattr(m, "reactions", None), "results", []) or []
+    return [
+        code(r.reaction)
+        for r in sorted(
+            (r for r in entries if r.chosen_order is not None and code(r.reaction)),
+            key=lambda r: r.chosen_order,
+        )
+    ]
+
+
+def color(m):
+    medium = getattr(m, "document", None) or m.photo
+    thumbs = getattr(medium, "sizes", None) or getattr(medium, "thumbs", None) or []
+    for thumb in thumbs:
+        if isinstance(thumb, types.PhotoStrippedSize):
+            try:
+                with Image.open(io.BytesIO(utils.stripped_photo_to_jpg(thumb.bytes))) as img:
+                    stat = ImageStat.Stat(img.convert("RGB"))
+                    return [round(v / 255, 4) for v in stat.mean + stat.stddev]
+            except (OSError, ValueError):
+                return []
+
+
+def channel(s, cfg):
+    # Before the publisher is configured only the explicitly selected history channel qualifies.
+    for ch in s.get("catalog", {}).get("channels", []):
+        if (
+            ch["user"].lower() == "edginghub"
+            and ch["id"] in s.get("training", {})
+            and cfg.get("target") in (None, int(ch["id"]))
+        ):
+            return int(ch["id"])
+    raise Conflict("Для истории выберите Edging Hub в обучении")
+
+
+def start(s, cfg):
+    target = channel(s, cfg)
+    if s.get("reaction_inventory", {}).get("state") == "running":
+        raise Conflict("Сбор уже идёт")
+    s.put("reaction_inventory", {"state": "running", "target": target, "stamp": int(time.time())})
+
+
+async def catalogue(client, target, values):
+    available = await client(functions.messages.GetAvailableReactionsRequest(hash=0))
+    icons = {r.reaction: r.static_icon for r in available.reactions if not r.inactive}
+    custom = [int(v[7:]) for v in values if v.startswith("custom:")]
+    if custom:
+        docs = await client(functions.messages.GetCustomEmojiDocumentsRequest(document_id=custom))
+        icons.update({"custom:" + str(d.id): d for d in docs})
+    chat = (await client(functions.channels.GetFullChannelRequest(target))).full_chat
+    permissions = chat.available_reactions
+    allowed = {code(r) for r in getattr(permissions, "reactions", [])}
+    if isinstance(permissions, types.ChatReactionsAll):
+        allowed = {v for v in icons if not v.startswith("custom:") or permissions.allow_custom}
+    result = []
+    for value in values:
+        if value not in allowed or value not in icons:
+            continue
+        doc = icons[value]
+        thumb = None if doc.mime_type in ("image/png", "image/webp") else -1
+        try:
+            raw = await client.download_media(doc, file=bytes, thumb=thumb)
+            if not raw or len(raw) > 512000:
+                continue
+            with Image.open(io.BytesIO(raw)) as im:
+                im.thumbnail((96, 96))
+                out = io.BytesIO()
+                im.convert("RGBA").save(out, "PNG")
+            result.append({"id": value, "image": base64.b64encode(out.getvalue()).decode()})
+        except (OSError, ValueError):
+            continue
+    return result
+
+
+async def max_choices(client):
+    me = await client.get_me()
+    if not me.premium:
+        return 1
+    config = await client(functions.help.GetAppConfigRequest(hash=0))
+    for entry in config.config.value:
+        if entry.key == "reactions_user_max_premium":
+            return min(2, int(entry.value.value))
+    return 1
+
+
+async def inventory(s, reader, cfg):
+    status = s.get("reaction_inventory")
+    client = reader.client
+    target = channel(s, cfg)
+    if status["target"] != target or (await client.get_me()).id != reader.cfg["owner"]:
+        raise Conflict("Смена аккаунта или канала")
+    rows = s.db.execute(
+        """SELECT id,items,stamp FROM posts WHERE invalid=0 AND history=1
+        AND source=? AND stamp>=? AND stamp<=? ORDER BY stamp""",
+        (str(target), 1784149200, status["stamp"]),
+    ).fetchall()
+    generated = {
+        json.loads(raw)["msg"]
+        for (raw,) in s.db.execute("SELECT value FROM settings WHERE key LIKE 'react:%'")
+        if json.loads(raw)["route"] == s.route
+    }
+
+    def active():
+        current = s.get("reaction_inventory", {})
+        return (
+            current.get("state") == "running"
+            and current.get("stamp") == status["stamp"]
+            and current.get("target") == target
+            and reader.cfg["owner"] == (cfg.get("owner") or s.get("telegram_owner"))
+        )
+
+    samples = []
+    skipped = 0
+    colors = {}
+    for offset in range(0, len(rows), 5):
+        if s.flow.mode != "running" or not active():
+            return
+        group = rows[offset : offset + 5]
+        ids = [a for r in group for a in json.loads(r["items"])[0]["origin"]]
+        messages = await client.get_messages(target, ids=ids)
+        if not active():
+            return
+        by_id = {m.id: m for m in messages if m}
+        for r in group:
+            from .telegram import fingerprint
+
+            items = json.loads(r["items"])
+            part = [by_id.get(i) for i in items[0]["origin"]]
+            if (
+                not all(part)
+                or generated.intersection(items[0]["origin"])
+                or any(m.noforwards for m in part)
+                or fingerprint(part) != items[0]["fingerprint"]
+            ):
+                skipped += 1
+                continue
+            for it in items:
+                rgb = color(part[it["pos"] - 1])
+                if rgb:
+                    colors[it["key"]] = rgb
+            sets = {tuple(own(m)) for m in part if own(m)}
+            if len(sets) != 1 or len(next(iter(sets))) > 2:
+                skipped += 1
+                continue
+            samples.append(
+                {
+                    "keys": [i["key"] for i in items],
+                    "icons": list(next(iter(sets))),
+                    "stamp": r["stamp"],
+                    "post": r["id"],
+                }
+            )
+        status.update(
+            total=len(rows),
+            checked=min(offset + 5, len(rows)),
+            matched=len(samples),
+            skipped=skipped,
+        )
+        with s.db:
+            s.put("reaction_inventory", status)
+        await asyncio.sleep(0.45)
+    vocab = sorted({v for row in samples for v in row["icons"]})
+    icons = await catalogue(client, target, vocab) if vocab else []
+    cap = await max_choices(client)
+    if not active():
+        return
+    status.update(
+        state="done",
+        pairs=sum(len(r["icons"]) == 2 for r in samples),
+        vocabulary=vocab,
+        custom=sum(v.startswith("custom:") for v in vocab),
+    )
+    with s.db:
+        s.put("reaction_history", samples)
+        s.put("reaction_colors", colors)
+        s.put("reaction_inventory", status)
+        s.put("reaction_icons", icons)
+        s.put("reaction_cap", cap)
+
+
+def allowed(s, values):
+    if (
+        not isinstance(values, list)
+        or len(values) > min(2, s.get("reaction_cap", 1))
+        or any(v not in [i["id"] for i in s.get("reaction_icons", [])] for v in values)
+        or len(values) != len(set(values))
+    ):
+        raise Conflict("Проверьте доступность и число реакций")
+
+
+def save(s, items, rev, values, origin="manual"):
+    allowed(s, values)
+    before = pub.choices(s, items)
+    if before["rev"] != rev:
+        raise Conflict("Реакции изменились. Обновите отбор.")
+    choice = {"rev": rev + 1, "origin": origin, "icons": values}
+    ref = pub.signature(items)
+    if origin == "manual":
+        choice["prediction"] = before.get("prediction", before["icons"])
+    s.put("choice:" + ref, choice)
+    return choice
+
+
+def catalog_ids(s):
+    return [i["id"] for i in s.get("reaction_icons", [])]
+
+
+def samples(s):
+    history = s.get("reaction_history", [])
+    corrections = [
+        json.loads(r[0])
+        for r in s.db.execute("""SELECT data FROM events e JOIN posts p
+        ON e.post=p.id WHERE kind='reaction-label' AND invalid=0 ORDER BY e.id""")
+    ]
+    return history + corrections
+
+
+def tasks(s):
+    for row in pub.archive(s):
+        yield row["items"]
+    if s.get("mode") == "auto":
+        for row in s.preview(s.get("model"), s.get("threshold", 70), auto=True)[:50]:
+            yield row["items"]
+
+
+def exchange(s, data):
+    if s.get("reaction_inventory", {}).get("state") != "done":
+        return {}
+    labels = samples(s)
+    model = s.get("reaction_model", "Hybrid")
+    dataset = pub.fingerprint(labels)
+    stamp = pub.fingerprint([dataset, model, catalog_ids(s), s.get("reaction_cap")])
+    if data.get("save"):
+        if data.get("stamp") != stamp:
+            raise Conflict("Изменилась разметка реакций")
+        with s.db:
+            if "report" in data:
+                s.put("reaction_report", data["report"])
+            for row in data.get("results", []):
+                items = [{"key": k} for k in row["keys"]]
+                before = pub.choices(s, items)
+                if before["origin"] != "manual" and before["rev"] == row["rev"]:
+                    value = save(s, items, row["rev"], row["icons"], "model")
+                    value["stamp"] = stamp
+                    s.put("choice:" + pub.signature(items), value)
+        return {"ok": True}
+    work = []
+    recent_colors = {}
+    for items in tasks(s):
+        prev = pub.choices(s, items)
+        if prev["origin"] == "manual" or prev.get("stamp") == stamp:
+            continue
+        recent_colors.update({it["key"]: it["rgb"] for it in items if it.get("rgb")})
+        work.append({"keys": [i["key"] for i in items], "rev": prev["rev"]})
+        if len(work) >= 5:
+            break
+    return dict(
+        stamp=stamp,
+        dataset=dataset,
+        recent_colors=recent_colors,
+        work=work,
+        model=model,
+        icons=catalog_ids(s),
+        cap=s.get("reaction_cap", 1),
+        **(
+            {"labels": labels, "colors": s.get("reaction_colors", {})}
+            if data.get("dataset") != dataset
+            else {}
+        ),
+    )
+
+
+def enqueue(s, oid, payload, msg_id, cfg):
+    choice = payload.get("choice", {})
+    if not pub.config(s)["reactions"] or not choice.get("icons"):
+        return
+    job = {
+        "route": payload["route"],
+        "msg": msg_id,
+        "time": int(time.time()),
+        "icons": choice["icons"],
+        "state": "waiting",
+        "next": 0,
+    }
+    s.put("react:" + oid, job)
+
+
+async def apply(s, reader, cfg, key, job):
+    now = int(time.time())
+    c = pub.config(s)
+    if now - job["time"] >= 86400:
+        job["state"] = "expired"
+        return
+    if now - job["time"] < c["delay"] * 60:
+        return
+    client = reader.client
+    target = cfg["target"]
+    if job["route"] != s.route or reader.cfg["owner"] != cfg["owner"]:
+        job["state"] = "changed"
+        return
+    views = await client(
+        functions.messages.GetMessagesViewsRequest(peer=target, id=[job["msg"]], increment=False)
+    )
+    if (views.views[0].views or 0) < c["views"]:
+        return
+    m = await client.get_messages(target, ids=job["msg"])
+    if not m or own(m):
+        job["state"] = (
+            "manual" if m and set(own(m)) != set(job["icons"]) else "done" if m else "missing"
+        )
+        return
+    if job["state"] == "checking":
+        job["state"] = "uncertain"
+        return
+    allowed(s, job["icons"])
+    if len(job["icons"]) > await max_choices(client):
+        job["state"] = "changed"
+        return
+    values = [
+        types.ReactionCustomEmoji(int(v[7:])) if v.startswith("custom:") else types.ReactionEmoji(v)
+        for v in job["icons"]
+    ]
+    if c != pub.config(s) or s.get("mode", "closed") == "closed":
+        return
+    job["state"] = "checking"
+    with s.db:
+        s.put(key, job)
+    await client(
+        functions.messages.SendReactionRequest(peer=target, msg_id=job["msg"], reaction=values)
+    )
+    job["state"] = "done"
+
+
+async def run(s, connection, cfg):
+    while True:
+        await asyncio.sleep(3)
+        if not connection.ready:
+            continue
+        status = s.get("reaction_inventory", {})
+        if status.get("state") == "running" and s.flow.mode == "running":
+            try:
+                await inventory(s, connection.reader, cfg)
+            except FloodWaitError as exc:
+                await asyncio.sleep(exc.seconds + 1)
+            except (
+                RPCError,
+                OSError,
+                ValueError,
+                TypeError,
+                AttributeError,
+                IndexError,
+                KeyError,
+            ) as exc:
+                with s.db:
+                    s.put(
+                        "reaction_inventory",
+                        {**status, "state": "error", "error": type(exc).__name__},
+                    )
+            continue
+        c = pub.config(s)
+        if (
+            not cfg.get("delivery_enabled")
+            or s.get("mode", "closed") == "closed"
+            or c["pause"]
+            or not c["reactions"]
+        ):
+            continue
+        for key, raw in s.db.execute(
+            """SELECT key,value FROM settings WHERE key LIKE 'react:%'
+            AND json_extract(value,'$.state') IN ('waiting','checking')
+            AND json_extract(value,'$.next')<=? LIMIT 10""",
+            (int(time.time()),),
+        ).fetchall():
+            if c != pub.config(s) or not connection.ready:
+                break
+            job = json.loads(raw)
+            job["next"] = int(time.time()) + 60
+            try:
+                await apply(s, connection.reader, cfg, key, job)
+            except FloodWaitError as exc:
+                job.update(state="waiting", next=int(time.time()) + exc.seconds + 1)
+                with s.db:
+                    s.put(key, job)
+                await asyncio.sleep(exc.seconds + 1)
+                break
+            except (
+                RPCError,
+                OSError,
+                ValueError,
+                TypeError,
+                AttributeError,
+                IndexError,
+                KeyError,
+            ) as exc:
+                job["error"] = type(exc).__name__
+                if isinstance(exc, Conflict):
+                    job["state"] = "changed"
+            with s.db:
+                s.put(key, job)
