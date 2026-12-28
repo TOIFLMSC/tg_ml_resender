@@ -129,12 +129,12 @@ def publication_buttons(mark,oid,payload,icons,scheduled):
     if icons:
         from .reactions import token
         title=" ".join(reaction_caption(v, icons) for v in selected) or "Без реакции"
-        mark.inline_keyboard.append([button("Реакции · "+title,"palette",oid,rev)])
+        mark.inline_keyboard.append([button("Реакции · "+title,"openrx",oid,rev)])
         if payload.get("palette"):
             for i in range(0,len(icons),5):
                 mark.inline_keyboard.append([button(("✓ " if v in selected else "")+reaction_caption(v, icons),
-                    token(v),oid,rev) for v in icons[i:i+5]])
-            mark.inline_keyboard.append([button("Без реакции","clear",oid,rev),button("Готово","palette",oid,rev)])
+                    token(v) + ("-" if v in selected else "+"),oid,rev) for v in icons[i:i+5]])
+            mark.inline_keyboard.append([button("Без реакции","clear",oid,rev),button("Готово","donerx",oid,rev)])
     if scheduled and "draft" not in payload:
         mark.inline_keyboard.append([button("Опубликовать сейчас","now",oid,rev)])
     return mark

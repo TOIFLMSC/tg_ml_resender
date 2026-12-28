@@ -119,7 +119,7 @@ def choices(s, items):
     return s.get("choice:" + signature(items), {"rev": 0, "icons": [], "origin": "empty"})
 
 
-def batch(s, limit, auto=False):
+def batch(s, limit, auto=False, *, count_all=True):
     if type(limit) is not int or not 1 <= limit <= 50:
         raise Conflict("Размер партии от 1 до 50")
     source = s.preview(s.get("model"), s.get("threshold", 70), auto=True) if auto else archive(s)
@@ -129,6 +129,8 @@ def batch(s, limit, auto=False):
         count += 1
         if len(rows) < limit:
             rows.append({**row, "choice": choices(s, row["items"]), "ref": signature(row["items"])})
+            if not count_all and len(rows) == limit:
+                break
     tag = fingerprint([s.get("epoch", 0), s.get("mode"), s.get("footer_only"), auto, rows])
     return {"rows": rows, "count": count, "tag": tag}
 
@@ -141,30 +143,35 @@ def release(s, limit, tag, auto=False):
         b = batch(s, limit, auto)
         if tag != b["tag"]:
             raise Conflict("Состав изменился. Обновите отбор.")
-        for row in b["rows"]:
-            payload = {
-                "route": s.route,
-                "epoch": s.get("epoch", 0),
-                "version": s.get("model") if auto else "archive",
-                "scope": row.get("scope"),
-                "series": row.get("series"),
-                "footer_only": s.get("footer_only", True),
-                "origin": "auto" if auto else "archive",
-                "choice": row["choice"],
-            }
-            s.db.execute(
-                """INSERT INTO offers(id,post,items,state,payload,updated)
-                VALUES(?,?,?,'queued',?,?)""",
-                (
-                    secrets.token_hex(10),
-                    row["post"],
-                    dump(row["items"]),
-                    dump(payload),
-                    int(time.time()),
-                ),
-            )
-            s.event(row["post"], "offer", row)
-        return len(b["rows"])
+        return _enqueue(s, b, auto)
+
+
+def _enqueue(s, b, auto):
+    """Insert only selections built locally inside the same transaction."""
+    for row in b["rows"]:
+        payload = {
+            "route": s.route,
+            "epoch": s.get("epoch", 0),
+            "version": s.get("model") if auto else "archive",
+            "scope": row.get("scope"),
+            "series": row.get("series"),
+            "footer_only": s.get("footer_only", True),
+            "origin": "auto" if auto else "archive",
+            "choice": row["choice"],
+        }
+        s.db.execute(
+            """INSERT INTO offers(id,post,items,state,payload,updated)
+            VALUES(?,?,?,'queued',?,?)""",
+            (
+                secrets.token_hex(10),
+                row["post"],
+                dump(row["items"]),
+                dump(payload),
+                int(time.time()),
+            ),
+        )
+        s.event(row["post"], "offer", row)
+    return len(b["rows"])
 
 
 def limits(s):
@@ -244,9 +251,9 @@ def refill(s):
     )
     if free > 0:
         auto = s.get("mode") == "auto"
-        b = batch(s, free, auto)
-        if b["rows"]:
-            release(s, free, b["tag"], auto)
+        # No external preview/tag round trip. Stop when the available slots are full.
+        with s.db:
+            _enqueue(s, batch(s, free, auto, count_all=False), auto)
 
 
 def usage(s, t):
@@ -463,6 +470,15 @@ def queue_cards(s, oid=None):
     return cards
 
 
+def control_status(payload):
+    from .card_actions import stamp
+    return {"revision": payload.get("edit_rev", 0), "draft": "draft" in payload,
+            "palette": bool(payload.get("palette")),
+            "synced": not payload.get("needs_caption") and (
+                ("edit_rev" not in payload and "palette" not in payload)
+                or payload.get("ui_ack") == stamp(payload))}
+
+
 def queue(s):
     cards = queue_cards(s)
     known = s.get("queue_cards", {})
@@ -475,6 +491,7 @@ def queue(s):
             "stamp": r["source_stamp"],
             "series": json.loads(r["payload"]).get("series"),
             "items": json.loads(r["items"]),
+            "controls": control_status(json.loads(r["payload"])) if r["state"] == "pending" else None,
             "card_synced": r["id"] in cards and known.get(r["id"]) == cards[r["id"]],
             "reaction": s.get("react:" + r["id"], {}).get("state"),
             "origin": json.loads(r["payload"]).get("origin"),

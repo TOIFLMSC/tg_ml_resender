@@ -622,31 +622,15 @@ class Store:
             keys = [x["key"] for x in items]
             current = payload.get("edit_rev", 0)
             draft = payload.get("draft")
+            from . import card_actions, publishing, reactions
+            if card_actions.react(self, payload, action, rev):
+                self.db.execute("UPDATE offers SET payload=? WHERE id=?", (dump(payload), oid))
+                return post, original, payload, ""
             if rev != str(current):
-                return post, original, payload, "Состав уже изменился. Проверьте выбор."
-            from . import publishing, reactions
-            if action in ("palette","clear") or action.startswith("rx"):
-                icons=reactions.catalog_ids(self)
-                if action=="palette":
-                    payload["palette"]=not payload.get("palette")
-                else:
-                    values=list(payload.get("choice",{}).get("icons",[]))
-                    if action=="clear":
-                        values=[]
-                    else:
-                        icon=next((v for v in icons if reactions.token(v)==action),None)
-                        if icon is None:
-                            raise Conflict("Список реакций изменился")
-                        if icon in values:
-                            values.remove(icon)
-                        else:
-                            values.append(icon)
-                    reactions.allowed(self,values)
-                    payload["choice"]={"origin": "manual","icons": values,
-                        "prediction": payload.get("choice",{}).get("icons",[])}
-                payload["edit_rev"]=current+1
-                self.db.execute("UPDATE offers SET payload=? WHERE id=?",(dump(payload),oid))
-                return post,original,payload,""
+                notice = "Карточка обновлена. Проверьте выбор."
+                if action.startswith("rx") or action == "clear":
+                    notice = "Показаны актуальные реакции"
+                return post, original, payload, notice
             if action in ("now","yes","publish"):
                 reactions.allowed(self,payload.get("choice",{}).get("icons",[]))
             if action == "now" and draft is None:
@@ -706,6 +690,8 @@ class Store:
                 if action.startswith("pick") or (action == "edit" and payload["draft"] != original):
                     payload["choice"]=publishing.choices(self,[x for x in items if x["key"] in payload["draft"]])
                 payload["edit_rev"] = current + 1
+                payload["needs_caption"] = True
+                card_actions.reset_choices(payload)
                 self.db.execute("UPDATE offers SET payload=? WHERE id=?", (dump(payload), oid))
                 return post, original, payload, ""
             if vote == 1 and any(k in self.photos.links for k in chosen):
