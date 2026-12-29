@@ -470,9 +470,6 @@ def queue_cards(s, oid=None):
             "icons": [reaction_caption(v, icons) for v in chosen],
             "enabled": c["reactions"],
         }
-        custom = [v for v in chosen if v.startswith("custom:") and v in icons]
-        if custom and icons.legend.get("native"):
-            cards[key]["custom"] = [[v[7:], icons.metadata[v]["number"]] for v in custom]
     return cards
 
 

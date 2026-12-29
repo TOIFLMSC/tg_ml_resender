@@ -2,7 +2,7 @@
 import json
 
 from . import reactions
-from .album import keyboard, picker, publication_buttons
+from .album import keyboard, picker, publication_buttons, reaction_pages
 
 
 def controls(oid, post, original, payload, icons, timed):
@@ -22,7 +22,7 @@ def react(s, payload, action, rev):
     current = payload.get("edit_rev", 0)
     if action.startswith("rxpage"):
         page = action.removeprefix("rxpage")
-        if not page.isascii() or not page.isdigit() or int(page)*25 >= len(reactions.catalog_ids(s)):
+        if not page.isascii() or not page.isdigit() or int(page) >= len(reaction_pages(reactions.catalog_ids(s))):
             from .store import Conflict
             raise Conflict("Список реакций изменился")
         payload.pop("ui_ack", None)
@@ -32,6 +32,7 @@ def react(s, payload, action, rev):
     if action in ("openrx", "donerx", "palette"):
         # A new request can come from a client still displaying an older keyboard.
         payload.pop("ui_ack", None)
+        payload.pop("rx_page", None)
         # Older clients have a single toggle. An outdated one may only reopen.
         payload["palette"] = action == "openrx" or (
             action == "palette" and (rev != str(current) or not payload.get("palette"))

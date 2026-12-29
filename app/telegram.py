@@ -951,7 +951,7 @@ class Publisher:
                 callback_data=f"edit:{oid}:{card['rev']}" if overlap else f"status:{oid}"
             )]])
         else:
-            mark = queued_buttons(oid, queue_label(card), card.get("custom", ()))
+            mark = queued_buttons(oid, queue_label(card))
         try:
             if msg is None:
                 await self.bot.edit_message_reply_markup(
@@ -1118,11 +1118,12 @@ class Publisher:
                 or not self.cfg.get("delivery_enabled") or self.cooldown()):
             return False
         for oid, control, raw in self.s.db.execute("""SELECT id,control,payload FROM offers
-            WHERE state='pending' AND control IS NOT NULL AND error IS NULL
+            WHERE state='pending' AND control IS NOT NULL
+            AND (error IS NULL OR (error='overlap' AND json_type(payload,'$.draft')='array'))
             AND (json_type(payload,'$.draft') IS NULL OR json_extract(payload,'$.refresh_icons')=1)
             AND json_type(payload,'$.needs_caption') IS NULL
             AND (json_extract(payload,'$.edit_rev') IS NOT NULL
-                 OR json_extract(payload,'$.palette') IS NOT NULL)""").fetchall():
+                 OR json_extract(payload,'$.palette') IS NOT NULL OR json_extract(payload,'$.refresh_icons')=1)""").fetchall():
             payload = json.loads(raw)
             if (oid in self.redraws or payload.get("ui_ack") == card_actions.stamp(payload)
                     or self.pending_retry.get(oid, 0) > time.monotonic()):
@@ -1161,11 +1162,13 @@ class Publisher:
         return False
 
     async def maintenance(self):
+        next_samples = 0
         while True:
             if (not self.pace.delay(Outbound.CARD) and not await self.repair_pending()
                     and not self.pace.delay(Outbound.REPAIR) and not await self.repair_cleared()
-                    and not await legend.sync(self)):
-                await self.sync_queue_card()
+                    and not await self.sync_queue_card() and time.monotonic() >= next_samples):
+                await legend.sync(self)
+                next_samples = time.monotonic() + 3
             await asyncio.sleep(.5)
 
     def card_lock(self, control):
@@ -1268,6 +1271,7 @@ class Publisher:
                     payload.get("needs_caption") or action in ("edit", "cancel") or action.startswith("pick")
                     or ("draft" in payload and (notice or not getattr(msg, "photo", None)))
                 ):
+                    legend.invalidate(self.s, oid)
                     if not await display(msg, oid, post, original, payload, self.s.flow.preview, self.reader,
                                          permit=lambda: self.pace.acquire(Outbound.CARD), icons=icons, scheduled=timed):
                         return

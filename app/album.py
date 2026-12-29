@@ -117,6 +117,19 @@ async def display(msg, oid, post, original, payload, preview, reader, *, permit,
     return True
 
 
+def reaction_pages(icons):
+    """Reserve the first row for numbered samples, keeping callback IDs stable."""
+    metadata = getattr(icons, "metadata", {})
+    special = sorted((v for v in icons if v.startswith("custom:")),
+                     key=lambda v: metadata.get(v, {}).get("number", 0))
+    standard = [v for v in icons if not v.startswith("custom:")]
+    # Bound keyboard size even if a channel enables many more custom reactions.
+    pinned, rest = special[:5], special[5:] + standard
+    return [([pinned] if pinned else []) +
+            [rest[j:j+5] for j in range(i, min(i+25, len(rest)), 5)]
+            for i in range(0, max(1, len(rest)), 25)]
+
+
 def publication_buttons(mark,oid,payload,icons,scheduled):
     """Render only the current revision. Callback payloads contain no Telegram data."""
     rev=payload.get("edit_rev",0)
@@ -136,27 +149,18 @@ def publication_buttons(mark,oid,payload,icons,scheduled):
         title=" ".join(reaction_caption(v, icons) for v in selected) or "Без реакции"
         mark.inline_keyboard.append([button("Реакции · "+title,"openrx",oid,rev)])
         if payload.get("palette"):
-            legend = getattr(icons, "legend", {})
-            page = min(payload.get("rx_page",0), (len(icons)-1)//25)
-            visible = icons[page*25:(page+1)*25]
-            for i in range(0,len(visible),5):
-                row=[]
-                for v in visible[i:i+5]:
-                    native = v.startswith("custom:") and legend.get("native")
-                    label = ("№"+str(icons.metadata[v]["number"]) if native else reaction_caption(v, icons))
-                    item = button(("✓ " if v in selected else "")+label,
-                                  token(v) + ("-" if v in selected else "+"),oid,rev)
-                    if native:
-                        item.icon_custom_emoji_id = v[7:]
-                    row.append(item)
-                mark.inline_keyboard.append(row)
-            if len(icons)>25:
+            pages = reaction_pages(icons)
+            page = min(payload.get("rx_page", 0), len(pages)-1)
+            for values in pages[page]:
                 mark.inline_keyboard.append([
-                    button(f"Страница {i+1}",f"rxpage{i}",oid,rev)
-                    for i in (page-1,page+1) if 0<=i<=(len(icons)-1)//25])
-            if legend.get("link") and not legend.get("native"):
-                mark.inline_keyboard.append([InlineKeyboardButton(
-                    text="Показать особые эмодзи по номерам",url=legend["link"])])
+                    button(("✓ " if v in selected else "") + reaction_caption(v, icons),
+                           token(v) + ("-" if v in selected else "+"), oid, rev)
+                    for v in values
+                ])
+            if len(pages) > 1:
+                mark.inline_keyboard.append([
+                    button(f"Страница {i+1}", f"rxpage{i}", oid, rev)
+                    for i in (page-1, page+1) if 0 <= i < len(pages)])
             mark.inline_keyboard.append([button("Без реакции","clear",oid,rev),button("Готово","donerx",oid,rev)])
     if scheduled and "draft" not in payload:
         mark.inline_keyboard.append([button("Опубликовать сейчас","now",oid,rev)])
@@ -182,11 +186,8 @@ def queue_status(card, oid, plan):
     return f"{queue_label(card)} · {label} · Позиция {list(plan).index(oid) + 1} из {len(plan)}"
 
 
-def queued_buttons(oid, label, custom=()):
-    status = button("В очереди · " + label, "status", oid, 0)
-    if custom:
-        status.icon_custom_emoji_id = custom[0][0]
+def queued_buttons(oid, label):
     return InlineKeyboardMarkup(inline_keyboard=[
-        [status] + [InlineKeyboardButton(text=f"№{number}", icon_custom_emoji_id=v, callback_data=f"status:{oid}") for v,number in custom[1:]],
+        [button("В очереди · " + label, "status", oid, 0)],
         [button("Отменить публикацию", "unsend", oid, 0)],
     ])

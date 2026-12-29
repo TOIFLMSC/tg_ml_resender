@@ -229,14 +229,11 @@ def save(s, items, rev, values, origin="manual"):
 
 
 class KeyboardIcons(list):
-    """Ordered IDs with optional stable labels and bot rendering capability."""
+    """Ordered IDs with stable labels for custom reactions."""
     def __init__(self, s):
         self.metadata = {i["id"]: i for i in s.get("reaction_icons", [])}
         super().__init__(self.metadata)
-        self.legend = s.get("reaction_legend", {})
-        if (self.legend.get("route") != s.route or
-                self.legend.get("version") != s.get("reaction_palette", {}).get("version")):
-            self.legend = {}
+
 
 
 def catalog_ids(s):

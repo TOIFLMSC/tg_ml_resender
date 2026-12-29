@@ -266,16 +266,8 @@ def snapshot(s):
     icons = s.get("reaction_icons", [])
     custom = {i["id"] for i in icons if i["id"].startswith("custom:")}
     rows = reactions.samples(s) if custom else []
-    legend = s.get("reaction_legend", {})
+    from . import legend
     info = s.get("reaction_palette", {})
-    if not custom:
-        buttons = "standard"
-    elif legend.get("sending"):
-        buttons = "unconfirmed"
-    elif legend.get("route") != s.route or legend.get("version") != info.get("version"):
-        buttons = "waiting"
-    else:
-        buttons = "native" if legend.get("native") else "numbered"
     active = {i["id"] for i in icons}
     examples = {v for r in rows if active.issuperset(r["icons"]) for v in r["icons"]}
     compared = [
@@ -291,7 +283,8 @@ def snapshot(s):
         "maximum": s.get("reaction_cap", 1),
         "palette": {
             **info,
-            "buttons": buttons,
+            "buttons": "inline" if custom else "standard",
+            "resend": legend.status(s),
             "fallback": sum(bool(i.get("fallback")) for i in icons),
             "animated": sum(bool(i.get("animated")) for i in icons),
             "pending": getattr(s, "palette_busy", False) or getattr(s, "palette_due", None) == 0,

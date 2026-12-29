@@ -13,7 +13,7 @@ import pytest
 from PIL import Image
 from telethon import functions, types
 
-from app import card_actions, emoji_art, legend, palette, reactions
+from app import emoji_art, palette, reactions
 
 from .test_composition import offer
 from .test_live_palette import FIRST, options
@@ -58,38 +58,6 @@ async def test_legacy_thumbnail_is_refetched_only_once(tmp_path, monkeypatch):
     assert await palette.artwork(s, client, [FIRST]) == icons
     client.download_media.assert_awaited_once()
     assert client.download_media.await_args.kwargs["thumb"] is None
-
-
-@pytest.mark.parametrize("native", [True, False])
-async def test_key_only_in_resend_and_stable_numbers(tmp_path, monkeypatch, native):
-    pub, _, oid = ready(tmp_path, monkeypatch)
-    s = pub.s
-    icons = options()
-    for item in icons:
-        item["image"] = base64.b64encode(picture()).decode("ascii")
-    palette.install(s, icons, 2)
-
-    async def send(**kwargs):
-        assert kwargs["chat_id"] == pub.cfg["review"] != pub.cfg["target"]
-        return NS(message_id=81, reply_markup=kwargs["reply_markup"] if native else None)
-
-    pub.bot.send_photo = AsyncMock(side_effect=send)
-    pub.bot.edit_message_media = AsyncMock(side_effect=send)
-    assert await legend.sync(pub)
-    assert not await legend.sync(pub)
-    assert s.get("reaction_legend")["native"] == native
-    mark = card_actions.controls(oid, *s.pending_offer(oid, 11), reactions.catalog_ids(s), True)
-    buttons = [b for row in mark.inline_keyboard for b in row]
-    key = next(b for b in buttons if (b.callback_data or "").startswith(reactions.token(FIRST)))
-    assert key.icon_custom_emoji_id == (FIRST[7:] if native else None)
-    if not native:
-        assert any(b.url and b.url.endswith("/81") for b in buttons)
-    palette.install(s, [icons[2], icons[1]], 2)
-    pub.pace = type(pub.pace)()
-    await legend.sync(pub)
-    pub.bot.send_photo.assert_awaited_once()
-    assert pub.bot.edit_message_media.await_args.kwargs["message_id"] == 81
-    assert [i["number"] for i in s.get("reaction_icons")] == [2, 1]
 
 
 async def test_refresh_uses_cached_permissions_and_keeps_them_on_timeout(tmp_path, monkeypatch):
