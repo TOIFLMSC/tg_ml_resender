@@ -1479,15 +1479,97 @@ function shelfButton(parent,title,run){
  b.onclick=async()=>{b.disabled=true;try{await run()}catch(e){notice(e.message)}finally{b.disabled=false}}
  parent.append(b);return b
 }
+let paletteSync
+const motionCache=new Map()
+function swatch(button,icon){
+ const title=icon.number?'Особая реакция №'+icon.number+(icon.alt?' · '+icon.alt:''):icon.id
+ button.setAttribute('aria-label',title)
+ const img=new Image(30,30)
+ if(icon.image){
+  img.alt='';img.src='data:image/png;base64,'+icon.image
+  button.append(img)
+ }else button.append(icon.alt||(icon.number?'':' '+icon.id))
+ if(icon.number){
+  const number=document.createElement('small')
+  number.textContent='№'+icon.number
+  button.append(number)
+ }
+ button.title=title
+ if(!icon.animated||!icon.image||matchMedia('(prefers-reduced-motion: reduce)').matches)return
+ const poster=img.src
+ let active=false
+ async function play(){
+  active=true
+  if(!motionCache.has(icon.id)){
+   const load=fetch('/api/reaction-art/'+icon.id.slice(7),{headers:{Authorization:'Bearer '+key}})
+    .then(r=>r.ok?r.blob():null).then(b=>b?URL.createObjectURL(b):null).catch(()=>null)
+   motionCache.set(icon.id,load)
+  }
+  const url=await motionCache.get(icon.id)
+  if(active&&url&&button.isConnected)img.src=url
+ }
+ function stop(){active=false;img.src=poster}
+ button.addEventListener('pointerenter',play);button.addEventListener('focus',play)
+ button.addEventListener('pointerleave',stop);button.addEventListener('blur',stop)
+}
+function paletteInfo(p){
+ const info=p.palette||{}
+ $('reactionPalette').hidden=!info.stamp&&!p.icons.length&&!info.pending&&!info.error
+ $('paletteTitle').textContent='Реакции канала · '+p.icons.length+(info.custom?' · Особых '+info.custom:'')
+ $('paletteStatus').textContent=info.error?'Обновление отложено. Сохранён последний список.':
+  info.pending?'Обновляем…':info.stamp?'Обновлено в '+new Date(info.stamp*1000).toLocaleTimeString('ru',{hour:'2-digit',minute:'2-digit'}):''
+ $('paletteSwatches').replaceChildren()
+ for(const icon of p.icons){
+  const sample=document.createElement('span')
+  sample.setAttribute('role','img')
+  swatch(sample,icon)
+  if(icon.number)sample.tabIndex=0
+  $('paletteSwatches').append(sample)
+ }
+ const hint=p.maximum===1?'Можно выбрать одну реакцию.':'Можно выбрать до двух реакций.'
+ $('paletteHint').textContent=info.pending&&!p.icons.length?'Получаем список из Telegram.':!p.icons.length?'В канале нет доступных реакций.':hint+
+  (info.custom?' Номера особых эмодзи совпадают с номерами в Resend.':'')+
+  (info.fallback?' У части эмодзи временно упрощённое превью.':'')+
+  (info.manual?.length?' Пока только вручную — '+p.icons.filter(i=>info.manual.includes(i.id)).map(i=>'№'+i.number).join(', ')+'.':'')
+}
+async function refreshPalette(signal){
+ if(!state.publication)return
+ paletteInfo(state.publication)
+ try{
+  for(let i=0;i<45&&!signal.aborted;i++){
+   const data=await (i?request('state?scope=palette',null,signal):request('refresh-reactions',{},signal))
+   if(signal.aborted||location.hash!=='#batch')return
+   const p=state.publication
+   const changed=data.palette?.version!==p.palette?.version
+   Object.assign(p,data);paletteInfo(p)
+   if(changed&&$('preview').childElementCount){
+    if(shelf)await showShelf(shelf)
+    else{
+     tag='';$('release').disabled=true
+     for(const area of document.querySelectorAll('#preview .iconChoices'))area.remove()
+     $('batchHint').textContent='Изменились реакции канала. Рассчитайте состав ещё раз.'
+    }
+   }
+   if(!data.palette?.pending||data.palette.error)return
+   await new Promise(resolve=>setTimeout(resolve,2500))
+  }
+ }catch{
+  if(!signal.aborted)$('paletteStatus').textContent='Показан сохранённый список'
+ }
+}
 function editIcons(block,row){
  const p=state.publication
- if(!p?.icons.length||!row.choice)return
+ if(!row.choice||!p)return
+ if(!p.icons.length){
+  if(row.choice.origin==='unavailable')block.append('Выбранная реакция удалена. Пост выйдет без реакции.')
+  return
+ }
  let picked=[...row.choice.icons],open=false
  const controls=document.createElement('div');controls.className='iconChoices'
  block.append(controls)
  function render(){
   const head=document.createElement('span')
-  head.textContent=({empty:'Без подсказки',manual:'Ваш выбор',model:'Прогноз модели'})[row.choice.origin]||'Реакции'
+  head.textContent=({empty:'Без подсказки',manual:'Ваш выбор',model:'Прогноз модели',unavailable:'Реакция удалена · без реакции'})[row.choice.origin]||'Реакции'
   controls.replaceChildren(head)
   for(const icon of p.icons){
    if(!open&&!picked.includes(icon.id))continue
@@ -1499,8 +1581,7 @@ function editIcons(block,row){
     else throw Error('Сначала снимите одну из двух реакций')
     render();controls.children[1+p.icons.indexOf(icon)].focus()
    })
-   const img=new Image(30,30);img.alt=icon.id;img.src='data:image/png;base64,'+icon.image
-   b.append(img);b.setAttribute('aria-pressed',picked.includes(icon.id))
+   swatch(b,icon);b.setAttribute('aria-pressed',picked.includes(icon.id))
   }
   shelfButton(controls,open?'Скрыть варианты':picked.length?'Заменить':'Выбрать',()=>{open=!open;render()})
   const save=async values=>{
@@ -1547,6 +1628,18 @@ function paintList(rows){
    }else{
     const when=state.publication.plan[row.id]
     cards.textContent=labels[row.state]+' · '+new Date(1000*(when||row.updated)).toLocaleString('ru',{timeZone:'Europe/Moscow'})+' МСК'+(row.reaction?' · Реакция '+row.reaction:'')
+    if(row.choice){
+     const selected=document.createElement('div');selected.className='iconChoices'
+     selected.textContent=row.choice.origin==='unavailable'?'Реакция удалена · без реакции':row.choice.icons.length?'Выбрано':'Без реакции'
+     for(const id of row.choice.icons){
+      const sample=document.createElement('span');sample.setAttribute('role','img')
+      const icon=state.publication.icons.find(i=>i.id===id)
+      if(icon)swatch(sample,icon)
+      else sample.textContent=id.startsWith('custom:')?'Особая реакция из истории':id
+      selected.append(sample)
+     }
+     block.append(selected)
+    }
     if(['approved','cancelled'].includes(row.state)&&(row.state==='approved'||row.origin==='archive')){
      const cancel=row.state==='approved'
      shelfButton(block,cancel?'Отменить публикацию':'Вернуть в архив',async()=>{
@@ -1582,6 +1675,11 @@ $('batchSize').onchange=()=>{invalidate();clearMedia()}
 action('previewBtn',async()=>{
  invalidate();clearMedia();const rev=listRevision,b=await request('preview',params())
  if(listRevision!==rev)return
+ if(b.palette_version&&b.palette_version!==state.publication.palette?.version){
+  const latest=await request('state?scope=palette')
+  if(listRevision!==rev)return
+  Object.assign(state.publication,latest);paletteInfo(state.publication)
+ }
  $('count').textContent='Исходных постов · '+new Set(b.rows.map(r=>r.post)).size+' / Предложений · '+b.rows.length+' / Вложений · '+b.rows.reduce((n,r)=>n+r.items.length,0)+(b.count?' / В архиве · '+b.count:'')
  paintList(b.rows)
  tag=state.can_send&&state.mode!=='closed'&&!state.publication?.config.pause&&b.rows.length?b.tag:''
@@ -1660,6 +1758,9 @@ function publication(){
  inv.state==='running'?'Проверено постов · '+(inv.checked||0)+' из '+(inv.total||'…')+(inv.retry>Date.now()/1000?' · Пауза Telegram до '+new Date(inv.retry*1000).toLocaleTimeString('ru'):''):
  inv.state?'Сбор остановлен. Проверьте подключение Telegram.':'История ещё не собрана.'
  const pc=n=>n==null?'—':n+'%'
+ $('customReport').textContent=p.palette?.custom?
+  'Особые эмодзи · '+p.palette.custom+' / Совпадений с ручным выбором · '+
+  (p.palette.compared?p.palette.hits+' из '+p.palette.compared:'пока нет сравнений'):''
  $('reactionReport').innerHTML=Object.entries(p.report).filter(([n])=>n!=='version').map(([n,r])=>line(n,'Обучение · '+r.train+' / Проверка · '+r.n,r.n?'Полное совпадение · '+pc(r.exact)+' / Первая · '+pc(r.top1)+' / Вторая · '+pc(r.second)+' / Полнота · '+pc(r.recall)+' / Macro F1 · '+pc(r.macro)+' / С прогнозом · '+pc(r.coverage):'Мало данных')).join('')
 }
 action('collectReactions',async()=>{
@@ -1846,7 +1947,14 @@ function view(){
  document.querySelectorAll('.flowTabs a').forEach(a=>a.hash==='#'+name?a.setAttribute('aria-current','page'):a.removeAttribute('aria-current'))
  refreshFlow()
  if(name==='quality'){resultProgress();publication()}
- clearMedia();invalidate();if(name==='batch')showShelf(0);if(name==='round')round();notice('');$('status').textContent='';scrollTo(0,0)
+ clearMedia();invalidate()
+ paletteSync?.abort()
+ for(const image of motionCache.values())image.then(url=>{if(url)URL.revokeObjectURL(url)})
+ motionCache.clear()
+ if(name==='batch'){
+  showShelf(0);paletteSync=new AbortController();refreshPalette(paletteSync.signal)
+ }
+ if(name==='round')round();notice('');$('status').textContent='';scrollTo(0,0)
  if(name==='round')positionReview()
 }
 function positionReview(){

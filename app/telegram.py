@@ -29,7 +29,7 @@ from aiogram.types import (
 from telethon import TelegramClient, functions, utils
 from telethon.errors import AuthKeyError, FloodWaitError, RPCError, UnauthorizedError
 
-from app import card_actions, dedup, publishing, reactions
+from app import card_actions, dedup, legend, publishing, reactions
 from app.album import (
     display,
     keyboard,
@@ -951,7 +951,7 @@ class Publisher:
                 callback_data=f"edit:{oid}:{card['rev']}" if overlap else f"status:{oid}"
             )]])
         else:
-            mark = queued_buttons(oid, queue_label(card))
+            mark = queued_buttons(oid, queue_label(card), card.get("custom", ()))
         try:
             if msg is None:
                 await self.bot.edit_message_reply_markup(
@@ -1109,7 +1109,7 @@ class Publisher:
 
     def acknowledge(self, oid, payload):
         with self.s.db:
-            self.s.db.execute("""UPDATE offers SET payload=json_remove(json_set(payload,'$.ui_ack',json(?)),'$.needs_caption')
+            self.s.db.execute("""UPDATE offers SET payload=json_remove(json_set(payload,'$.ui_ack',json(?)),'$.needs_caption','$.refresh_icons')
                 WHERE id=? AND state='pending' AND json(payload)=json(?)""",
                 (dump(card_actions.stamp(payload)), oid, dump(payload)))
 
@@ -1119,7 +1119,8 @@ class Publisher:
             return False
         for oid, control, raw in self.s.db.execute("""SELECT id,control,payload FROM offers
             WHERE state='pending' AND control IS NOT NULL AND error IS NULL
-            AND json_type(payload,'$.draft') IS NULL AND json_type(payload,'$.needs_caption') IS NULL
+            AND (json_type(payload,'$.draft') IS NULL OR json_extract(payload,'$.refresh_icons')=1)
+            AND json_type(payload,'$.needs_caption') IS NULL
             AND (json_extract(payload,'$.edit_rev') IS NOT NULL
                  OR json_extract(payload,'$.palette') IS NOT NULL)""").fetchall():
             payload = json.loads(raw)
@@ -1132,10 +1133,12 @@ class Publisher:
             async with lock:
                 try:
                     post, original, payload = self.s.pending_offer(oid, control)
-                    # A missed tap is interactive, even when replayed after a restart.
-                    if (self.pace.waiting[Outbound.PUBLICATION] or self.pace.delay(Outbound.CARD)
-                            or not await self.pace.acquire(Outbound.CARD)):
+                    # Catalog fan-out must leave the interactive budget available.
+                    priority = Outbound.REPAIR if payload.get("refresh_icons") else Outbound.CARD
+                    if self.pace.waiting[Outbound.PUBLICATION]:
                         return False
+                    if self.pace.delay(priority) or not await self.pace.acquire(priority):
+                        continue
                     mark = card_actions.controls(oid, post, original, payload,
                                                  reactions.catalog_ids(self.s),
                                                  publishing.config(self.s)["scheduled"])
@@ -1160,7 +1163,8 @@ class Publisher:
     async def maintenance(self):
         while True:
             if (not self.pace.delay(Outbound.CARD) and not await self.repair_pending()
-                    and not self.pace.delay(Outbound.REPAIR) and not await self.repair_cleared()):
+                    and not self.pace.delay(Outbound.REPAIR) and not await self.repair_cleared()
+                    and not await legend.sync(self)):
                 await self.sync_queue_card()
             await asyncio.sleep(.5)
 
@@ -1189,6 +1193,10 @@ class Publisher:
             await q.answer("Недоступно")
             return
         self.pace.interaction()
+        if q.data == "example":
+            committed()
+            await q.answer("Выбирайте реакцию в карточке поста по номеру образца")
+            return
         action, _, ref = (q.data or "").partition(":")
         oid, sep, rev = ref.partition(":")
         try:
@@ -1525,7 +1533,8 @@ class Publisher:
                     self.s.db.execute("UPDATE offers SET log=? WHERE id=?", (dump(log), oid))
                 else:
                     self.s.db.execute(
-                        "UPDATE offers SET log=?,payload=? WHERE id=?", (dump(log), dump(payload), oid)
+                        """UPDATE offers SET log=?,payload=json_set(payload,'$.file_ids',json(?))
+                           WHERE id=?""", (dump(log), dump(payload.get("file_ids", {})), oid)
                     )
 
         ids = payload.get("file_ids", {}) if final else {}
@@ -1636,7 +1645,8 @@ class Publisher:
             )
 
             if final:
-                reactions.enqueue(self.s,oid,payload,log["publishing0"][0],cfg)
+                current = self.s.db.execute("SELECT payload FROM offers WHERE id=?", (oid,)).fetchone()
+                reactions.enqueue(self.s,oid,json.loads(current[0]),log["publishing0"][0],cfg)
         self.s.flow.decision(row["post"])
         for item in items:
             if item.get("transfer") and item["key"] not in restored:

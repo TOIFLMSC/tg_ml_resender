@@ -116,7 +116,7 @@
  <h2>Сравнение прогнозов</h2>
  <small>Учитываются только прогнозы до вашей оценки. Пропуски исключены.</small>
  <div id="scores"></div>
-<h2>Персональные реакции</h2><p id="historyInfo" role="status"></p><div id="reactionReport"></div>
+<h2>Персональные реакции</h2><p id="historyInfo" role="status"></p><p id="customReport"></p><div id="reactionReport"></div>
 <button id="collectReactions">Собрать мои реакции с 16 июля 2026</button>
 </section>
 <section id="batch" hidden>
@@ -124,6 +124,11 @@
 <div class="scope" id="shelves" role="group" aria-label="Публикации">
 <button aria-pressed="true">Архив</button><button aria-pressed="false">На проверке</button><button aria-pressed="false">Запланировано</button><button aria-pressed="false">Опубликовано</button>
 </div>
+<details id="reactionPalette" hidden>
+<summary><span id="paletteTitle">Реакции канала</span> <span id="paletteStatus" role="status"></span></summary>
+<div id="paletteSwatches" class="iconChoices"></div>
+<p id="paletteHint"></p>
+</details>
 <div id="archiveBar"><p class="intro">Ваши лайки из завершённых сверок. Сначала самые старые посты по дате оригинала. Каждую публикацию вы подтверждаете в Edging Hub Resend.</p>
 <div class="row mt"><label>В партии <select id="batchSize"><option>5</option><option selected>10</option><option>20</option><option>50</option></select></label><button id="previewBtn">Рассчитать состав</button></div></div>
 <p id="count" role="status"></p><div id="preview"></div>
