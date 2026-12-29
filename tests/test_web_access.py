@@ -355,6 +355,12 @@ async def test_public_boundary(account, tmp_path):
                         {"Authorization": "Bearer test"}, {"X-Forwarded-Proto": "http"},
                         {"X-Agent-Request": ""}):
             assert (await call("/api/login/start", {}, **headers)).status == 403
+        icon = await call("/favicon.ico")
+        assert icon.status == 200 and icon.content_type == "image/x-icon"
+        assert icon.headers["Cache-Control"] == "private, no-store"
+        assert (await icon.read()).startswith(b"\x00\x00\x01\x00")
+        assert (await call("/favicon.ico", {})).status == 405
+        assert (await call("/favicon.ico", **{"Sec-Fetch-Site": "cross-site"})).status == 403
         assert (await call("/api/state")).status == 401
         media = "/api/media/" + KEY
         assert (await call(media, Range="bytes=0-1")).status == 401

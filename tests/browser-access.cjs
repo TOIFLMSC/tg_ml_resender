@@ -43,6 +43,30 @@ async function run() {
       await route.fulfill({response})
     })
     await page.goto(origin)
+    const checkIcon = async () => {
+      const link = page.locator('link[rel="icon"]')
+      assert.equal(await link.getAttribute('href'), '/favicon.ico')
+      // Chrome handles tab icons outside the fixture's page.route interception.
+      const response = await page.request.get('http://127.0.0.1:' + port + '/favicon.ico', {
+        headers: {host, 'x-forwarded-host': host, 'x-forwarded-proto': 'https', 'x-forwarded-for': '192.0.2.1'}
+      })
+      assert.equal(response.status(), 200)
+      assert.equal(response.headers()['content-type'], 'image/x-icon')
+      const bytes = await response.body()
+      const size = await page.evaluate(async data => {
+        const image = new Image()
+        image.src = URL.createObjectURL(new Blob([new Uint8Array(data)], {type: 'image/x-icon'}))
+        try {
+          await image.decode()
+          return image.naturalWidth
+        } finally {
+          URL.revokeObjectURL(image.src)
+        }
+      }, Array.from(bytes))
+      assert.equal(size, 48)
+      return bytes
+    }
+    const beforeLogin = await checkIcon()
     const fill = (name, value) => page.fill('input[name=' + name + ']', value)
     const unlock = async () => {
       await fill('pin', '123456')
@@ -86,6 +110,7 @@ async function run() {
     await unlock()
     assert.equal(await page.locator('nav a').count(), 6)
     await page.click('nav a[href="#round"]')
+    assert.deepEqual(await checkIcon(), beforeLogin)
     await page.waitForSelector('#grid:visible')
     await page.waitForSelector('#viewer [data-ready=true]')
     await page.waitForSelector('[data-vote="1"]:enabled')
