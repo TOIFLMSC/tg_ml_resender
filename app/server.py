@@ -362,6 +362,27 @@ def make_app(root, cfg):
             result["waiting"] = round_wait(panel, round_limit - reviewed)
         return result
 
+    def submit_review(data):
+        if data["round"] != db.get("round", 1):
+            raise Conflict("Раунд закрыт")
+        concurrent = parallel.enabled(db)
+        if concurrent:
+            if not db.get("panel") or data["id"] not in db.get("lineup", []):
+                raise Conflict("Пост не входит в текущую сверку")
+        elif (
+            cfg.get("collection_allowed", cfg.get("processing_enabled")) and not db.get("panel")
+        ) or not db.ready(data["id"]):
+            raise Conflict("Ожидаем прогнозы моделей")
+        if db.get("mode") == "auto" and not db.get("audit:" + data["id"]):
+            raise Conflict("Пост больше не участвует в сверке")
+        db.review(data["id"], data["revision"], data["votes"], data["groups"],
+                  pending=concurrent)
+        if concurrent:
+            with sql:
+                parallel.refresh(db)
+        if db.get("mode") == "auto":
+            db.flow.decision(data["id"])
+
     async def state(req):
         if req.query.get("scope") == "round":
             return web.json_response(round_state())
@@ -500,25 +521,7 @@ def make_app(root, cfg):
             if connection.connected:
                 connection.reader.request_catalog()
         elif name == "review":
-            if data["round"] != db.get("round", 1):
-                raise Conflict("Раунд закрыт")
-            concurrent = parallel.enabled(db)
-            if concurrent:
-                if not db.get("panel") or data["id"] not in db.get("lineup", []):
-                    raise Conflict("Пост не входит в текущую сверку")
-            elif (
-                cfg.get("collection_allowed", cfg.get("processing_enabled")) and not db.get("panel")
-            ) or not db.ready(data["id"]):
-                raise Conflict("Ожидаем прогнозы моделей")
-            if db.get("mode") == "auto" and not db.get("audit:" + data["id"]):
-                raise Conflict("Пост больше не участвует в сверке")
-            db.review(data["id"], data["revision"], data["votes"], data["groups"],
-                      pending=concurrent)
-            if concurrent:
-                with sql:
-                    parallel.refresh(db)
-            if db.get("mode") == "auto":
-                db.flow.decision(data["id"])
+            submit_review(data)
             return web.json_response({"ok": True, "review_state": round_state()})
         elif name == "close":
             if parallel.enabled(db):
@@ -756,6 +759,55 @@ def make_app(root, cfg):
             sql.close()
 
     app.cleanup_ctx.append(manage)
+    if os.environ.get("AGENT_WEB_HOST"):
+        from .clips import clip_info
+        from .web_access import make_public, review_media
+        from .web_admin import open_owner
+
+        def snapshot():
+            state = round_state()
+            card = state["current"]
+            if card:
+                for item in card["items"]:
+                    item.pop("mime", None)
+                    item.pop("pos", None)
+                    if item.get("stream") and (clip := clip_info(db.flow, item["key"])):
+                        item.update(seconds=clip["seconds"], source_seconds=clip["source_seconds"])
+            wait = state.get("waiting", {})
+            return {
+                **{key: state[key] for key in ("round", "reviewed", "round_limit", "total")},
+                "current": card,
+                "online": time.time() - db.get("worker", 0) < 120,
+                "telegram_ready": bool(connection.ready),
+                "qr_enabled": False,
+                "waiting": {k: wait[k] for k in (
+                    "queued", "scored", "trained", "models", "failed", "delayed"
+                ) if k in wait},
+                "progress": state.get("progress"),
+            }
+
+        def public_review(data):
+            card = round_state()["current"]
+            if not card or card["id"] != data["id"]:
+                raise Conflict("Сверка устарела")
+            submit_review(data)
+            return snapshot()
+
+        public = make_public(
+            open_owner()[0], os.environ["AGENT_WEB_HOST"], snapshot, public_review,
+            lambda key: review_media(db, round_state, key),
+        )
+
+        async def listen(app):
+            runner = web.AppRunner(public, access_log=None)
+            await runner.setup()
+            try:
+                await web.TCPSite(runner, "127.0.0.1", 18766).start()
+                yield
+            finally:
+                await runner.cleanup()
+
+        app.cleanup_ctx.append(listen)
     app.router.add_get("/healthz", health)
     app.router.add_get("/", static)
     app.router.add_get("/{name:style.css|app.js}", static)

@@ -1,0 +1,44 @@
+* { box-sizing: border-box }
+:root {
+  color-scheme: light dark;
+  --bg: #eef5fb;
+  --text: #172f44;
+  --surface: #fff;
+  --line: #c6d7e3;
+  --accent: #096bc0;
+  font: 16px/1.45 system-ui, sans-serif;
+  background: var(--bg);
+  color: var(--text)
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #101c29; --text: #e5f2fc; --surface: #1c2d40; --line: #34485f; --accent: #2376b9 }
+}
+body { margin: auto; max-width: 920px; padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)) }
+[hidden] { display: none !important }
+#gate { width: min(100%, 360px); margin: 6dvh auto }
+h1 { font-size: 26px; text-align: center }
+form, label { display: grid; gap: 14px }
+label { font-size: 14px; gap: 6px; font-weight: 600 }
+button, input, select { font: 16px system-ui; color: inherit; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 10px; min-height: 44px; min-width: 0 }
+input { min-height: 48px }
+input[inputmode=numeric] { font-size: 21px; letter-spacing: .4em; text-align: center }
+button { cursor: pointer }
+button:disabled { opacity: .55; cursor: default }
+button[aria-pressed=true], .primary { background: var(--accent); color: white }
+header, #choices, #frames { display: flex; align-items: center; gap: 8px; flex-wrap: wrap }
+header strong { margin-right: auto }
+header button { font-size: 14px }
+#status, #series, #frames, #choices, #save { margin-top: 12px }
+#status { white-space: pre-line }
+#media { display: grid; place-items: center; background: var(--surface); border-radius: 16px; margin-top: 12px; min-height: 120px }
+img, video { max-width: 100%; max-height: 52dvh; object-fit: contain }
+#choices button { flex: 1 }
+#save { width: 100% }
+dialog { border: 0; border-radius: 16px; width: min(92vw, 420px); overflow-wrap: anywhere; color: inherit; background: var(--bg) }
+dialog::backdrop { background: #091d3770 }
+dialog button { margin: 6px 0 }
+@media (min-width: 760px) {
+  #card { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 12px 24px; align-items: start }
+  #media { grid-row: span 4 }
+  img, video { max-height: 70dvh }
+}
