@@ -119,13 +119,21 @@ $("alternative").onclick = () => {
   setRecovery(fields.code.inputMode === "numeric");
   fields.code.focus();
 };
+function submitPin() {
+  if (step === "pin" && challenge && !form.hidden && fields.pin.matches(":enabled") &&
+      /^[0-9]{6}$/.test(fields.pin.value)) form.requestSubmit();
+}
+fields.pin.addEventListener("input", submitPin);
+fields.pin.addEventListener("change", submitPin);
 form.onsubmit = async event => {
   event.preventDefault();
   const button = form.querySelector(".primary");
   if (button.disabled || !challenge || !step) return;
+  if (step === "pin" && !/^[0-9]{6}$/.test(fields.pin.value)) return;
   button.disabled = true;
   try {
     const data = Object.fromEntries(new FormData(form));
+    if (step === "pin") fields.pin.disabled = true;
     form.reset();
     const result = await api("login/" + step, data);
     if (!result.window) {
@@ -150,6 +158,7 @@ form.onsubmit = async event => {
     }
     await showLogin(error.message === "410" ? "Время входа истекло. Начните заново." : "Проверьте соединение");
   } finally {
+    if (step === "pin" && !form.hidden) fields.pin.disabled = false;
     button.disabled = false;
   }
 };
