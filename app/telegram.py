@@ -12,6 +12,7 @@ from collections import deque
 from datetime import UTC, datetime
 from functools import cached_property
 from itertools import groupby
+from time import monotonic
 from weakref import WeakValueDictionary
 
 from aiogram import Bot
@@ -259,6 +260,9 @@ class AccountMismatch(ValueError):
 
 
 class Reader:
+    catalog_task = None
+    poll_delays = (100, 200, 300, 600)
+
     def __init__(self, store, cfg):
         self.s = store
         self.cfg = cfg
@@ -276,6 +280,38 @@ class Reader:
     def avatars(self):
         return AvatarCache(self.s.root)
 
+    @cached_property
+    def source_polls(self):
+        # Only the live reader owns timers. Reconnecting a source changes its version.
+        return {}
+
+    def schedule_source(self, source, version, active):
+        key = (source, version)
+        previous = self.source_polls.get(key, (0, 0))[1]
+        step = 0 if active else min(previous + 1, len(self.poll_delays) - 1)
+        self.source_polls[key] = (monotonic() + self.poll_delays[step], step)
+
+    def catalog_due(self):
+        stamp = self.s.get("catalog_time", 0)
+        return not self.ready or not stamp or time.time() - stamp >= 3600
+
+    def flood_delay(self):
+        return max(0, self.s.get("reader_retry_at", 0) - time.time())
+
+    def request_catalog(self):
+        # An owner can enter Sources during a large download. Share the same
+        # background task with the reader and all other open tabs.
+        if self.catalog_task is not None:
+            if not self.catalog_task.done() or self.catalog_task.exception() is not None:
+                return
+            self.catalog_task = None
+        with self.s.db:
+            self.s.put("catalog_time", 0)
+        if self.client.is_connected() and not self.flood_delay():
+            with self.s.db:
+                self.s.put("reader", "loading")
+            self.catalog_task = asyncio.create_task(self.refresh())
+
     def note_flood(self, exc):
         seconds = max(1, exc.seconds) + 1
         with self.s.db:
@@ -285,13 +321,19 @@ class Reader:
         return seconds
 
     async def wait_flood(self, exc):
-        await asyncio.sleep(self.note_flood(exc))
+        self.note_flood(exc)
+        # The catalog and a concurrent download can extend the same pause.
+        while delay := self.flood_delay():
+            await asyncio.sleep(delay)
         with self.s.db:
             self.s.put("reader_retry_at", 0)
             self.s.put("reader", "loading")
 
     async def catalog_call(self, call):
         while True:
+            if delay := self.flood_delay():
+                await asyncio.sleep(delay)
+                continue
             try:
                 return await call()
             except FloodWaitError as exc:
@@ -411,7 +453,10 @@ class Reader:
             since = start["floor"] if start.get("mode") == "unread" else s.source_since(source)
             if version is None or source == str(self.cfg.get("target")):
                 return
+        active = False
         while True:
+            if self.flood_delay():
+                return
             cursor = s.get(cursor_key)
             options = (
                 {"min_id": cursor, "reverse": True}
@@ -428,7 +473,12 @@ class Reader:
             if not batch:
                 if history:
                     s.complete_history(source, version)
+                elif cycle is not None:
+                    self.schedule_source(source, version, active)
                 return
+            active = True
+            if cycle is not None:
+                self.source_polls.pop((source, version), None)
             emitted = False
             for _, group in groupby(batch, lambda m: m.grouped_id or -m.id):
                 if history and s.get("training", {}).get(source) != version:
@@ -459,6 +509,10 @@ class Reader:
                 if history or not accepted:
                     with s.db:
                         s.put(cursor_key, part[-1].id)
+                # Only a fully consumed short page proves we reached the live edge.
+                # A partial album or a full round must not delay the next page.
+                if cycle is not None and len(batch) < 110 and part[-1] is batch[-1]:
+                    self.schedule_source(source, version, True)
                 if accepted:
                     emitted = True
                     yield True
@@ -496,22 +550,32 @@ class Reader:
         """One external post per source per turn, resuming after the last commit."""
         s = self.s
         for source in s.get("training", {}):
-            if s.flow.mode not in ("inventory", "running"):
+            if self.flood_delay() or s.flow.mode not in ("inventory", "running"):
                 return
             await self._advance(source)
-        sources = sorted(s.get("sources", {}))
-        if not sources or s.flow.mode not in ("inventory", "running"):
+        versions = s.get("sources", {})
+        for key in list(self.source_polls):
+            if versions.get(key[0]) != key[1]:
+                del self.source_polls[key]
+        if not versions or s.flow.mode not in ("inventory", "running"):
             return
         cycle = self._collection_key()
         room = s.flow.round_room()
         # Bound the working set even when automatic collection has no round quota.
         budget = min(110, room) if room is not None else 110
+        if not budget:
+            return
+        now = monotonic()
+        sources = sorted(
+            src for src, version in versions.items()
+            if self.source_polls.get((src, version), (0, 0))[0] <= now
+        )
         offset = bisect_right(sources, s.get("last_collected_source", ""))
         queue = deque(
             (src, self._posts(src, False, cycle)) for src in sources[offset:] + sources[:offset]
         )
         empty = set()
-        while queue and budget and cycle == self._collection_key():
+        while queue and budget and not self.flood_delay() and cycle == self._collection_key():
             source, iterator = queue.popleft()
             if source in empty:
                 break  # No usable posts in one complete pass. Resume at the next poll.
@@ -644,6 +708,8 @@ class Reader:
 
     async def materialize(self, source, item, expected=None, part=None, *, verified_at=None):
         async with self.download_lock:
+            if verified_at is None and self.flood_delay():
+                raise BufferError("Paused")
             flow = self.s.flow
             size = item["bytes"]
             if size <= 0 or size > flow.limits["file"]:
@@ -654,6 +720,8 @@ class Reader:
                 raise FetchError("Канал недоступен в текущей сессии")
             if part is None or (verified_at is not None and time.monotonic() - verified_at >= 30):
                 part = await self.client.get_messages(int(source), ids=item["origin"])
+                if verified_at is None and self.flood_delay():
+                    raise BufferError("Paused")
             check_origin(part, item["origin"])
             if fingerprint(part) != item["fingerprint"]:
                 raise FetchError("Исходная публикация изменилась после обработки")
@@ -711,7 +779,7 @@ class Reader:
         current = None
         replanned = set()
         for r in rows:
-            if flow.mode != "running":
+            if flow.mode != "running" or self.flood_delay():
                 break
             if r["post"] in replanned or not flow.current(r):
                 continue
@@ -793,21 +861,31 @@ class Reader:
         try:
             while True:
                 try:
-                    delay = self.s.get("reader_retry_at", 0) - time.time()
-                    if delay > 0:
-                        await asyncio.sleep(delay + 1)
+                    if delay := self.flood_delay():
+                        await asyncio.sleep(delay)
+                        continue
                     if not self.client.is_connected():
                         await self.client.connect()
                         self.ready = False
-                    if not self.ready or time.time() - self.s.get("catalog_time", 0) > 600:
-                        await self.refresh()
+                    if self.catalog_task is None and self.catalog_due():
+                        self.request_catalog()
+                    if self.catalog_task is not None:
+                        task = self.catalog_task
+                        try:
+                            await task
+                        finally:
+                            if self.catalog_task is task:
+                                self.catalog_task = None
+                    if not self.ready or self.flood_delay():
+                        continue
                     self.s.flow.clean()
                     if self.s.flow.mode in ("inventory", "running"):
                         await self.collect_sources()
                         if self.s.flow.mode == "running":
                             await self.drain()
-                    with self.s.db:
-                        self.s.put("reader", "online")
+                    if self.catalog_task is None and not self.flood_delay():
+                        with self.s.db:
+                            self.s.put("reader", "online")
                 except (UnauthorizedError, AuthKeyError, AccountMismatch):
                     with self.s.db:
                         self.s.put("reader", "expired")
@@ -823,6 +901,9 @@ class Reader:
                 await asyncio.sleep(10)
         finally:
             self.ready = False
+            if self.catalog_task is not None:
+                self.catalog_task.cancel()
+                await asyncio.gather(self.catalog_task, return_exceptions=True)
             await self.client.disconnect()
 
 

@@ -365,6 +365,17 @@ def make_app(root, cfg):
     async def state(req):
         if req.query.get("scope") == "round":
             return web.json_response(round_state())
+        if req.query.get("scope") == "catalog":
+            stamp = db.get("catalog_time", 0)
+            result = {
+                "account": connection.connected,
+                "catalog_time": stamp,
+                "reader": db.get("reader", "offline"),
+                "reader_retry_at": db.get("reader_retry_at", 0),
+            }
+            if stamp and connection.connected:
+                result["catalog"] = db.get("catalog", {"channels": [], "folders": []})
+            return web.json_response(result)
         models = [
             r[0] for r in sql.execute("SELECT DISTINCT version FROM predictions ORDER BY version")
         ]
@@ -480,8 +491,8 @@ def make_app(root, cfg):
                 allowed &= {x["id"] for x in db.get("catalog", {}).get("channels", [])}
             db.sources(ids, data["rev"], allowed, start, data.get("day"), borders)
         elif name == "refresh":
-            with sql:
-                db.put("catalog_time", 0)
+            if connection.connected:
+                connection.reader.request_catalog()
         elif name == "review":
             if data["round"] != db.get("round", 1):
                 raise Conflict("Раунд закрыт")

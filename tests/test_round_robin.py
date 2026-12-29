@@ -71,7 +71,8 @@ async def test_three_channels_round_and_restarts(tmp_path, monkeypatch):
     assert s.get("cursor:-3") == 20
 
 
-async def test_empty_failed_and_skipped_do_not_consume_turn(tmp_path):
+async def test_empty_failed_and_skipped_do_not_consume_turn(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.telegram.monotonic", lambda: 0)
     text = message(1)
     text.photo = text.gif = text.video = None
     pages = {
@@ -88,6 +89,7 @@ async def test_empty_failed_and_skipped_do_not_consume_turn(tmp_path):
     assert rd.s.get("cursor:-1") == 5
     pages["-3"] = [message(1)]
     pages["-2"] = [message(1)]
+    monkeypatch.setattr("app.telegram.monotonic", lambda: 200)
     await rd.collect_sources()
     assert order(rd.s)[-2:] == ["-2", "-3"]
     assert rd.s.get("issue:-2") is None

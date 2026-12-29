@@ -45,7 +45,14 @@ async def test_continue_dialogs_on_same_page(tmp_path, monkeypatch):
     archive = AsyncMock()
     archive.__anext__.side_effect = [StopAsyncIteration()]
     rd.client.iter_dialogs = Mock(side_effect=[pages, archive])
-    sleep = AsyncMock()
+    now = 1_800_000_000
+    monkeypatch.setattr("app.telegram.time.time", lambda: now)
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    sleep = AsyncMock(side_effect=advance)
     monkeypatch.setattr(asyncio, "sleep", sleep)
     await rd.refresh()
     assert rd.allowed == {"-1", "-2"}

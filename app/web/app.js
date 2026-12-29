@@ -9,7 +9,7 @@ if(/^#login=[A-Za-z0-9_-]{32,120}$/.test(location.hash)){
 }
 function notice(s){$('alert').hidden=!s;$('alert').textContent=s}
 async function request(path,data,signal){
- if(data&&path!=='review'&&(lastReview()||saving))throw Error('Дождитесь сохранения оценки и повторите.')
+ if(data&&path!=='review'&&path!=='refresh'&&(lastReview()||saving))throw Error('Дождитесь сохранения оценки и повторите.')
  if(path==='review'&&!signal&&AbortSignal.timeout)signal=AbortSignal.timeout(15000)
  const r=await fetch('/api/'+path,{method:data?'POST':'GET',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:data?JSON.stringify(data):undefined,signal})
  if(!r.ok){
@@ -183,14 +183,11 @@ action('apply',async()=>{
   await load('Список сохранён');$('note').textContent='Список сохранён';showSources()
  }finally{$('sources').inert=false}
 })
-action('refresh',async()=>{
- if(!$('undo').disabled&&!confirm('Обновление отменит несохранённый выбор. Продолжить?'))return
- await reloadCatalog('Запрос списка каналов завершён')
-})
+let inSources=false,catalogSync=null
+$('refresh').onclick=()=>reloadCatalog()
 function initSources(){
  discardOldIcons()
  training=location.hash==='#training'
- const chosen=training?state.training:state.sources
  $('note').textContent=''
  $('externalTab').setAttribute('aria-pressed',!training)
  $('trainingTab').setAttribute('aria-pressed',training)
@@ -207,12 +204,25 @@ function initSources(){
  $('connect').hidden=state.account||!state.qr_enabled
  $('refresh').hidden=!state.account
  $('apply').textContent=training?'Сохранить для обучения':'Сохранить выбор'
+ rebuildCatalog()
+ selected=new Set(committed)
+ pickFolder(0)
+ readerStatus()
+}
+function rebuildCatalog(draft=[]){
+ const chosen=training?state.training:state.sources
  folderNames=['Все',...state.catalog.folders.map(f=>f.title),'Архив','Без папки']
  const folders=state.catalog.folders.map(f=>f.id)
  catalog=state.catalog.channels.filter(c=>training||!state.excluded.includes(c.id)).map(c=>[c.name||'Без названия',c.user,c.folders.map(id=>folders.indexOf(id)+1).filter(Boolean),c.id,!!c.archived,c.photo,c.thumb])
- for(const id of chosen)if(!catalog.some(c=>c[3]===id))catalog.push(['Недоступен · '+id,'',[],id])
- committed=new Set(members(0).filter(i=>chosen.includes(catalog[i][3])));selected=new Set(committed)
- buildFolders();pickFolder(0)
+ const index=new Map(catalog.map((row,i)=>[row[3],i]))
+ for(const id of [...chosen,...draft])if(!index.has(id)){
+  index.set(id,catalog.length);catalog.push(['Недоступен · '+id,'',[],id])
+ }
+ committed=new Set(chosen.map(id=>index.get(id)))
+ buildFolders()
+ return index
+}
+function readerStatus(){
  $('reader').textContent=!state.account?(state.qr_enabled?'Подключите Telegram, чтобы увидеть свои каналы.':'Вход в Telegram ещё не настроен.'):state.reader==='online'?'Список получен из Telegram':
  state.reader==='loading'?'Получаем каналы и папки из Telegram…':
  state.reader==='FloodWaitError'&&state.reader_retry_at?'Telegram запросил паузу. Продолжим после '+new Date(state.reader_retry_at*1000).toLocaleTimeString('ru'):'Ожидаем Telegram · '+state.reader
@@ -250,7 +260,7 @@ async function handshake(op,password){
   if(p!=='scanning')hideQR()
   if(p==='connected'){
    authId=null;$('authBox').close()
-   await reloadCatalog('Telegram подключён')
+   await load('Telegram подключён')
    return
   }
   if(p==='password'){
@@ -290,14 +300,63 @@ $('twoFactor').onsubmit=e=>{
  $('cloudPassword').value='';$('twoFactor').hidden=true
  ++authGeneration;handshake('password',value)
 }
-async function reloadCatalog(message){
- await request('refresh',{})
- for(let i=0;i<16;i++){
-  const latest=await request('state')
-  if(latest.catalog_time||!latest.account)break
-  await new Promise(resolve=>setTimeout(resolve,800))
+function mergeCatalog(latest){
+ // Telegram returns dialogs in activity order. Capture edits at response time by ID.
+ const draft=[...selected].map(i=>[catalog[i][3],days.get(i)])
+ const folderId=state.catalog.folders[folder-1]?.id
+ const special=folderNames.length-folder
+ const focus=document.activeElement?.dataset
+ const peer=catalog[focus?.peer??focus?.day]?.[3]
+ const offset=$('folders').scrollLeft
+ Object.assign(state,latest)
+ discardOldIcons()
+ const index=rebuildCatalog(draft.map(([id])=>id))
+ selected=new Set(draft.map(([id])=>index.get(id)))
+ days.clear()
+ for(const [id,day] of draft)if(day!==undefined)days.set(index.get(id),day)
+ if(folderId!==undefined)folder=state.catalog.folders.findIndex(f=>f.id===folderId)+1
+ else if(folder)folder=folderNames.length-special
+ $('folders').scrollLeft=offset
+ showSources()
+ if(index.has(peer)){
+  const attr=focus.day===undefined?'peer':'day'
+  $('catalog').querySelector('[data-'+attr+'="'+index.get(peer)+'"]')?.focus({preventScroll:true})
  }
- await load(message)
+}
+async function reloadCatalog(){
+ if(catalogSync||!state.account)return
+ const controller=catalogSync=new AbortController()
+ const signal=controller.signal
+ $('refresh').disabled=true
+ $('reader').textContent='Обновляем каналы и папки в фоне…'
+ try{
+  await request('refresh',{},signal)
+  let attempts=0
+  while(!signal.aborted){
+   const latest=await request('state?scope=catalog',null,signal)
+   if(signal.aborted)return
+   if(!latest.account){
+    Object.assign(state,latest)
+    $('connect').hidden=!state.qr_enabled;$('refresh').hidden=true
+    inSources=false;readerStatus();return
+   }
+   if(latest.catalog){
+    mergeCatalog(latest)
+    $('reader').textContent='Список обновлён из Telegram'
+    return
+   }
+   const retry=latest.reader_retry_at*1000-Date.now()
+   if(!(retry>0)&&(!['loading','online','FloodWaitError'].includes(latest.reader)||++attempts>90)){
+    throw Error('Попробуйте ещё раз.')
+   }
+   $('reader').textContent=retry>0?'Telegram запросил паузу до '+new Date(latest.reader_retry_at*1000).toLocaleTimeString('ru'):'Обновляем каналы и папки в фоне…'
+   await new Promise(resolve=>setTimeout(resolve,Math.min(30000,Math.max(2000,retry||0))))
+  }
+ }catch(e){
+  if(!signal.aborted)$('reader').textContent='Не удалось обновить список. '+e.message
+ }finally{
+  if(catalogSync===controller){catalogSync=null;$('refresh').disabled=false}
+ }
 }
 function clearMedia(){
  closeShootMenu()
@@ -1777,6 +1836,12 @@ function view(){
  }
  const name=['sources','round','quality','batch','review','stream','collection','dataset'].includes(id)?id:'sources'
  document.querySelectorAll('section').forEach(s=>s.hidden=s.id!==name)
+ const entering=name==='sources'&&state.account
+ if(entering&&!inSources)reloadCatalog()
+ if(!entering&&catalogSync){
+  catalogSync.abort();catalogSync=null;$('refresh').disabled=false
+ }
+ inSources=entering
  document.querySelectorAll('nav a').forEach(a=>{if(a.hash==='#'+(['collection','dataset'].includes(name)?'stream':name))a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')})
  document.querySelectorAll('.flowTabs a').forEach(a=>a.hash==='#'+name?a.setAttribute('aria-current','page'):a.removeAttribute('aria-current'))
  refreshFlow()
