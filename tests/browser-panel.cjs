@@ -48,7 +48,6 @@ async function run(){
      await page.locator('input[name=code]').fill(codes.shift())
      await page.click('#login .primary')
      await page.locator('input[name=pin]').fill('123456')
-     await page.click('#login .primary')
     }
     await page.waitForSelector('#shell:visible')
     if(mode==='web'){
@@ -88,7 +87,6 @@ async function run(){
      await page.click('#lock')
      await page.waitForSelector('input[name=pin]')
      await page.fill('input[name=pin]','123456')
-     await page.click('#login .primary')
      await page.waitForSelector('#shell:visible')
      await page.waitForSelector('#viewer [data-ready=true]')
      if(device==='pc'){

@@ -53,7 +53,6 @@ async function run(){
   await page.fill('input[name=code]',code)
   await click('#login .primary')
   await page.fill('input[name=pin]','123456')
-  await click('#login .primary')
   }
   await page.waitForSelector('#shell:visible')
   if(basic){

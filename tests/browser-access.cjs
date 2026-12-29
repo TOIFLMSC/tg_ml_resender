@@ -27,11 +27,18 @@ async function run() {
     const page = await browser.newPage()
     page.on('pageerror', error => console.error(error.message))
     page.setDefaultTimeout(8000)
-    let failedWindow, lockStatus
+    let failedWindow, lockStatus, pinRequests = 0, disconnect = false
     await page.route('**/*', async route => {
       const request = route.request()
       const url = new URL(request.url())
       if (url.origin !== origin) return route.abort()
+      if (url.pathname === '/api/login/pin') {
+        pinRequests++
+        if (disconnect) {
+          disconnect = false
+          return route.abort()
+        }
+      }
       const headers = {...await request.allHeaders(), host, 'x-forwarded-host': host,
         'x-forwarded-proto': 'https', 'x-forwarded-for': '192.0.2.1'}
       if (url.pathname === '/api/state' && !failedWindow) {
@@ -69,12 +76,13 @@ async function run() {
     const beforeLogin = await checkIcon()
     const fill = (name, value) => page.fill('input[name=' + name + ']', value)
     const unlock = async () => {
+      const before = pinRequests
       await fill('pin', '123456')
-      await page.click('form .primary')
       await page.waitForSelector('#shell:visible').catch(async error => {
         console.error('Login status:', await page.textContent('#message'))
         throw error
       })
+      assert.equal(pinRequests, before + 1)
     }
     await fill('login', 'owner')
     await fill('password', 'example password')
@@ -92,10 +100,20 @@ async function run() {
     assert(!await page.isVisible('input[name=code]'))
     assert.equal(await page.inputValue('input[name=code]'), '')
     assert.equal((await page.context().cookies(origin)).length, 0)
-    await fill('pin', '123456')
+    const pin = page.locator('input[name=pin]')
+    assert.equal(pinRequests, 0)
+    await pin.fill('12345x')
+    await pin.press('Enter')
+    assert.equal(pinRequests, 0)
+    await pin.clear()
+    await pin.pressSequentially('12345')
+    assert.equal(pinRequests, 0)
+    await pin.press('Enter')
+    assert.equal(pinRequests, 0)
     const locked = page.waitForResponse(r => r.url() === origin + '/api/lock')
-    await page.click('form .primary')
+    await pin.press('6')
     assert.equal((await locked).status(), 200)
+    assert.equal(pinRequests, 1)
     await page.waitForSelector('input[name=pin]')
     assert(await page.isVisible('#gate'), 'The login screen must be visible after state 503')
     await page.waitForSelector('input[name=pin]')
@@ -107,6 +125,17 @@ async function run() {
         cookie: (await page.context().cookies(origin)).map(c => c.name + '=' + c.value).join('; ')}
     })
     assert.equal(revoked.status(), 401)
+    await fill('pin', '000000')
+    await page.waitForSelector('#message >> text=Проверьте PIN')
+    assert.equal(pinRequests, 2)
+    assert.equal(await pin.inputValue(), '')
+    disconnect = true
+    await fill('pin', '123456')
+    await page.waitForSelector('#message >> text=Проверьте соединение')
+    assert.equal(pinRequests, 3)
+    assert.equal(await pin.inputValue(), '')
+    // The first rejected PIN sets a one-second server cooldown.
+    await page.waitForTimeout(1100)
     await unlock()
     assert.equal(await page.locator('nav a').count(), 6)
     await page.click('nav a[href="#round"]')
@@ -117,7 +146,11 @@ async function run() {
     assert(await page.isEnabled('[data-vote="1"]'))
     await page.click('#lock')
     await page.waitForSelector('input[name=pin]')
-    await unlock()
+    await pin.focus()
+    await page.keyboard.insertText('123456')
+    await page.keyboard.press('Enter')
+    await page.waitForSelector('#shell:visible')
+    assert.equal(pinRequests, 5)
     await page.evaluate(() => {
       const real = Date.now
       let offset = 0
@@ -133,7 +166,30 @@ async function run() {
     await page.waitForSelector('#shell:visible')
     await page.evaluate(() => window.simulate(300000))
     await page.waitForSelector('input[name=pin]')
-    await unlock()
+    await pin.evaluate(field => {
+      field.value = '123456'
+      field.dispatchEvent(new Event('change'))
+      field.form.requestSubmit()
+      field.form.requestSubmit()
+    })
+    await page.waitForSelector('#shell:visible')
+    assert.equal(pinRequests, 6)
+    await page.click('#lock')
+    await pin.waitFor()
+    await pin.evaluate(field => {
+      field.value = '123456'
+      const submit = field.form.querySelector('.primary')
+      submit.click()
+      submit.click()
+    })
+    await page.waitForSelector('#shell:visible')
+    assert.equal(pinRequests, 7)
+    await page.click('#lock')
+    await pin.waitFor()
+    await pin.evaluate(field => { field.value = '123456' })
+    await pin.press('Enter')
+    await page.waitForSelector('#shell:visible')
+    assert.equal(pinRequests, 8)
     await page.uncheck('#fast')
     await page.waitForSelector('#viewer > div:nth-child(2)[data-ready=failed]', {state:'attached'})
     await page.click('#frames button:nth-child(2)')
