@@ -957,7 +957,7 @@ def make_app(root, cfg):
         app.cleanup_ctx.append(listen)
     app.router.add_get("/healthz", health)
     app.router.add_get("/", static)
-    app.router.add_get("/{name:style.css|app.js}", static)
+    app.router.add_get("/{name:style.css|app.js|favicon.ico}", static)
     app.router.add_get("/api/state", state)
     def reaction_file(doc):
         if not (doc.isascii() and doc.isdigit() and len(doc) <= 20 and

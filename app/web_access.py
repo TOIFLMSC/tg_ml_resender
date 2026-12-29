@@ -405,12 +405,13 @@ def make_public(owner, host, snapshot, review, media, clock=time.monotonic, *, p
                 data = data.replace(b"<!-- PANEL -->", shell)
             return web.Response(body=data, content_type={
                 ".html": "text/html", ".js": "text/javascript", ".css": "text/css",
-                ".webmanifest": "application/manifest+json",
+                ".webmanifest": "application/manifest+json", ".ico": "image/x-icon",
             }[Path(filename).suffix])
         return serve
 
     for path, file in (("/", "access.html"), ("/access.js", "access.js"),
-                       ("/access.css", "access.css"), ("/app.webmanifest", "app.webmanifest")):
+                       ("/access.css", "access.css"), ("/app.webmanifest", "app.webmanifest"),
+                       ("/favicon.ico", "favicon.ico")):
         app.router.add_get(path, asset(file), allow_head=False)
     if panel:
         for filename in ("app.js", "style.css"):
