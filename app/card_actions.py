@@ -20,6 +20,15 @@ def stamp(payload):
 def react(s, payload, action, rev):
     """True if handled. Never replay a toggle from a previous keyboard."""
     current = payload.get("edit_rev", 0)
+    if action.startswith("rxpage"):
+        page = action.removeprefix("rxpage")
+        if not page.isascii() or not page.isdigit() or int(page)*25 >= len(reactions.catalog_ids(s)):
+            from .store import Conflict
+            raise Conflict("Список реакций изменился")
+        payload.pop("ui_ack", None)
+        payload["palette"] = True
+        payload["rx_page"] = int(page)
+        return True
     if action in ("openrx", "donerx", "palette"):
         # A new request can come from a client still displaying an older keyboard.
         payload.pop("ui_ack", None)
@@ -57,6 +66,7 @@ def react(s, payload, action, rev):
             values.remove(icon)
     reactions.allowed(s, values)
     payload["choice"] = {"origin": "manual", "icons": values,
+                         "predicted": before.get("predicted",before.get("origin")=="model"),
                          "prediction": before.get("prediction", before.get("icons", []))}
     payload["edit_rev"] = current + 1
     if explicit:

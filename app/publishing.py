@@ -350,7 +350,7 @@ def claim(s):
 
 
 def status(s, coverage=False):
-    from . import dedup
+    from . import dedup, palette
     t = int(time.time())
     plan = due(s, t)
     counts = dict(s.db.execute("SELECT state,count(*) FROM offers GROUP BY state"))
@@ -371,8 +371,7 @@ def status(s, coverage=False):
         "model": s.get("reaction_model", "Hybrid"),
         "inventory": s.get("reaction_inventory", {}),
         "report": s.get("reaction_report", {}),
-        "icons": s.get("reaction_icons", []),
-        "maximum": s.get("reaction_cap", 1),
+        **palette.snapshot(s),
     }
 
 
@@ -400,6 +399,7 @@ def label(s, post, items, choice):
                 "stamp": int(time.time()),
                 "icons": choice["icons"],
                 "prediction": choice.get("prediction", []),
+                "predicted": choice.get("predicted",bool(choice.get("prediction"))),
             },
         )
 
@@ -426,6 +426,9 @@ def restore(s, oid):
 def reaction_caption(v, icons):
     if not v.startswith("custom:"):
         return v
+    entry = getattr(icons, "metadata", {}).get(v, {})
+    if entry.get("number"):
+        return f"{entry.get('alt', '')} №{entry['number']}".strip()
     return f"№ {icons.index(v)+1}" if v in icons else "Недоступна"
 
 
@@ -436,7 +439,8 @@ def queue_cards(s, oid=None):
     c = config(s)
     epoch = s.get("epoch", 0)
     sources = s.get("sources", {})
-    icons = [item["id"] for item in s.get("reaction_icons", [])]
+    from .reactions import catalog_ids
+    icons = catalog_ids(s)
     cards = {}
     rows = s.db.execute(
         """SELECT o.id,o.control,o.payload,p.source,o.state,o.error FROM offers o JOIN posts p ON p.id=o.post
@@ -460,11 +464,15 @@ def queue_cards(s, oid=None):
             or not (c["scheduled"] or payload.get("hold_schedule"))
         ):
             continue
+        chosen = payload.get("choice", {}).get("icons", [])
         cards[key] = {
             "control": control,
-            "icons": [reaction_caption(v, icons) for v in payload.get("choice", {}).get("icons", [])],
+            "icons": [reaction_caption(v, icons) for v in chosen],
             "enabled": c["reactions"],
         }
+        custom = [v for v in chosen if v.startswith("custom:") and v in icons]
+        if custom and icons.legend.get("native"):
+            cards[key]["custom"] = [[v[7:], icons.metadata[v]["number"]] for v in custom]
     return cards
 
 

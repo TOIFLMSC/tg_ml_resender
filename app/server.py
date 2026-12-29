@@ -12,7 +12,7 @@ from pathlib import Path
 
 from aiohttp import web
 
-from . import parallel, publishing, reactions
+from . import palette, parallel, publishing, reactions
 from .clips import Playback
 from .connection import TelegramConnection
 from .store import MOSCOW, Conflict, Store
@@ -365,6 +365,8 @@ def make_app(root, cfg):
     async def state(req):
         if req.query.get("scope") == "round":
             return web.json_response(round_state())
+        if req.query.get("scope") == "palette":
+            return web.json_response(palette.snapshot(db))
         if req.query.get("scope") == "catalog":
             stamp = db.get("catalog_time", 0)
             result = {
@@ -438,6 +440,10 @@ def make_app(root, cfg):
         data = await req.json()
         if not isinstance(data, dict):
             raise TypeError()
+        if name=="refresh-reactions":
+            if connection.ready and cfg.get("delivery_enabled"):
+                palette.request(db)
+            return web.json_response(palette.snapshot(db))
         if name=="inventory-reactions":
             if not connection.ready:
                 raise Conflict("Подключите Telegram")
@@ -565,7 +571,8 @@ def make_app(root, cfg):
         elif name in ("preview", "release"):
             if data.get("archive"):
                 if name=="preview":
-                    return web.json_response(publishing.batch(db,data["limit"]))
+                    return web.json_response({**publishing.batch(db,data["limit"]),
+                                              "palette_version": db.get("reaction_palette",{}).get("version")})
                 if not cfg.get("delivery_enabled"):
                     raise Conflict("Отправка отключена")
                 return web.json_response({"count":publishing.release(db,data["limit"],data["tag"])})
@@ -737,6 +744,7 @@ def make_app(root, cfg):
         connection.restore()
         tasks.append(asyncio.create_task(reactions.run(db,connection,cfg)))
         if cfg.get("delivery_enabled"):
+            tasks.append(asyncio.create_task(palette.run(db,connection,cfg)))
             tasks.append(asyncio.create_task(Publisher(db, cfg, reader=connection).run()))
         try:
             yield
@@ -752,6 +760,17 @@ def make_app(root, cfg):
     app.router.add_get("/", static)
     app.router.add_get("/{name:style.css|app.js}", static)
     app.router.add_get("/api/state", state)
+    async def reaction_art(req):
+        doc = req.match_info["doc"]
+        if not (doc.isascii() and doc.isdigit() and len(doc) <= 20 and
+                "custom:" + doc in reactions.catalog_ids(db)):
+            raise web.HTTPNotFound()
+        file = db.root / "reaction-art" / (doc + ".webp")
+        if not file.is_file():
+            raise web.HTTPNotFound()
+        return web.FileResponse(file)
+
+    app.router.add_get("/api/reaction-art/{doc}", reaction_art)
     app.router.add_get("/api/avatar/{peer}/{photo}", avatar)
     app.router.add_get("/api/media/{key}", media)
     app.router.add_get("/api/clip/{key}", playback.issue)

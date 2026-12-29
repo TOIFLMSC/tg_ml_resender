@@ -231,8 +231,8 @@ class Store:
                     "UPDATE posts SET invalid=1 WHERE history=1 AND source=?", (source,)
                 )
             if old or self.get("reaction_inventory"):
-                self.db.execute("""DELETE FROM settings WHERE key LIKE 'reaction_%'
-                       AND key NOT IN ('reaction_model') OR key LIKE 'choice:%' AND json_extract(value,'$.origin')='model'""")
+                self.db.execute("""DELETE FROM settings WHERE key IN ('reaction_inventory','reaction_partial',
+                       'reaction_history','reaction_colors','reaction_report') OR key LIKE 'choice:%' AND json_extract(value,'$.origin')='model'""")
             self.put("training", new)
             self.put("training_rev", expected + 1)
             self.put(

@@ -136,9 +136,27 @@ def publication_buttons(mark,oid,payload,icons,scheduled):
         title=" ".join(reaction_caption(v, icons) for v in selected) or "Без реакции"
         mark.inline_keyboard.append([button("Реакции · "+title,"openrx",oid,rev)])
         if payload.get("palette"):
-            for i in range(0,len(icons),5):
-                mark.inline_keyboard.append([button(("✓ " if v in selected else "")+reaction_caption(v, icons),
-                    token(v) + ("-" if v in selected else "+"),oid,rev) for v in icons[i:i+5]])
+            legend = getattr(icons, "legend", {})
+            page = min(payload.get("rx_page",0), (len(icons)-1)//25)
+            visible = icons[page*25:(page+1)*25]
+            for i in range(0,len(visible),5):
+                row=[]
+                for v in visible[i:i+5]:
+                    native = v.startswith("custom:") and legend.get("native")
+                    label = ("№"+str(icons.metadata[v]["number"]) if native else reaction_caption(v, icons))
+                    item = button(("✓ " if v in selected else "")+label,
+                                  token(v) + ("-" if v in selected else "+"),oid,rev)
+                    if native:
+                        item.icon_custom_emoji_id = v[7:]
+                    row.append(item)
+                mark.inline_keyboard.append(row)
+            if len(icons)>25:
+                mark.inline_keyboard.append([
+                    button(f"Страница {i+1}",f"rxpage{i}",oid,rev)
+                    for i in (page-1,page+1) if 0<=i<=(len(icons)-1)//25])
+            if legend.get("link") and not legend.get("native"):
+                mark.inline_keyboard.append([InlineKeyboardButton(
+                    text="Показать особые эмодзи по номерам",url=legend["link"])])
             mark.inline_keyboard.append([button("Без реакции","clear",oid,rev),button("Готово","donerx",oid,rev)])
     if scheduled and "draft" not in payload:
         mark.inline_keyboard.append([button("Опубликовать сейчас","now",oid,rev)])
@@ -164,8 +182,11 @@ def queue_status(card, oid, plan):
     return f"{queue_label(card)} · {label} · Позиция {list(plan).index(oid) + 1} из {len(plan)}"
 
 
-def queued_buttons(oid, label):
+def queued_buttons(oid, label, custom=()):
+    status = button("В очереди · " + label, "status", oid, 0)
+    if custom:
+        status.icon_custom_emoji_id = custom[0][0]
     return InlineKeyboardMarkup(inline_keyboard=[
-        [button("В очереди · " + label, "status", oid, 0)],
+        [status] + [InlineKeyboardButton(text=f"№{number}", icon_custom_emoji_id=v, callback_data=f"status:{oid}") for v,number in custom[1:]],
         [button("Отменить публикацию", "unsend", oid, 0)],
     ])

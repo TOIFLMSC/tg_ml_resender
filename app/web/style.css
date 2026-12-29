@@ -331,7 +331,17 @@ main:has(#grid:not([hidden])) #status:empty{display:none}
 #shelves{margin:10px 0 24px}
 .iconChoices{margin-top:10px}
 .iconChoices button{padding:6px 10px;min-height:46px}
-.iconChoices img{display:block}
+.iconChoices img{display:block;object-fit:contain}
+.iconChoices button[aria-pressed],.iconChoices span[role=img]{display:inline-flex;gap:4px;align-items:center}
+.iconChoices small{font-size:14px;font-variant-numeric:tabular-nums}
+#reactionPalette{margin:0 0 20px;border-block:1px solid var(--line);padding:12px 0}
+#reactionPalette summary{cursor:pointer;font-weight:600}
+#paletteStatus,#paletteHint{font-size:14px;font-weight:400}
+#paletteStatus{display:inline-block;margin-inline-start:10px}
+#paletteSwatches{gap:10px 14px}
+#paletteSwatches span[tabindex]:focus-visible{outline:2px solid var(--accent);outline-offset:4px}
+#paletteSwatches span{min-height:40px}
+#paletteHint{margin:6px 0 0}
 .iconChoices button[aria-pressed=true],#shelves button[aria-pressed=true]{box-shadow:inset 0 -4px #086851;background:#d9eee6;color:#13332b}
 #preview .entry{padding:16px 0;border-top:1px solid #88998f77;margin:0}
 #preview .cards{margin-block:10px;align-items:center}

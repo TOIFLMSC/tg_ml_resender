@@ -849,10 +849,21 @@ await page.unroute(waitUrl)
 await click('#reload')
 await page.waitForSelector('#roundWait:visible')
 await nav('quality');assert.match(await text('#scores'),/fixture-cpu/)
-await nav('batch');await click('#previewBtn');await page.waitForSelector('.entry')
+// A channel may contain two different animated documents with the same fallback.
+const customIds=['custom:8100000000000000001','custom:8100000000000000002']
+const icons=[{id:'🔥'},...customIds.map((id,n)=>({id,number:n+1,alt:'🔥'}))]
+await page.route('**/api/refresh-reactions',r=>r.fulfill({json:{
+ palette:{version:'demo',custom:2,manual:customIds,stamp:1771111111},maximum:2,icons
+}}))
+await nav('batch')
+await page.waitForFunction(()=>document.querySelector('#paletteTitle').textContent.includes('Особых 2'))
+await click('#reactionPalette summary')
+assert.match(await text('#paletteHint'),/№1, №2/)
+await click('#previewBtn');await page.waitForSelector('.entry')
 assert.match(await text('#preview'),/1, 3, 4/);assert(await page.locator('#release').isDisabled())
 const parts=['Серия A','Серия B','Отдельные'].map((series,i)=>({
- post:'one',series,items:[{...waitingFixture.items[0],pos:i+1}]
+ post:'one',series,items:[{...waitingFixture.items[0],pos:i+1}],ref:'test-'+i,
+ choice:{origin:'model',rev:1,icons:['🔥']}
 }))
 await page.route('**/api/preview',r=>r.fulfill({json:{rows:parts,tag:'demo'}}),{times:1})
 await click('#previewBtn')
@@ -862,7 +873,28 @@ assert.match(await text('#preview'),/Серия A · Позиции 1/)
 assert.match(await text('#preview'),/Серия B · Позиции 2/)
 assert.match(await text('#preview'),/Отдельные · Позиции 3/)
 assert(await page.locator('#release').isDisabled())
+const paletteButtons=page.locator('.entry .iconChoices').first()
+await paletteButtons.getByText('Заменить').click()
+const special=paletteButtons.getByRole('button',{name:'Особая реакция №2 · 🔥'})
+await special.click()
+assert.equal(await special.getAttribute('aria-pressed'),'true')
+assert.equal(await paletteButtons.getByRole('button',{name:'Особая реакция №1 · 🔥'}).getAttribute('aria-pressed'),'false')
 if(process.env.SHOTS)await page.screenshot({path:path.join(process.env.SHOTS,'series.png')})
+for(const width of [375,1280]){
+ await page.setViewportSize({width,height:830})
+ assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
+ if(process.env.SHOTS)await page.locator('#batch').screenshot({path:path.join(process.env.SHOTS,'icons'+width+'.png')})
+}
+let chosen
+await page.route('**/api/choose-reaction',async r=>{
+ chosen=r.request().postDataJSON()
+ await r.fulfill({json:{origin:'manual',rev:2,icons:chosen.icons}})
+})
+await paletteButtons.getByText('Подтвердить').click()
+await page.waitForFunction(()=>document.querySelector('.entry .iconChoices')?.innerText.includes('Ваш выбор'))
+assert.deepEqual(chosen.icons,['🔥',customIds[1]])
+assert(await page.locator('#release').isDisabled())
+await page.unroute('**/api/refresh-reactions')
 
 assert.deepEqual(errors,[])
 await nav('stream')
