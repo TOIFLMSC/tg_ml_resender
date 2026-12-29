@@ -1132,7 +1132,7 @@ class Publisher:
             WHERE state='pending' AND control IS NOT NULL
             AND (error IS NULL OR (error='overlap' AND json_type(payload,'$.draft')='array'))
             AND (json_type(payload,'$.draft') IS NULL OR json_extract(payload,'$.refresh_icons')=1)
-            AND json_type(payload,'$.needs_caption') IS NULL
+            AND (json_type(payload,'$.needs_caption') IS NULL OR json_extract(payload,'$.refresh_icons')=1)
             AND (json_extract(payload,'$.edit_rev') IS NOT NULL
                  OR json_extract(payload,'$.palette') IS NOT NULL OR json_extract(payload,'$.refresh_icons')=1)""").fetchall():
             payload = json.loads(raw)
@@ -1151,9 +1151,15 @@ class Publisher:
                         return False
                     if self.pace.delay(priority) or not await self.pace.acquire(priority):
                         continue
-                    mark = card_actions.controls(oid, post, original, payload,
-                                                 reactions.catalog_ids(self.s),
-                                                 publishing.config(self.s)["scheduled"])
+                    if payload.get("needs_caption"):
+                        # Never let a stale album sheet approve a changed selection.
+                        mark = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+                            text="Обновить состав и реакции", callback_data=f"openrx:{oid}"
+                        )]])
+                    else:
+                        mark = card_actions.controls(oid, post, original, payload,
+                                                     reactions.catalog_ids(self.s),
+                                                     publishing.config(self.s)["scheduled"])
                     try:
                         await self.bot.edit_message_reply_markup(
                             chat_id=self.cfg["review"], message_id=control, reply_markup=mark
@@ -1161,7 +1167,12 @@ class Publisher:
                     except TelegramBadRequest as exc:
                         if "message is not modified" not in str(exc).lower():
                             raise
-                    self.acknowledge(oid, payload)
+                    if payload.get("needs_caption"):
+                        with self.s.db:
+                            self.s.db.execute("""UPDATE offers SET payload=json_remove(payload,'$.refresh_icons')
+                                WHERE id=? AND state='pending' AND payload=?""", (oid, raw))
+                    else:
+                        self.acknowledge(oid, payload)
                     self.pending_retry.pop(oid, None)
                 except Conflict:
                     continue
@@ -1255,7 +1266,7 @@ class Publisher:
                 if ("draft" in pending or pending.get("needs_caption") or
                         not (action.startswith("rx") or action in ("clear", "palette", "openrx", "donerx"))):
                     committed()
-                    await q.answer(f"Telegram ограничил обновления. Повторите через {int(self.cooldown()) + 1} с.")
+                    await q.answer(f"Telegram ограничил обновления. Повторите через {max(1, math.ceil(round(self.cooldown(), 6)))} с.")
                     return
             if action in ("queueyes","queuepublish") and not publishing.config(self.s)["scheduled"]:
                 post,original,payload=self.s.pending_offer(oid,msg.message_id)
@@ -1298,7 +1309,7 @@ class Publisher:
                 self.acknowledge(oid, payload)
 
             if self.cooldown():
-                delay = math.ceil(self.cooldown())
+                delay = max(1, math.ceil(round(self.cooldown(), 6)))
                 if notice:
                     text = f"{notice} Пауза Telegram ещё {delay} с."
                 elif action in ("openrx", "palette", "donerx"):

@@ -197,11 +197,11 @@ async def update(pub, reader, card, items):
                 channel, mid, text, formatting_entities=entities, parse_mode=None
             )
         msg = await client.get_messages(channel, ids=mid)
-        if (
-            not lock.locked()
-            and current()
-            and (not bound(msg, channel, mid, oid) or msg.reply_markup != markup)
-        ):
+        # If the decision or session changed, keep the recovery marker. The
+        # next pass will restore the current keyboard, never the stale snapshot.
+        if lock.locked() or not current():
+            return
+        if not bound(msg, channel, mid, oid) or msg.reply_markup != markup:
             raise ValueError("Keyboard verification failed")
         with s.db:
             s.put("resend_edit", None)

@@ -174,7 +174,8 @@ def test_no_truncation_or_unrelated_suffix():
 
 
 @pytest.mark.parametrize("approved", [False, True])
-async def test_lost_keyboard_is_repaired(tmp_path, monkeypatch, approved):
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_lost_keyboard_is_repaired(tmp_path, monkeypatch, approved, interrupted):
     pub, q, oid, client, msg = fixture(tmp_path, monkeypatch)
     s = pub.s
     if approved:
@@ -191,11 +192,16 @@ async def test_lost_keyboard_is_repaired(tmp_path, monkeypatch, approved):
     async def lost(*args, **kwargs):
         await edit(*args, **kwargs)
         msg.reply_markup = None
+        if interrupted:
+            pub.reader.ready = False
 
     client.edit_message.side_effect = lost
     await legend.sync(pub)
     assert legend.status(s)["verified"] == 0
     pub.pace = type(pub.pace)()
+    pub.reader.ready = True
+    if s.get("resend_edit"):
+        assert await legend.sync(pub)
     assert await (pub.sync_queue_card() if approved else pub.repair_pending())
     pub.bot.edit_message_reply_markup.assert_awaited_once()
 
@@ -243,3 +249,26 @@ async def test_stale_ack_does_not_clear_new_selection(tmp_path, monkeypatch):
     before = snapshot(pub.s)
     pub.acknowledge(oid, old)
     assert snapshot(pub.s) == before
+
+
+async def test_interrupted_album_only_offers_safe_redraw(tmp_path):
+    from .test_card_actions import prepared
+
+    pub, q, oid = await prepared(tmp_path)
+    s = pub.s
+    s.compose(oid, 7, "edit", "0")
+    with s.db:
+        s.put("resend_edit", [oid, 7])
+    assert legend.recover_keyboard(s)
+    assert await pub.repair_pending()
+    mark = pub.bot.edit_message_reply_markup.await_args.kwargs["reply_markup"]
+    actions = [b.callback_data for row in mark.inline_keyboard for b in row]
+    assert len(actions) == 1 and actions[0].startswith("openrx:")
+    pending = s.pending_offer(oid, 7)[2]
+    assert pending["needs_caption"] and "refresh_icons" not in pending
+    assert not await pub.repair_pending()
+    q.data = actions[0]
+    pub.reader.album_thumbs.return_value = {}
+    pub.pace = type(pub.pace)()
+    await pub.callback(q)
+    assert not s.pending_offer(oid, 7)[2].get("needs_caption")

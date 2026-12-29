@@ -17,9 +17,10 @@ from .test_composition import find
 from .test_flow import CFG, fixture, open_offer
 
 
-async def test_open_during_send_pause_gets_first_credit(tmp_path):
+@pytest.mark.parametrize("start", [None, 28.019])
+async def test_open_during_send_pause_gets_first_credit(tmp_path, start):
     pub, q, oid = await prepared(tmp_path)
-    tick = [time.monotonic()]
+    tick = [time.monotonic() if start is None else start]
     pub.pace = Outbound(lambda: tick[0])
     pub.record_error(TelegramRetryAfter(method=None, message="slow", retry_after=35))
     q.data = find(q, "openrx")
