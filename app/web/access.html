@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Agent Hub</title>
+<link rel="manifest" href="/app.webmanifest">
+<link rel="stylesheet" href="/access.css">
+<script src="/access.js" defer></script>
+<body>
+<section id="gate">
+  <h1>Agent Hub</h1>
+  <form id="login" hidden>
+    <label>Логин<input name="login" autocomplete="username" required maxlength="128"></label>
+    <label>Пароль<input name="password" type="password" autocomplete="current-password" required></label>
+    <label hidden>Google Authenticator<input name="code" inputmode="numeric" autocomplete="one-time-code" required pattern="[0-9]{6}" disabled></label>
+    <button type="button" id="alternative">Ввести резервный код</button>
+    <label hidden>PIN<input name="pin" type="password" autocomplete="off" inputmode="numeric" pattern="[0-9]{6}" required maxlength="6" disabled></label>
+    <button class="primary">Войти</button>
+  </form>
+  <p id="message" role="status"></p>
+  <button id="retry" hidden>Повторить</button>
+</section>
+<main hidden>
+  <header><strong>Agent Hub</strong><button id="devices">Устройства</button><button id="lock">Заблокировать</button></header>
+  <section id="status" aria-live="polite"></section>
+  <section id="card" hidden>
+    <div id="media"></div>
+    <div id="frames"></div>
+    <div id="choices">
+      <button data-vote="-1">Нет</button>
+      <button data-vote="0">Пропустить</button>
+      <button data-vote="1">Да</button>
+    </div>
+    <label id="series">Серия<select id="group"></select></label>
+    <button id="save" class="primary" disabled>Сохранить оценки</button>
+  </section>
+  <p id="notice" role="status"></p>
+  <dialog aria-labelledby="title">
+    <h2 id="title">Устройства</h2>
+    <div id="list"></div>
+    <button id="others">Завершить все остальные</button>
+    <button id="logout">Выйти</button>
+    <button id="close" autofocus>Закрыть</button>
+  </dialog>
+</main>
+</body>
+</html>
