@@ -3,17 +3,20 @@ const $=id=>document.getElementById(id)
 const safe=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
 let state,selected,committed,folder=0,folderNames=[],catalog=[],tag='',urls=[],generation=0
 let training=location.hash==='#training'
-let key=sessionStorage.getItem('owner')||''
-if(/^#login=[A-Za-z0-9_-]{32,120}$/.test(location.hash)){
+const remote=window.AgentHub
+const permitted=capability=>!remote||state?.permissions?.includes(capability)
+let key=remote?'':sessionStorage.getItem('owner')||''
+if(!remote&&/^#login=[A-Za-z0-9_-]{32,120}$/.test(location.hash)){
  key=location.hash.slice(7);history.replaceState(null,'',location.pathname)
 }
 function notice(s){$('alert').hidden=!s;$('alert').textContent=s}
 async function request(path,data,signal){
  if(data&&path!=='review'&&path!=='refresh'&&(lastReview()||saving))throw Error('Дождитесь сохранения оценки и повторите.')
  if(path==='review'&&!signal&&AbortSignal.timeout)signal=AbortSignal.timeout(15000)
- const r=await fetch('/api/'+path,{method:data?'POST':'GET',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:data?JSON.stringify(data):undefined,signal})
+ const r=remote?await remote.request(path,data,signal,state?.settings_version):
+  await fetch('/api/'+path,{method:data?'POST':'GET',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:data?JSON.stringify(data):undefined,signal})
  if(!r.ok){
-  const error=Error(r.status===401?'Проверьте ключ доступа':r.status===409?await r.text():'Запрос не выполнен. Повторите попытку.')
+  const error=Error(r.status===401?'Проверьте ключ доступа':r.status===409?(await r.text()||'Данные изменились. Обновите состояние.'):'Запрос не выполнен. Повторите попытку.')
   error.status=r.status
   throw error
  }
@@ -58,7 +61,9 @@ function updateCommit(){
  $('selectedCount').textContent='Выбрано каналов · '+selected.size
  $('msg').textContent=invalid?'Проверьте даты выбранных каналов':dirty?(selected.size?'Есть несохранённые изменения':(training?'Сохранение очистит выбор для обучения':'Сохранение остановит сбор со всех внешних каналов')):'Изменений нет'
  $('undo').disabled=!dirty
- $('apply').disabled=!dirty||invalid
+ const addOnly=!training&&permitted('basic')&&state.collection_paused&&
+  $('sourceStart').value!=='unread'&&[...committed].every(i=>selected.has(i))
+ $('apply').disabled=!(permitted('collection')||addOnly)||!dirty||invalid
  $('applyDay').disabled=!selected.size||!$('since').validity.valid
 }
 $('since').oninput=updateCommit
@@ -75,6 +80,15 @@ $('catalog').oninput=e=>{
  updateCommit()
 }
 const portraits=new Map()
+const inlineImages=new Map()
+function thumbnail(data,type){
+ if(!remote)return 'data:'+type+';base64,'+data
+ if(!inlineImages.has(data)){
+  const bytes=Uint8Array.from(atob(data),x=>x.charCodeAt(0))
+  inlineImages.set(data,URL.createObjectURL(new Blob([bytes],{type})))
+ }
+ return inlineImages.get(data)
+}
 function discardOldIcons(){
  const valid=new Set(state.catalog.channels.filter(c=>c.photo).map(c=>c.id+'/'+c.photo))
  for(const [path,task] of portraits)if(!valid.has(path)){
@@ -93,7 +107,7 @@ function paintIcon(el,url){
 async function fetchIcon(el){
  const path=el.dataset.icon
  if(!portraits.has(path)){
-  const task=fetch('/api/avatar/'+path,{headers:{Authorization:'Bearer '+key}})
+  const task=(remote?remote.fetch('panel/avatar/'+path):fetch('/api/avatar/'+path,{headers:{Authorization:'Bearer '+key}}))
     .then(r=>r.ok?r.blob():null).then(blob=>blob?URL.createObjectURL(blob):null).catch(()=>null)
   portraits.set(path,task)
  }
@@ -121,7 +135,7 @@ const iconObserver=new IntersectionObserver(entries=>{
 function icon(i){
  const [name,,,,,photo,thumb]=catalog[i]
  const initials=name.trim().split(/\s+/).slice(0,2).map(x=>Array.from(x)[0]).join('').toUpperCase()
- const src=thumb?'<img alt="" src="data:image/jpeg;base64,'+safe(thumb)+'">':safe(initials)
+ const src=thumb?'<img alt="" src="'+safe(thumbnail(thumb,'image/jpeg'))+'">':safe(initials)
  const path=photo?' data-icon="'+safe(catalog[i][3]+'/'+photo)+'"':''
  return '<span class="av" aria-hidden="true"'+path+'>'+src+'</span>'
 }
@@ -167,7 +181,7 @@ $('folders').onclick=e=>{let b=e.target.closest('button');if(b){pickFolder(+b.da
 $('folders').onchange=e=>{let t=e.target;members(+t.dataset.check).forEach(i=>t.checked?selected.add(i):selected.delete(i));$('note').textContent='';showSources()}
 $('catalog').onclick=e=>{let b=e.target.closest('button');if(!b)return;if(b.id==='allSources'){pickFolder(0);$('query').focus();return}let i=+b.dataset.peer;selected.has(i)?selected.delete(i):selected.add(i);$('note').textContent='';showSources(i)}
 
-$('undo').onclick=()=>{if(!training){$('sourceStart').value='unread';$('sourceDay').value=state.today;sourceHint()}days.clear();$('since').value=state.default_day||state.today;selected=new Set(committed);pickFolder(0);$('query').focus()}
+$('undo').onclick=()=>{if(!training){$('sourceStart').value=permitted('collection')?'unread':'connected';$('sourceDay').value=state.today;sourceHint()}days.clear();$('since').value=state.default_day||state.today;selected=new Set(committed);pickFolder(0);$('query').focus()}
 action('apply',async()=>{
  let next=new Set(selected)
  if((training&&committed.size||[...committed].some(i=>!next.has(i)))&&!confirm('Сохранить изменения? Выдача остановится, прогнозы будут пересчитаны, ожидающие предложения будут отозваны.'))return
@@ -184,7 +198,7 @@ action('apply',async()=>{
  }finally{$('sources').inert=false}
 })
 let inSources=false,catalogSync=null
-$('refresh').onclick=()=>reloadCatalog()
+$('refresh').onclick=()=>permitted('telegram')?reloadCatalog():load()
 function initSources(){
  discardOldIcons()
  training=location.hash==='#training'
@@ -193,7 +207,7 @@ function initSources(){
  $('trainingTab').setAttribute('aria-pressed',training)
  $('pickTitle').textContent=training?'Каналы для обучения':'Каналы Telegram'
  $('startTools').hidden=training
- $('sourceStart').value='unread'
+ $('sourceStart').value=permitted('collection')?'unread':'connected'
  $('sourceDay').max=$('sourceDay').value=state.today
  if(training)$('pickInfo').textContent='История начинается в 00:00 по Москве, включая выбранный день. Дату можно изменить под карточкой канала. Если канал есть в «Новых постах», история заканчивается перед началом внешнего сбора.'
  else sourceHint()
@@ -230,8 +244,11 @@ function readerStatus(){
 $('externalTab').onclick=()=>location.hash='sources'
 $('trainingTab').onclick=()=>location.hash='training'
 let authGeneration=0,authId=null,pollTimer,expireTimer
+let qrBlob=null,qrSource=null
 function hideQR(){
  clearTimeout(expireTimer)
+ if(qrBlob)URL.revokeObjectURL(qrBlob)
+ qrBlob=qrSource=null
  $('qrImage').hidden=true
  $('qrImage').removeAttribute('src')
 }
@@ -248,7 +265,7 @@ async function handshake(op,password){
  clearTimeout(pollTimer)
  const current=authGeneration
  try{
-  const r=await request('telegram',{op,attempt:authId,password})
+  const r=await request('telegram',{op,attempt:op==='start'?null:authId,password})
   if(current!==authGeneration||!$('authBox').open){
    if(op==='start'&&r.attempt)request('telegram',{op:'cancel',attempt:r.attempt}).catch(()=>{})
    return
@@ -270,8 +287,16 @@ async function handshake(op,password){
    $('twoFactor').hidden=true
    if(p==='scanning'){
     const ttl=r.expires*1000-Date.now()
-    if(ttl>0&&$('qrImage').getAttribute('src')!==r.image){
-     hideQR();$('qrImage').src=r.image;$('qrImage').hidden=false
+    if(ttl>0&&qrSource!==r.image){
+     hideQR()
+     qrSource=r.image
+     let image=r.image
+     if(remote){
+      if(!r.image.startsWith('data:image/png;base64,'))throw Error('Ошибка QR-кода')
+      const bytes=Uint8Array.from(atob(r.image.split(',')[1]),c=>c.charCodeAt(0))
+      image=qrBlob=URL.createObjectURL(new Blob([bytes],{type:'image/png'}))
+     }
+     $('qrImage').src=image;$('qrImage').hidden=false
      expireTimer=setTimeout(hideQR,ttl)
     }
     $('authStatus').textContent=ttl>0?'Код обновится через '+Math.ceil(ttl/1000)+' с':'Обновляем код…'
@@ -547,9 +572,9 @@ function pumpWarm(){
   warmActive.add(entry)
   const started=performance.now()
   const timer=setTimeout(()=>controller.abort(),12000)
-  entry.blob=fetch('/api/media/'+id+'?warm=1',{
+  entry.blob=(remote?remote.fetch('media/'+id,{signal:controller.signal,priority:'low'}):fetch('/api/media/'+id+'?warm=1',{
    headers:{Authorization:'Bearer '+key},signal:controller.signal,priority:'low',cache:'no-store'
-  }).then(async r=>{
+  })).then(async r=>{
    if(!r.ok||Number(r.headers.get('Content-Length'))>previewLimit)return null
    const blob=await r.blob()
    if(!blob.size||blob.size>previewLimit)return null
@@ -566,13 +591,15 @@ function pumpWarm(){
  }
 }
 function prefetch(){
- if(!state||document.hidden||$('round').hidden||!state.current)return
+ if(!state||document.hidden||$('round').hidden||!state.current||remote&&!remote.visible())return
  if(navigator.connection?.saveData){trimWarm();return}
  const posts=(state.upcoming||[]).slice(0,lookahead())
  // Give every post a first frame, even with several consecutive large albums.
- const ids=new Set(posts.map(post=>post.items[0].key))
+ const ids=new Set(posts.filter(post=>!remote||!post.items[0].stream||post.items[0].seconds>0)
+  .map(post=>post.items[0].key))
  for(const post of posts){
   for(const item of post.items.slice(1)){
+   if(remote&&item.stream&&!item.seconds)continue
    if(ids.size>=24)break
    ids.add(item.key)
   }
@@ -581,6 +608,17 @@ function prefetch(){
  pumpWarm()
 }
 async function readMedia(item,gen,zoom){
+ if(remote&&item.stream){
+  const valid=()=>Number.isFinite(item.seconds)&&item.seconds>0&&
+   Number.isFinite(item.source_seconds)&&item.source_seconds>=item.seconds-0.15
+  if(!valid()){
+   const fresh=await request('state?scope=round')
+   if(gen!==generation||state.round!==fresh.round||identity(state.current)!==identity(fresh.current))throw Error()
+   const current=fresh.current?.items.find(x=>x.key===item.key)
+   if(current)Object.assign(item,current)
+  }
+  if(!valid())throw Error('Ожидаем видео')
+ }
  if(zoom)warmPlan=warmPlan.filter(id=>id!==item.key)
  const entry=zoom&&warmMedia.get(item.key)
  if(entry){
@@ -589,8 +627,11 @@ async function readMedia(item,gen,zoom){
   if(data)return data
  }
  if(gen!==generation)throw Error()
- const response=await fetch('/api/media/'+item.key,{headers:{Authorization:'Bearer '+key}})
- if(!response.ok)throw Error()
+ const response=remote?await remote.fetch('media/'+item.key):await fetch('/api/media/'+item.key,{headers:{Authorization:'Bearer '+key}})
+ if(!response.ok){
+  if(remote&&response.status===404&&permitted('collection'))await request('restore-preview',{key:item.key})
+  throw Error()
+ }
  return response.blob()
 }
 async function media(item,container,{thumb,zoom=false}={}){
@@ -622,7 +663,14 @@ async function media(item,container,{thumb,zoom=false}={}){
   urls.push(url)
   element.setAttribute('aria-label','Вложение '+item.pos)
   if(video){element.controls=true;element.playsInline=true;element.preload='metadata'}
-  if(zoom&&video&&item.stream){
+  if(zoom&&video&&item.stream&&remote&&item.source_seconds-item.seconds>0.15){
+   const time=s=>Math.floor(s/60)+':'+String(Math.floor(s%60)).padStart(2,'0')
+   const note=document.createElement('small')
+   note.className='clipNote'
+   note.textContent='Первые '+time(item.seconds)+' из '+time(item.source_seconds)
+   container.append(note)
+  }
+  if(zoom&&video&&item.stream&&!remote){
    const note=document.createElement('small')
    note.className='clipNote'
    note.textContent='Загружаем видео…'
@@ -647,7 +695,7 @@ async function media(item,container,{thumb,zoom=false}={}){
   }
   if(zoom){
    element.draggable=false
-   element.addEventListener(video?'loadedmetadata':'load',()=>{
+   element.addEventListener(video&&remote?'loadeddata':video?'loadedmetadata':'load',()=>{
     if(gen!==generation||!container.isConnected)return
     container.dataset.ready='true'
     voteControls()
@@ -1097,6 +1145,7 @@ async function flushReviews(){
   old.draft.sent=true
   fresh=reply.review_state||await request('state?scope=round')
  }catch(err){
+  if(reviewQueue[0]!==old)return
   const intent=lastReview().intent
   reviewQueue.shift()
   suspendReviews(intent)
@@ -1106,6 +1155,7 @@ async function flushReviews(){
   notice(err.message+(savedDrafts.size?' Следующие ответы остались в черновиках.':''))
   return
  }
+ if(reviewQueue[0]!==old)return
  reviewQueue.shift()
  $('reload').disabled=!!lastReview()
  if(fresh.round!==old.payload.round){
@@ -1409,7 +1459,7 @@ function resultProgress(){
   'Подготовлено постов в раунде — '+p.prepared+' · В запасе — '+p.ahead)
 }
 async function updateProgress(){
- if(!state?.progress||document.hidden||saving||loading||lastReview())return
+ if(!state?.progress||document.hidden||saving||loading||lastReview()||remote&&!remote.visible())return
  const page=location.hash,roundId=state.round
  if(page==='#round'?!state.current:page!=='#quality'||state.panel?.length)return
  try{
@@ -1486,7 +1536,7 @@ function swatch(button,icon){
  button.setAttribute('aria-label',title)
  const img=new Image(30,30)
  if(icon.image){
-  img.alt='';img.src='data:image/png;base64,'+icon.image
+  img.alt='';img.src=thumbnail(icon.image,'image/png')
   button.append(img)
  }else button.append(icon.alt||(icon.number?'':' '+icon.id))
  if(icon.number){
@@ -1501,7 +1551,7 @@ function swatch(button,icon){
  async function play(){
   active=true
   if(!motionCache.has(icon.id)){
-   const load=fetch('/api/reaction-art/'+icon.id.slice(7),{headers:{Authorization:'Bearer '+key}})
+   const load=(remote?remote.fetch('panel/reaction-art/'+icon.id.slice(7)):fetch('/api/reaction-art/'+icon.id.slice(7),{headers:{Authorization:'Bearer '+key}}))
     .then(r=>r.ok?r.blob():null).then(b=>b?URL.createObjectURL(b):null).catch(()=>null)
    motionCache.set(icon.id,load)
   }
@@ -1537,7 +1587,7 @@ async function refreshPalette(signal){
  paletteInfo(state.publication)
  try{
   for(let i=0;i<45&&!signal.aborted;i++){
-   const data=await (i?request('state?scope=palette',null,signal):request('refresh-reactions',{},signal))
+   const data=await (!permitted('delivery')||i?request('state?scope=palette',null,signal):request('refresh-reactions',{},signal))
    if(signal.aborted||location.hash!=='#batch')return
    const p=state.publication
    const changed=data.palette?.version!==p.palette?.version
@@ -1583,6 +1633,7 @@ function editIcons(block,row){
    })
    swatch(b,icon);b.setAttribute('aria-pressed',picked.includes(icon.id))
   }
+  if(!permitted('delivery')){for(const b of controls.querySelectorAll('button'))b.disabled=true;return}
   shelfButton(controls,open?'Скрыть варианты':picked.length?'Заменить':'Выбрать',()=>{open=!open;render()})
   const save=async values=>{
    const rev=listRevision
@@ -1600,7 +1651,7 @@ async function archivePreview(item,cards){
  const holder=document.createElement('div')
  cards.append(holder)
  try{
-  const r=await fetch('/api/media/'+item.key+'?warm=1',{headers:{Authorization:'Bearer '+key},priority:'low'})
+  const r=remote?await remote.fetch('media/'+item.key,{priority:'low'}):await fetch('/api/media/'+item.key+'?warm=1',{headers:{Authorization:'Bearer '+key},priority:'low'})
   if(!r.ok)throw Error()
   const blob=await r.blob()
   if(!holder.isConnected)return
@@ -1640,7 +1691,7 @@ function paintList(rows){
      }
      block.append(selected)
     }
-    if(['approved','cancelled'].includes(row.state)&&(row.state==='approved'||row.origin==='archive')){
+    if(permitted('delivery')&&['approved','cancelled'].includes(row.state)&&(row.state==='approved'||row.origin==='archive')){
      const cancel=row.state==='approved'
      shelfButton(block,cancel?'Отменить публикацию':'Вернуть в архив',async()=>{
       await request(cancel?'cancel-send':'restore-offer',{id:row.id});await showShelf(shelf)
@@ -1688,7 +1739,14 @@ action('previewBtn',async()=>{
 })
 action('release',async()=>{
  if(!tag||!confirm('Отправить отобранные посты в канал проверки?'))return
- const b=await request('release',{...params(),tag});invalidate();await load('В очереди на проверку · '+b.count)
+ const currentTag=tag
+ if(remote)invalidate()
+ try{
+  const b=await request('release',{...params(),tag:currentTag});invalidate();await load('В очереди на проверку · '+b.count)
+ }catch(error){
+  if(remote)throw Error('Проверьте очередь и повторно рассчитайте состав.')
+  throw error
+ }
 })
 const labels={cancelled:'Отменено',queued:'В очереди',sending:'Отправляем на проверку',pending:'Ждёт решения',approved:'Одобрено',publishing:'Публикуем',sent:'Опубликовано',unsupported:'Превышен лимит отправки ботом',uncertain:'Проверить доставку вручную',revoked:'Снято с проверки',rejected:'Отклонено'}
 function modelOptions(selected){
@@ -1777,7 +1835,7 @@ function stream(){
  modelOptions(state.model)
  publication();$('autoThreshold').value=state.threshold
  $('autoThreshold').oninput=()=>$('autoValue').textContent=$('autoThreshold').value;$('autoThreshold').oninput()
- $('connection').textContent=state.can_send?'Бот подключён к очереди':'Отправка отключена на сервере'
+ $('connection').textContent=!permitted('delivery')?'Управление отправкой доступно в локальной панели':state.can_send?'Бот подключён к очереди':'Отправка отключена на сервере'
  $('offers').innerHTML=state.offers.map(o=>'<div class="line"><b>'+safe(labels[o.state])+'</b><span>'+new Date(o.updated*1000).toLocaleString('ru')+'</span><small>'+safe(o.error||o.id)+'</small></div>').join('')||'Предложения ещё не отправлялись.'
 }
 action('settings',async()=>{
@@ -1847,14 +1905,14 @@ function renderFlow(f){
  if($('runState').textContent!==runState)$('runState').textContent=runState
  $('runReason').textContent=f.warning?'Буфер VPS заполнен на 80% или больше':!online?'ПК не подключён. Вычисления ждут подключения.':pc?.phase||'ПК подключён'
  if(online&&pc?.hub?.reason)$('runReason').textContent=pc.hub.reason
- $('scan').disabled=f.mode==='inventory'||busy
- $('runFlow').disabled=busy
+ $('scan').disabled=!permitted('collection')||f.mode==='inventory'||busy
+ $('runFlow').disabled=!permitted('collection')||busy
  $('runFlow').textContent=n?'Продолжить сбор':'Начать сбор'
- $('pauseFlow').disabled=paused
+ $('pauseFlow').disabled=!(permitted('collection')||permitted('basic'))||paused
  if(f.limited>Date.now()/1000)$('runReason').textContent='Telegram запросил паузу до '+new Date(f.limited*1000).toLocaleTimeString('ru')
  else if(busy&&!f.room)$('runReason').textContent='Ждём свободного места в буфере VPS'
  renderWait(f,stages('waiting','downloaded','verified','extracted','retry'))
- $('trainNow').disabled=!busy||!online||!done
+ $('trainNow').disabled=!permitted('collection')||!busy||!online||!done
  $('flowProgress').max=Math.max(1,n);$('flowProgress').value=done
  $('flowInfo').textContent=n?fmt(f.inventory)+' постов · '+fmt(n)+' вложений · '+bytes(count('bytes'))+' по данным Telegram. '+(f.snapshot?'История просмотрена.':'Инвентаризация может быть неполной.'):'Инвентаризация считает публикации и размер вложений без загрузки оригиналов.'
  const batch=f.batch,reads=f.reads,errors=Object.keys(reads?.errors||{}).length
@@ -1888,10 +1946,13 @@ let flowId=0,lastFlow=null
 async function readFlow(data){
  const ticket=++flowId
  const f=await request('pipeline',data)
- if(ticket===flowId)renderFlow(lastFlow=f)
+ if(ticket===flowId){
+  if(remote)state.collection_paused=f.mode==='paused'
+  renderFlow(lastFlow=f)
+ }
 }
 function refreshFlow(){
- if(state&&!document.hidden&&['#dataset','#collection'].includes(location.hash))readFlow().catch(e=>notice(e.message))
+ if(state&&!document.hidden&&(!remote||remote.visible())&&['#dataset','#collection'].includes(location.hash))readFlow().catch(e=>notice(e.message))
 }
 setInterval(refreshFlow,5000)
 action('scan',()=>readFlow({op:'inventory'}))
@@ -1931,7 +1992,7 @@ function view(){
  stopWaiting()
  trimWarm()
  if(lastReview()&&location.hash!=='#round')commitPrevious()
- if(!state)return
+ if(!state||remote&&!remote.visible())return
  const id=location.hash.slice(1)
  if((id==='training')!==training){
   if(!$('undo').disabled&&!confirm('Перейти без сохранения выбора?')){history.replaceState(null,'',training?'#training':'#sources');return}
@@ -1940,7 +2001,7 @@ function view(){
  const name=['sources','round','quality','batch','review','stream','collection','dataset'].includes(id)?id:'sources'
  document.querySelectorAll('section').forEach(s=>s.hidden=s.id!==name)
  const entering=name==='sources'&&state.account
- if(entering&&!inSources)reloadCatalog()
+ if(permitted('telegram')&&entering&&!inSources)reloadCatalog()
  if(!entering&&catalogSync){
   catalogSync.abort();catalogSync=null;$('refresh').disabled=false
  }
@@ -1968,17 +2029,21 @@ function positionReview(){
  }
 }
 async function load(msg=''){
- if(saving||loading||lastReview())return
+ if(saving||loading||lastReview()||remote&&!remote.visible())return
  stopWaiting()
  cancelVote()
  loading++
  voteControls()
  try{state=await request('state')}finally{loading--;voteControls();scheduleWait()}
- sessionStorage.setItem('owner',key);$('key').value='';$('login').hidden=true;$('shell').hidden=false
+ if(remote&&!remote.visible())return
+ if(remote)configurePermissions()
+ if(!remote){sessionStorage.setItem('owner',key);$('key').value='';$('login').hidden=true}
+ $('shell').hidden=false
  initSources();stream();metrics();view();$('status').textContent=msg
 }
-$('login').onsubmit=e=>{e.preventDefault();key=$('key').value.trim();load().catch(e=>notice(e.message))}
+if(!remote)$('login').onsubmit=e=>{e.preventDefault();key=$('key').value.trim();load().catch(e=>notice(e.message))}
 $('logout').onclick=async()=>{
+ if(remote)return remote.logout()
  if(lastReview()||saving){notice('Дождитесь сохранения ответов.');return}
  clearMedia();trimWarm()
  try{await request('revoke-playback',{},AbortSignal.timeout(3000))}catch{}
@@ -1986,4 +2051,38 @@ $('logout').onclick=async()=>{
 }
 action('reload',()=>load('Состояние обновлено'))
 window.onhashchange=view
-if(key)load().catch(e=>notice(e.message))
+function configurePermissions(){
+ const groups={collection:['apply','scan','runFlow','pauseFlow','retryAll','trainNow'],
+  delivery:['settings','collectReactions','release']}
+ for(const [capability,ids] of Object.entries(groups)){
+  for(const id of ids){
+   const button=$(id)
+   button.disabled=!permitted(capability)
+   button.title=button.disabled?'Доступно в локальной панели':''
+  }
+ }
+ $('limitForm').inert=$('problems').inert=!permitted('collection')
+ if(permitted('basic')&&!permitted('collection')){
+  $('pauseFlow').disabled=false
+  $('pauseFlow').title=''
+  $('apply').title='Добавление каналов при остановленном сборе'
+  $('sourceStart').querySelector('[value=unread]').disabled=true
+ }
+ $('publishFields').inert=!permitted('delivery')
+ $('mode').disabled=$('model').disabled=$('autoThreshold').disabled=!permitted('delivery')
+}
+if(remote){
+ document.addEventListener('panel-open',()=>load().catch(remote.failure))
+ document.addEventListener('panel-hide',event=>{
+  endAuth()
+  for(const pending of reviewQueue)clearTimeout(pending.timer)
+  if(lastReview())event.detail.reviews=reviewQueue.map(item=>item.payload)
+  if(saving)queueMicrotask(()=>remote.failure(Error('401')))
+  reviewQueue.length=0
+  savedDrafts.clear()
+  stopWaiting();trimWarm();clearMedia()
+  for(const url of inlineImages.values())URL.revokeObjectURL(url)
+  inlineImages.clear()
+  catalogSync?.abort();paletteSync?.abort()
+ })
+}else if(key)load().catch(e=>notice(e.message))

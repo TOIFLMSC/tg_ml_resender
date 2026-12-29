@@ -12,6 +12,7 @@ from .store import MOSCOW, Conflict, dump, series_rows
 START_RATE = 15
 MAX_RATE = 20
 MAX_CHANGE = 3
+MAX_BATCH = 50
 
 DEFAULT = {
     "refill": False,
@@ -120,8 +121,8 @@ def choices(s, items):
 
 
 def batch(s, limit, auto=False, *, count_all=True):
-    if type(limit) is not int or not 1 <= limit <= 50:
-        raise Conflict("Размер партии от 1 до 50")
+    if type(limit) is not int or not 1 <= limit <= MAX_BATCH:
+        raise Conflict(f"Размер партии от 1 до {MAX_BATCH}")
     source = s.preview(s.get("model"), s.get("threshold", 70), auto=True) if auto else archive(s)
     rows = []
     count = 0

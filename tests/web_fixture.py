@@ -3,6 +3,7 @@
 import asyncio
 import subprocess
 import tempfile
+from datetime import date
 from pathlib import Path
 
 import pyotp
@@ -30,6 +31,10 @@ async def serve():
             str(preview / ("c" * 64)),
         ], check=True, timeout=30)
         state = {
+            "catalog": {"channels": [], "folders": []}, "today": date.today().isoformat(),
+            "training": [], "sources": [], "excluded": [], "training_dates": {}, "versions": [],
+            "offers": [], "issues": [], "metrics": {}, "panel": [], "mode": "closed",
+            "upcoming": [], "total": 2, "history": 0, "skipped": 0, "threshold": 70,
             "round": 1, "reviewed": 0, "round_limit": 50, "waiting": {},
             "online": False, "telegram_ready": False, "progress": None,
             "current": {"id": "test", "revision": 1, "items": [
@@ -54,18 +59,26 @@ async def serve():
                     ],
                     "groups": ["-"],
                 })
-            else:
+            elif state["reviewed"] == 1:
                 assert data["id"] == "next" and data["votes"] == [-1]
-                state.update(reviewed=2, current=None)
+                card = {"revision": 1, "items": [{"key": "a" * 64, "kind": "photo"}], "groups": ["-"]}
+                state.update(reviewed=2, current={**card, "id": "quick"}, upcoming=[{**card, "id": "last"}])
+            else:
+                assert data["id"] == "quick" and data["votes"] == [1]
+                state.update(reviewed=3, current=state["upcoming"][0], upcoming=[])
             return state
 
         def snapshot():
             if state["reviewed"] == 1 and "seconds" not in state["current"]["items"][0]:
+                # The first refresh loads the next card, the second checks clip metadata.
+                state["checked"] = state.get("checked", 0) + 1
+                if state["checked"] <= 2:
+                    return state
                 state["current"]["items"][0].update(seconds=1, source_seconds=65)
             return state
 
         app = make_public(owner, "agent-test.toinex.com", snapshot, review,
-                          lambda key: review_media(db, lambda: state, key))
+                          lambda key: review_media(db, lambda: state, key), panel={"round": snapshot})
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
         site = web.TCPSite(runner, "127.0.0.1", 0)

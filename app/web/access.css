@@ -25,20 +25,3 @@ input[inputmode=numeric] { font-size: 21px; letter-spacing: .4em; text-align: ce
 button { cursor: pointer }
 button:disabled { opacity: .55; cursor: default }
 button[aria-pressed=true], .primary { background: var(--accent); color: white }
-header, #choices, #frames { display: flex; align-items: center; gap: 8px; flex-wrap: wrap }
-header strong { margin-right: auto }
-header button { font-size: 14px }
-#status, #series, #frames, #choices, #save { margin-top: 12px }
-#status { white-space: pre-line }
-#media { display: grid; place-items: center; background: var(--surface); border-radius: 16px; margin-top: 12px; min-height: 120px }
-img, video { max-width: 100%; max-height: 52dvh; object-fit: contain }
-#choices button { flex: 1 }
-#save { width: 100% }
-dialog { border: 0; border-radius: 16px; width: min(92vw, 420px); overflow-wrap: anywhere; color: inherit; background: var(--bg) }
-dialog::backdrop { background: #091d3770 }
-dialog button { margin: 6px 0 }
-@media (min-width: 760px) {
-  #card { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 12px 24px; align-items: start }
-  #media { grid-row: span 4 }
-  img, video { max-height: 70dvh }
-}

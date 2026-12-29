@@ -40,6 +40,7 @@ class TelegramConnection:
         self.task = None
         self.password = None
         self.attempt = None
+        self.permit = None
         self.state = {"phase": "idle"}
         self.retry_at = 0
 
@@ -96,7 +97,11 @@ class TelegramConnection:
                 await asyncio.gather(task, return_exceptions=True)
         self.state = {"phase": "idle"}
 
-    async def action(self, data):
+    def cancel_window(self, permit):
+        if permit and self.permit is permit and self.task and not self.task.done():
+            self.task.cancel()
+
+    async def action(self, data, *, permit=None):
         op = data["op"]
         if op == "start":
             if not self.path or self.connected:
@@ -104,19 +109,30 @@ class TelegramConnection:
             if time.time() < self.retry_at:
                 raise Conflict("Telegram ограничил попытки. Повторите позже.")
             if self.task and not self.task.done():
+                if self.permit and not self.permit():
+                    raise Conflict("Дождитесь отмены предыдущей попытки")
+                if permit or self.permit:
+                    raise Conflict("Другая попытка входа уже открыта")
                 return {"attempt": self.attempt, **self.state}
             self.attempt = secrets.token_urlsafe(18)
+            self.permit = permit
             self.state = {"phase": "starting"}
             self.task = asyncio.create_task(self.login())
         elif not self.attempt or data.get("attempt") != self.attempt:
             raise Conflict("Попытка входа устарела")
+        elif self.permit is not permit:
+            raise Conflict("Попытка входа принадлежит другому окну")
         elif op == "cancel":
+            current = self.attempt
             if self.task and not self.task.done():
                 self.task.cancel()
                 await asyncio.gather(self.task, return_exceptions=True)
+            if current != self.attempt:
+                return {"attempt": None, "phase": "idle"}
             if not self.connected:
                 self.state = {"phase": "idle"}
             self.attempt = None
+            self.permit = None
         elif op == "password":
             value = data["password"]
             if (
@@ -133,6 +149,8 @@ class TelegramConnection:
         return {"attempt": self.attempt, **self.state}
 
     async def login(self):
+        permit = self.permit
+        attempt = self.attempt
         try:
             async with asyncio.timeout(240):
                 client = TelegramClient(
@@ -157,6 +175,9 @@ class TelegramConnection:
                     saved = client.session.save()
                 finally:
                     await client.disconnect()
+                if attempt != self.attempt or (permit and not permit()):
+                    self.state = {"phase": "expired"}
+                    return
                 self.bind(user.id, saved)
         except FloodWaitError as exc:
             self.retry_at = time.time() + exc.seconds

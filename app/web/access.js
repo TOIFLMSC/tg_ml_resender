@@ -1,10 +1,10 @@
 "use strict";
+(() => {
 const $ = id => document.getElementById(id);
-const form = $("login"), fields = form.elements, main = document.querySelector("main");
-const dialog = document.querySelector("dialog");
+const form = $("login"), fields = form.elements, main = $("shell");
+const dialog = $("session").querySelector("dialog");
 let token = "", hiddenAt = null, requests = new AbortController();
-let draft, url, lastAction = 0, saving = false, generation = 0;
-let frameRequest = 0, loadingFrame = false;
+let lastAction = 0, mounted = false, locking = false;
 const tab = Array.from(crypto.getRandomValues(new Uint8Array(32)), b => b.toString(16).padStart(2, "0")).join("");
 let challenge = "", step = "";
 
@@ -18,61 +18,56 @@ async function api(path, data, signal = requests.signal) {
   if (data) headers["Content-Type"] = "application/json";
   const response = await fetch("/api/" + path, {
     headers, method: data ? "POST" : "GET", body: data && JSON.stringify(data),
-    cache: "no-store", redirect: "error", signal
+    cache: "no-store", redirect: "error", signal, keepalive: path === "hide"
   });
   if (response.status === 401 && path.startsWith("login/")) return {...await response.json(), failed: true};
   if (!response.ok) throw Error(String(response.status));
   return path.startsWith("media/") ? response.blob() : response.json();
 }
 
-function clearMedia() {
-  frameRequest++;
-  loadingFrame = false;
-  setFrameReady(false);
-  const video = $("media").querySelector("video");
-  if (video) {
-    video.pause();
-    video.removeAttribute("src");
-    video.load();
-  }
-  if (url) URL.revokeObjectURL(url);
-  url = null;
-  $("media").replaceChildren();
-}
-
-function setFrameReady(ready) {
-  for (const button of $("choices").children) {
-    button.disabled = !ready && button.dataset.vote !== "0";
-  }
-}
-
 function conceal() {
   main.hidden = true;
-  dialog.close();
+  $("session").hidden = true;
+  document.querySelectorAll("dialog").forEach(d => d.close());
   $("list").replaceChildren();
-  clearMedia();
+  const pending = {};
+  document.dispatchEvent(new CustomEvent("panel-hide", {detail: pending}));
   requests.abort();
   requests = new AbortController();
-  generation++;
+  return pending;
 }
 
 async function lock(action = "lock", message = "") {
+  if (locking) return;
+  locking = true;
   conceal();
-  const pending = token && api(action, {});
+  const pending = token && api(action, {}, AbortSignal.timeout(5000));
   token = "";
   hiddenAt = null;
-  draft = null;
-  $("frames").replaceChildren();
-  $("status").textContent = $("notice").textContent = "";
+  if (mounted) {
+    $("gateStyle").disabled = false;
+    $("panelStyle").media = "not all";
+    $("gate").hidden = false;
+    $("message").textContent = message;
+    $("alert").hidden = true;
+    main.inert = true;
+    try { await pending; } catch {
+      if (action === "logout") {
+        $("message").textContent = "Выход не подтверждён. Устройство может остаться доверенным.";
+        $("retry").textContent = "Вернуться к входу";
+        $("retry").onclick = () => location.reload();
+        $("retry").hidden = false;
+        return;
+      }
+    }
+    location.reload();
+    return;
+  }
   $("gate").hidden = false;
   form.reset();
   form.hidden = true;
-  $("message").textContent = "";
-  try {
-    await pending;
-  } catch (error) {
-    if (action === "logout") message = "Выход не подтверждён. Проверьте соединение и повторите выход.";
-  }
+  try { await pending; } catch { message = "Проверьте соединение"; }
+  locking = false;
   showLogin(message);
 }
 
@@ -146,7 +141,7 @@ form.onsubmit = async event => {
     form.hidden = true;
     $("gate").hidden = true;
     if (document.hidden) hide();
-    else await refresh().catch(failure);
+    else await openPanel().catch(failure);
   } catch (error) {
     if (error.name === "AbortError") return;
     if (error.message === "429") {
@@ -163,8 +158,7 @@ let hiding;
 function hide() {
   if (!token || hiddenAt !== null) return;
   hiddenAt = Date.now();
-  conceal();
-  hiding = api("hide", {}).catch(failure);
+  hiding = api("hide", conceal()).catch(failure);
 }
 async function resume() {
   if (!token || hiddenAt === null || document.hidden) return;
@@ -175,7 +169,7 @@ async function resume() {
     await api("resume", {});
     if (document.hidden || !token) return;
     hiddenAt = null;
-    await refresh();
+    await openPanel();
   } catch (error) {
     failure(error);
   }
@@ -191,158 +185,71 @@ for (const type of ["pointerdown", "wheel", "keydown", "touchmove"]) {
   }, {passive: true, capture: true});
 }
 setInterval(async () => {
-  if (!token || hiddenAt !== null || document.hidden || saving) return;
+  if (!token || hiddenAt !== null || document.hidden) return;
   try {
     await api("check", {});
-    if (!saving) await refresh();
+
   } catch (error) {
     failure(error);
   }
 }, 15000);
 
-async function refresh() {
-  const version = ++generation;
-  const state = await api("state").catch(error => {
-    if (version === generation) throw error;
-  });
-  if (version !== generation || !token || hiddenAt !== null || document.hidden) return;
-  render(state);
-  main.hidden = false;
-}
-
-function render(state) {
-  const {current, waiting, progress} = state;
-  const lines = [
-    "Раунд " + state.round + " · " + state.reviewed + " из " + state.round_limit,
-    state.online ? "ПК на связи" : "ПК недоступен",
-    state.telegram_ready ? "Telegram подключён" : "Telegram недоступен"
-  ];
-  if (progress) lines.push("Прогнозы " + progress.done + " из " + progress.total);
-  if (waiting.models) lines.push("Модели " + waiting.trained + " из " + waiting.models);
-  if (waiting.queued) lines.push("Посты с прогнозами " + waiting.scored + " из " + waiting.queued);
-  if (!current) lines.push("Пока нет карточек для сверки");
-  $("status").textContent = lines.join("\n");
-  $("card").hidden = !current;
-  if (!current) {
-    draft = null;
-    clearMedia();
-    return;
-  }
-  if (draft?.id !== current.id || draft.revision !== current.revision || draft.round !== state.round) {
-    draft = {...current, round: state.round, index: 0, votes: current.items.map(() => null)};
-    $("notice").textContent = "";
-  } else {
-    draft.items = current.items;
-    if (url || loadingFrame) return;
-  }
-  showFrame();
-}
-
-function duration(seconds) {
-  return Math.floor(seconds / 60) + ":" + String(Math.floor(seconds % 60)).padStart(2, "0");
-}
-
-async function showFrame() {
-  clearMedia();
-  const item = draft.items[draft.index];
-  const request = frameRequest;
-  updateChoices();
-  if (item.stream && (!Number.isFinite(item.seconds) || item.seconds <= 0 ||
-      !Number.isFinite(item.source_seconds) || item.source_seconds <= 0 ||
-      item.seconds > item.source_seconds + 0.15)) {
-    $("media").textContent = "Готовим видео…";
-    return;
-  }
-  loadingFrame = true;
-  try {
-    const blob = await api("media/" + item.key);
-    if (request !== frameRequest) return;
-    url = URL.createObjectURL(blob);
-    const element = document.createElement(blob.type === "video/mp4" ? "video" : "img");
-    element.controls = true;
-    element.playsInline = true;
-    element.alt = "Вложение " + (draft.index + 1);
-    const ready = () => {
-      if (request === frameRequest) setFrameReady(true);
-    };
-    const failed = () => {
-      if (request !== frameRequest) return;
-      clearMedia();
-      $("media").textContent = "Не удалось открыть вложение";
-    };
-    element.addEventListener("error", failed, {once: true});
-    if (element.tagName === "VIDEO") element.addEventListener("loadeddata", ready, {once: true});
-    element.src = url;
-    $("media").append(element);
-    if (item.stream && item.source_seconds - item.seconds > 0.15) {
-      const note = document.createElement("small");
-      note.textContent = "Первые " + duration(item.seconds) + " из " + duration(item.source_seconds);
-      $("media").append(note);
-    }
-    if (element.tagName === "IMG") element.decode().then(ready, failed);
-  } catch (error) {
-    if (request !== frameRequest) return;
-    if (error.message === "404") {
-      $("media").textContent = item.stream ? "Готовим видео. Проверим снова автоматически." : "Вложение пока недоступно";
-    }
-    else failure(error);
-  } finally {
-    if (request === frameRequest) loadingFrame = false;
-  }
-}
-
-function updateChoices() {
-  const {index, votes, groups} = draft;
-  $("frames").replaceChildren();
-  votes.forEach((vote, i) => {
-    const button = document.createElement("button");
-    button.textContent = (i + 1) + (vote === null ? "" : " · " + ["Нет", "Пропуск", "Да"][vote + 1]);
-    button.setAttribute("aria-pressed", String(i === index));
-    button.onclick = () => { draft.index = i; showFrame(); };
-    $("frames").append(button);
-  });
-  $("series").hidden = votes.length === 1;
-  $("group").value = groups[index];
-  for (const button of $("choices").children) {
-    button.setAttribute("aria-pressed", String(Number(button.dataset.vote) === votes[index]));
-  }
-  $("save").disabled = saving || votes.includes(null);
-}
-
-for (const group of "?-ABCDEFGHIJ") $("group").add(new Option(group, group));
-$("group").onchange = () => { draft.groups[draft.index] = $("group").value; };
-for (const button of $("choices").children) {
-  button.onclick = () => {
-    if (button.disabled || !draft || saving) return;
-    draft.votes[draft.index] = Number(button.dataset.vote);
-    const next = draft.votes.indexOf(null);
-    if (next < 0) return updateChoices();
-    draft.index = next;
-    showFrame();
-  };
-}
-$("save").onclick = async () => {
-  if (!draft || saving) return;
-  const {id, revision, round, votes, groups} = draft;
-  const version = ++generation;
-  saving = $("card").inert = true;
-  try {
-    const state = await api("review", {id, revision, round, votes, groups});
-    if (version === generation && token && hiddenAt === null) render(state);
-  } catch (error) {
-    if (version !== generation) return;
-    if (error.message !== "409") return failure(error);
-    $("card").hidden = true;
-    $("save").disabled = true;
-    clearMedia();
-    $("frames").replaceChildren();
-    draft = null;
-    $("notice").textContent = "Карточка изменилась. Обновляем сверку.";
-    await refresh().catch(failure);
-  } finally {
-    saving = $("card").inert = false;
-  }
+const reads = {
+  "state?scope=round": "panel/round", "state?scope=palette": "panel/palette",
+  "state?scope=catalog": "panel/catalog", "publication-queue": "panel/queue", pipeline: "panel/pipeline"
 };
+const writes = new Set(["sources", "training", "telegram", "refresh", "settings",
+  "inventory-reactions", "refresh-reactions", "choose-reaction", "release",
+  "restore-offer", "cancel-send", "preview", "restore-preview"]);
+
+async function openPanel() {
+  if (!token || hiddenAt !== null || document.hidden) return;
+  $("gateStyle").disabled = true;
+  $("panelStyle").media = "all";
+  $("session").hidden = false;
+  if (!mounted) {
+    mounted = true;
+    const controls = document.createElement("div");
+    for (const [id, label] of [["devices", "Устройства"], ["lock", "Заблокировать"]]) {
+      const button = document.createElement("button");
+      button.id = id;
+      button.className = "plain";
+      button.textContent = label;
+      controls.append(button);
+    }
+    controls.id = "windowControls";
+    main.querySelector("footer").before(controls);
+    $("devices").onclick = () => api("devices").then(devices).catch(failure);
+    $("lock").onclick = () => lock();
+    window.AgentHub = Object.freeze({
+      logout: () => lock("logout"),
+      request(path, data, signal, version) {
+        if (path === "publication-queue") data = undefined;
+        if (path === "settings") data = {...data, version};
+        const route = path === "pipeline" && data ? "panel/control" :
+          writes.has(path) ? "panel/" + path : reads[path] || path;
+        return this.fetch(route, {method: data ? "POST" : "GET", body: data && JSON.stringify(data), signal});
+      },
+      async fetch(path, options = {}) {
+        if (!token || hiddenAt !== null || document.hidden) throw new DOMException("Hidden", "AbortError");
+        const headers = {"X-Agent-Request": "1", "X-Agent-Window": token};
+        if (options.body) headers["Content-Type"] = "application/json";
+        const signal = options.signal ? AbortSignal.any([requests.signal, options.signal]) : requests.signal;
+        const result = await fetch("/api/" + path, {...options, headers, signal, cache: "no-store", redirect: "error"});
+        if (result.status === 401) {
+          failure(Error("401"));
+          throw new DOMException("Locked", "AbortError");
+        }
+        return result;
+      },
+      visible: () => !!token && hiddenAt === null && !document.hidden,
+      failure
+    });
+    await import("/app.js");
+  }
+  if (window.AgentHub.visible()) document.dispatchEvent(new Event("panel-open"));
+}
+
 function devices(rows) {
   $("list").replaceChildren();
   for (const row of rows) {
@@ -360,9 +267,8 @@ function devices(rows) {
   $("others").disabled = rows.length < 2;
   if (!dialog.open) dialog.showModal();
 }
-$("devices").onclick = () => api("devices").then(devices).catch(failure);
 $("others").onclick = () => api("revoke", {id: "others"}).then(devices).catch(failure);
-$("close").onclick = () => dialog.close();
-$("logout").onclick = () => lock("logout");
-$("lock").onclick = () => lock();
+$("deviceClose").onclick = () => dialog.close();
+$("deviceLogout").onclick = () => lock("logout");
 showLogin();
+})();

@@ -1,11 +1,15 @@
 {$AGENT_WEB_HOST} {
 	@read {
 		method GET
-		path_regexp ^/(access[.](css|js)|app[.]webmanifest|api/(mode|state|devices)|api/media/[a-f0-9]{64})?$
+		path_regexp ^/(access[.](css|js)|app[.]js|style[.]css|app[.]webmanifest|api/panel/(round|catalog|pipeline|palette|queue|avatar/-?[0-9]{1,20}/[0-9]{1,20}|reaction-art/[0-9]{1,20})|api/(mode|state|devices)|api/media/[a-f0-9]{64})?$
 	}
 	@write {
 		method POST
-		path /api/login/start /api/login/password /api/login/code /api/login/pin /api/hide /api/resume /api/check /api/active /api/lock /api/logout /api/revoke /api/review
+		path /api/login/start /api/login/password /api/login/code /api/login/pin /api/hide /api/resume /api/check /api/active /api/lock /api/logout /api/revoke /api/review /api/panel/preview
+		# basic /api/panel/sources /api/panel/control
+		# collection /api/panel/sources /api/panel/training /api/panel/control /api/panel/restore-preview
+		# telegram /api/panel/telegram /api/panel/refresh
+		# delivery /api/panel/settings /api/panel/inventory-reactions /api/panel/refresh-reactions /api/panel/choose-reaction /api/panel/release /api/panel/restore-offer /api/panel/cancel-send
 	}
 	@invalid {
 		expression {http.request.hostport} != "{$AGENT_WEB_HOST}"
