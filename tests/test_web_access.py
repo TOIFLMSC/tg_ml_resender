@@ -407,8 +407,8 @@ async def test_listener_integration(monkeypatch, tmp_path):
     public = []
     from app.web_access import make_public as factory
 
-    def capture(*args):
-        public.append(factory(*args))
+    def capture(*args, **kwargs):
+        public.append(factory(*args, **kwargs))
         return public[0]
 
     monkeypatch.setattr("app.web_access.make_public", capture)
@@ -418,8 +418,20 @@ async def test_listener_integration(monkeypatch, tmp_path):
         login = await sign_in(client, codes[0])
         headers = {**HEADERS, "Cookie": COOKIE + "=" + login.cookies[COOKIE].value,
                    "X-Agent-Window": (await login.json())["window"]}
+        for path in ("round", "catalog", "pipeline", "palette", "queue"):
+            url = "/api/panel/" + path
+            assert (await client.get(url, headers=HEADERS)).status == 401
+            assert (await client.get(url, headers=headers)).status == 200
+            assert (await client.post(url, headers=headers, json={})).status == 405
+        for path in ("worker/sync", "telegram", "release", "settings", "pipeline", "sources", "training"):
+            assert (await client.post("/api/" + path, headers=headers, json={})).status == 404
+        assert (await client.post("/api/panel/preview", headers=headers, json={"limit": 10})).status == 400
+        preview = await client.post("/api/panel/preview", headers=headers, json={"archive": True, "limit": 10})
+        assert preview.status == 200 and "tag" not in await preview.json()
         state = await (await client.get("/api/state", headers=headers)).json()
         assert state["current"] is None and not state["online"] and not state["qr_enabled"]
+        assert "catalog" in state and "publication" in state and not state["can_send"]
+        assert CFG["ui_key"] not in str(state) and CFG["worker_key"] not in str(state)
         db = Store(root)
         with db.db:
             db.put("panel", ["fixture"])
@@ -449,7 +461,8 @@ async def test_listener_integration(monkeypatch, tmp_path):
         key = video["key"]
         (db.flow.preview / key).write_bytes(b"\x00\x00\x00\x18ftypisom-preview")
         state = await (await client.get("/api/state", headers=headers)).json()
-        assert state["current"]["items"] == [{"key": key, "kind": "video", "stream": True}]
+        assert state["current"]["items"] == [{"key": key, "kind": "video", "stream": True,
+                                             "pos": video["pos"], "mime": video["mime"]}]
         media = "/api/media/" + key
         assert (await client.get(media, headers=headers)).status == 404
         clip = b"\x00\x00\x00\x18ftypisom-ready"
@@ -460,6 +473,8 @@ async def test_listener_integration(monkeypatch, tmp_path):
         state = await (await client.get("/api/state", headers=headers)).json()
         assert state["current"]["items"][0]["source_seconds"] == 317
         assert state["current"]["items"][0]["seconds"] == 300
+        round_data = await (await client.get("/api/panel/round", headers=headers)).json()
+        assert round_data["current"] == state["current"]
         ready = await client.get(media, headers=headers)
         assert ready.status == 200 and ready.content_type == "video/mp4"
         assert await ready.read() == clip

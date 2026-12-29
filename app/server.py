@@ -133,6 +133,17 @@ def make_app(root, cfg):
             {"status": "ok", "revision": os.environ.get("PULL_CD_REVISION", "local")}
         )
 
+    def restore_preview(key):
+        with sql:
+            sql.execute(
+                """UPDATE parts SET stage='waiting',retry=0,tries=0,
+                doc=CASE WHEN json_extract(doc,'$.item.kind')='video'
+                    THEN json_set(doc,'$.clip_only',1) ELSE doc END
+                WHERE id=(SELECT id FROM parts
+                WHERE key=? AND history=0 AND stage IN ('completed','extracted') LIMIT 1)""",
+                (key,),
+            )
+
     async def media(req):
         key = req.match_info["key"]
         if not KEY.fullmatch(key):
@@ -151,15 +162,7 @@ def make_app(root, cfg):
         ):
             path = db.flow.preview / key
             if not path.is_file():
-                with sql:
-                    sql.execute(
-                        """UPDATE parts SET stage='waiting',retry=0,tries=0,
-                       doc=CASE WHEN json_extract(doc,'$.item.kind')='video'
-                           THEN json_set(doc,'$.clip_only',1) ELSE doc END
-                       WHERE id=(SELECT id FROM parts
-                       WHERE key=? AND history=0 AND stage IN ('completed','extracted') LIMIT 1)""",
-                        (key,),
-                    )
+                restore_preview(key)
                 raise web.HTTPNotFound()
             with path.open("rb") as f:
                 mime = "image/webp" if f.read(4) == b"RIFF" else "video/mp4"
@@ -175,12 +178,16 @@ def make_app(root, cfg):
             data = await req.json()
             if req.path.startswith("/api/worker/"):
                 return web.json_response(db.flow.transfer(data))
-            if data["op"] in ("inventory", "running") and not cfg.get(
-                "collection_allowed", cfg.get("processing_enabled")
-            ):
-                raise Conflict("Сбор закрыт в конфигурации сервера")
-            db.flow.control(data["op"], data)
+            return web.json_response(control_flow(data))
         return web.json_response(db.flow.status())
+
+    def control_flow(data):
+        if data["op"] in ("inventory", "running") and not cfg.get(
+            "collection_allowed", cfg.get("processing_enabled")
+        ):
+            raise Conflict("Сбор закрыт в конфигурации сервера")
+        db.flow.control(data["op"], data)
+        return db.flow.status()
 
     def candidates():
         auto = db.get("mode") == "auto"
@@ -383,12 +390,12 @@ def make_app(root, cfg):
         if db.get("mode") == "auto":
             db.flow.decision(data["id"])
 
-    async def state(req):
-        if req.query.get("scope") == "round":
-            return web.json_response(round_state())
-        if req.query.get("scope") == "palette":
-            return web.json_response(palette.snapshot(db))
-        if req.query.get("scope") == "catalog":
+    def state_data(scope=None, *, public=False):
+        if scope == "round":
+            return round_state()
+        if scope == "palette":
+            return palette.snapshot(db)
+        if scope == "catalog":
             stamp = db.get("catalog_time", 0)
             result = {
                 "account": connection.connected,
@@ -398,67 +405,69 @@ def make_app(root, cfg):
             }
             if stamp and connection.connected:
                 result["catalog"] = db.get("catalog", {"channels": [], "folders": []})
-            return web.json_response(result)
+            return result
         models = [
             r[0] for r in sql.execute("SELECT DISTINCT version FROM predictions ORDER BY version")
         ]
         catalog = db.get("catalog", {"channels": [], "folders": []})
-        return web.json_response(
-            {
-                **round_state(),
-                "catalog": catalog,
-                "sources": list(db.get("sources", {})),
-                "source_starts": db.get("source_starts", {}),
-                "training": list(db.get("training", {})),
-                "training_rev": db.get("training_rev", 0),
-                "training_dates": db.get("training_dates", {}),
-                "default_day": default_day,
-                "today": datetime.now(MOSCOW).date().isoformat(),
-                "excluded": [str(cfg.get(k)) for k in ("target", "review") if cfg.get(k)],
-                "qr_enabled": bool(cfg.get("qr_session")),
-                "catalog_time": db.get("catalog_time", 0),
-                "rev": db.get("rev", 0),
-                "reader": db.get("reader", "offline"),
-                "verified_at": db.get("verified_at", 0),
-                "reader_retry_at": db.get("reader_retry_at", 0),
-                "history_since": cfg.get("history_since"),
-                "history_done": db.get("history_done", False),
-                "skipped": sql.execute("SELECT count(*) FROM events WHERE kind='skip'").fetchone()[
-                    0
-                ],
-                "issues": [
-                    db.get("issue:" + k)
-                    for k in [*db.get("training", {}), *db.get("sources", {})]
-                    if db.get("issue:" + k)
-                ],
-                "history": sql.execute(
-                    "SELECT count(*) FROM posts WHERE history=1 AND invalid=0"
-                ).fetchone()[0],
-                "worker": db.get("worker"),
-                "mode": db.get("mode", "closed"),
-                "versions": models,
-                "model": db.get("model"),
-                "footer_only": db.get("footer_only", False),
-                "threshold": db.get("threshold", 70),
-                "can_send": bool(cfg.get("delivery_enabled")),
-                "publication": publishing.status(db),
-                "metrics": db.metrics(),
-                "last_result": {"summary": summary, "metrics": db.metrics(latest=True)}
-                if (summary := last_summary())
-                else None,
-                "account": connection.connected,
-                "offers": [
-                    dict(x)
-                    for x in sql.execute(
-                        "SELECT id,state,updated,error,vote FROM offers ORDER BY updated DESC LIMIT 100"
-                    )
-                ],
-            }
-        )
+        return {
+            **round_state(),
+            "catalog": catalog,
+            "sources": list(db.get("sources", {})),
+            "source_starts": db.get("source_starts", {}),
+            "training": list(db.get("training", {})),
+            "training_rev": db.get("training_rev", 0),
+            "training_dates": db.get("training_dates", {}),
+            "default_day": default_day,
+            "today": datetime.now(MOSCOW).date().isoformat(),
+            "excluded": [str(cfg.get(k)) for k in ("target", "review") if cfg.get(k)],
+            "qr_enabled": not public and bool(cfg.get("qr_session")),
+            "catalog_time": db.get("catalog_time", 0),
+            "rev": db.get("rev", 0),
+            "reader": db.get("reader", "offline"),
+            "verified_at": db.get("verified_at", 0),
+            "reader_retry_at": db.get("reader_retry_at", 0),
+            "history_since": cfg.get("history_since"),
+            "history_done": db.get("history_done", False),
+            "skipped": sql.execute("SELECT count(*) FROM events WHERE kind='skip'").fetchone()[
+                0
+            ],
+            "issues": [
+                db.get("issue:" + k)
+                for k in [*db.get("training", {}), *db.get("sources", {})]
+                if db.get("issue:" + k)
+            ],
+            "history": sql.execute(
+                "SELECT count(*) FROM posts WHERE history=1 AND invalid=0"
+            ).fetchone()[0],
+            "worker": db.get("worker"),
+            "mode": db.get("mode", "closed"),
+            "versions": models,
+            "model": db.get("model"),
+            "footer_only": db.get("footer_only", False),
+            "threshold": db.get("threshold", 70),
+            "can_send": not public and bool(cfg.get("delivery_enabled")),
+            "publication": publishing.status(db),
+            "metrics": db.metrics(),
+            "last_result": {"summary": summary, "metrics": db.metrics(latest=True)}
+            if (summary := last_summary())
+            else None,
+            "account": connection.connected,
+            "offers": [
+                dict(x)
+                for x in sql.execute(
+                    "SELECT id,state,updated,error,vote FROM offers ORDER BY updated DESC LIMIT 100"
+                )
+            ],
+        }
+
+    async def state(req):
+        return web.json_response(state_data(req.query.get("scope")))
 
     async def action(req):
-        name = req.match_info["name"]
-        data = await req.json()
+        return await perform(req.match_info["name"], await req.json())
+
+    async def perform(name, data, permit=None):
         if not isinstance(data, dict):
             raise TypeError()
         if name=="refresh-reactions":
@@ -484,7 +493,7 @@ def make_app(root, cfg):
                 publishing.cancel(db,data["id"])
             return web.json_response({"ok":True})
         if name == "telegram":
-            return web.json_response(await connection.action(data))
+            return web.json_response(await connection.action(data, permit=permit))
         if name == "training":
             allowed = {x["id"] for x in db.get("catalog", {}).get("channels", [])} - {
                 str(cfg.get("review"))
@@ -513,6 +522,8 @@ def make_app(root, cfg):
                     raise Conflict("Дождитесь подключения Telegram и повторите сохранение.")
                 reader = connection.reader
                 borders = await reader.unread_starts(added)
+                if permit and not permit():
+                    raise web.HTTPUnauthorized()
                 if not connection.ready or connection.reader is not reader:
                     raise Conflict("Сессия изменилась. Повторите сохранение.")
                 allowed &= {x["id"] for x in db.get("catalog", {}).get("channels", [])}
@@ -764,27 +775,121 @@ def make_app(root, cfg):
         from .web_access import make_public, review_media
         from .web_admin import open_owner
 
+        permissions = frozenset(os.environ.get("AGENT_WEB_PERMISSIONS", "").split(",")) - {""}
+        if not permissions <= {"basic", "collection", "telegram", "delivery"}:
+            raise ValueError("Invalid Agent Hub permissions")
+        controls = {}
+
+        def settings_version():
+            return publishing.fingerprint([
+                db.get("epoch", 0), db.get("mode", "closed"), db.get("model"),
+                db.get("threshold", 70), db.get("footer_only", False), db.get("reaction_model"),
+                publishing.config(db), db.get("calendar_start"), db.get("rev", 0),
+            ])
+
+        def allow(name, required, fields):
+            if required not in permissions and not (name == "sources" and "basic" in permissions):
+                return
+
+            async def invoke(data, permit):
+                if set(data) not in fields:
+                    raise ValueError()
+                if "rev" in data and type(data["rev"]) is not int:
+                    raise ValueError()
+                if name == "sources" and "collection" not in permissions:
+                    if (not isinstance(data["ids"], list)
+                            or not all(isinstance(i, str) for i in data["ids"])):
+                        raise ValueError()
+                    if (db.flow.mode != "paused" or data["start"] not in ("connected", "date")
+                            or not set(db.get("sources", {})) <= set(data["ids"])):
+                        raise web.HTTPForbidden()
+                if name == "settings" and (type(data["footer_only"]) is not bool or
+                                           not isinstance(data["model"], str)):
+                    raise ValueError()
+                if name == "settings" and data["version"] != settings_version():
+                    raise Conflict("Настройки изменились. Обновите состояние.")
+                if name == "release" and data["archive"] is not True:
+                    raise ValueError()
+                if name == "telegram":
+                    expected = {"start": {"op", "attempt"}, "poll": {"op", "attempt"},
+                                "cancel": {"op", "attempt"}, "password": {"op", "attempt", "password"}}
+                    if set(data) != expected.get(data["op"]) or (
+                        data["op"] == "start" and data["attempt"] is not None
+                    ):
+                        raise ValueError()
+                return await perform(name, data, permit)
+
+            controls[name] = invoke
+
+        allow("sources", "collection", ({"ids", "rev", "start"}, {"ids", "rev", "start", "day"}))
+        allow("training", "collection", ({"ids", "rev", "dates"},))
+        allow("refresh", "telegram", (set(),))
+        allow("telegram", "telegram", ({"op", "attempt"}, {"op", "attempt", "password"}))
+        allow("settings", "delivery", ({"version", "publication", "reaction_model", "model", "mode",
+                                         "threshold", "footer_only"},))
+        allow("inventory-reactions", "delivery", (set(),))
+        allow("refresh-reactions", "delivery", (set(),))
+        allow("choose-reaction", "delivery", ({"ref", "rev", "icons"},))
+        allow("release", "delivery", ({"archive", "limit", "tag"},))
+        allow("restore-offer", "delivery", ({"id"},))
+        allow("cancel-send", "delivery", ({"id"},))
+
+        async def flow_action(data, permit):
+            allowed = {"inventory": {"op"}, "running": {"op"}, "paused": {"op"},
+                       "retrain": {"op"}, "retry": {"op", "id"}, "limits": {"op", "values"}}
+            if set(data) != allowed.get(data["op"]):
+                raise ValueError()
+            if "collection" not in permissions and data["op"] != "paused":
+                raise web.HTTPForbidden()
+            if data["op"] == "retry" and (type(data["id"]) is not int or data["id"] < 0):
+                raise ValueError()
+            if data["op"] == "limits" and not isinstance(data["values"], dict):
+                raise ValueError()
+            return web.json_response(control_flow(data))
+
+        if permissions & {"basic", "collection"}:
+            controls["control"] = flow_action
+
+        def archive_rows():
+            return publishing.batch(db, publishing.MAX_BATCH, count_all=False)["rows"]
+
+        async def restore_current(data, permit):
+            key = data.get("key")
+            if set(data) != {"key"} or not isinstance(key, str) or not KEY.fullmatch(key):
+                raise ValueError()
+            card = round_state()["current"]
+            current = card and any(item["key"] == key for item in card["items"])
+            if not current and not any(
+                item["key"] == key for row in archive_rows() for item in row["items"]
+            ):
+                raise web.HTTPNotFound()
+            if not (db.flow.preview / key).exists():
+                restore_preview(key)
+            return web.json_response({"ok": True})
+
+        if "collection" in permissions:
+            controls["restore-preview"] = restore_current
+
+        def with_clip_info(result):
+            for card in [result["current"], *result["upcoming"]]:
+                if card:
+                    for item in card["items"]:
+                        if item.get("stream") and (clip := clip_info(db.flow, item["key"])):
+                            item.update(seconds=clip["seconds"], source_seconds=clip["source_seconds"])
+            return result
+
         def snapshot():
-            state = round_state()
-            card = state["current"]
-            if card:
-                for item in card["items"]:
-                    item.pop("mime", None)
-                    item.pop("pos", None)
-                    if item.get("stream") and (clip := clip_info(db.flow, item["key"])):
-                        item.update(seconds=clip["seconds"], source_seconds=clip["source_seconds"])
-            wait = state.get("waiting", {})
-            return {
-                **{key: state[key] for key in ("round", "reviewed", "round_limit", "total")},
-                "current": card,
-                "online": time.time() - db.get("worker", 0) < 120,
-                "telegram_ready": bool(connection.ready),
-                "qr_enabled": False,
-                "waiting": {k: wait[k] for k in (
-                    "queued", "scored", "trained", "models", "failed", "delayed"
-                ) if k in wait},
-                "progress": state.get("progress"),
-            }
+            result = state_data(public=True)
+            result["permissions"] = sorted(permissions)
+            if "delivery" in permissions:
+                result["settings_version"] = settings_version()
+            result["collection_paused"] = db.flow.mode == "paused"
+            result["qr_enabled"] = "telegram" in permissions and bool(cfg.get("qr_session"))
+            result["can_send"] = "delivery" in permissions and bool(cfg.get("delivery_enabled"))
+            result["online"] = time.time() - db.get("worker", 0) < 120
+            result["telegram_ready"] = bool(connection.ready)
+            result.setdefault("waiting", {})
+            return with_clip_info(result)
 
         def public_review(data):
             card = round_state()["current"]
@@ -793,9 +898,51 @@ def make_app(root, cfg):
             submit_review(data)
             return snapshot()
 
+        def archive_preview(data):
+            if set(data) != {"archive", "limit"} or data["archive"] is not True:
+                raise ValueError()
+            result = publishing.batch(db, data["limit"])
+            if "delivery" not in permissions:
+                result.pop("tag")
+            return {**result, "palette_version": db.get("reaction_palette", {}).get("version")}
+
+        def preview_media(key):
+            return review_media(db, round_state, key, archive=archive_rows)
+
+        async def panel_avatar(params):
+            peer, photo = params["peer"], params["photo"]
+            if not any(c["id"] == peer and str(c.get("photo")) == photo
+                       for c in db.get("catalog", {}).get("channels", [])):
+                raise web.HTTPNotFound()
+            if not connection.ready:
+                raise web.HTTPNotFound()
+            reader = connection.reader
+            if "telegram" in permissions:
+                path = await reader.avatars.get(reader.client, peer, photo)
+            else:
+                path = reader.avatars.path / f"{peer}_{photo}.jpg"
+                if not path.is_file():
+                    raise web.HTTPNotFound()
+            if not path or not connection.ready or connection.reader is not reader:
+                raise web.HTTPNotFound()
+            return path, "image/jpeg"
+
+        async def panel_reaction(params):
+            return reaction_file(params["doc"]), "image/webp"
+
         public = make_public(
-            open_owner()[0], os.environ["AGENT_WEB_HOST"], snapshot, public_review,
-            lambda key: review_media(db, round_state, key),
+            open_owner()[0], os.environ["AGENT_WEB_HOST"], snapshot, public_review, preview_media,
+            panel={
+                "round": lambda: with_clip_info(round_state()),
+                "catalog": lambda: state_data("catalog"),
+                "palette": lambda: palette.snapshot(db),
+                "pipeline": db.flow.status,
+                "queue": lambda: {"rows": publishing.queue(db), **publishing.status(db, coverage=True)},
+            },
+            preview=archive_preview,
+            controls=controls,
+            on_close=connection.cancel_window,
+            pictures={"avatar": panel_avatar, "reaction-art": panel_reaction},
         )
 
         async def listen(app):
@@ -812,15 +959,17 @@ def make_app(root, cfg):
     app.router.add_get("/", static)
     app.router.add_get("/{name:style.css|app.js}", static)
     app.router.add_get("/api/state", state)
-    async def reaction_art(req):
-        doc = req.match_info["doc"]
+    def reaction_file(doc):
         if not (doc.isascii() and doc.isdigit() and len(doc) <= 20 and
                 "custom:" + doc in reactions.catalog_ids(db)):
             raise web.HTTPNotFound()
         file = db.root / "reaction-art" / (doc + ".webp")
         if not file.is_file():
             raise web.HTTPNotFound()
-        return web.FileResponse(file)
+        return file
+
+    async def reaction_art(req):
+        return web.FileResponse(reaction_file(req.match_info["doc"]))
 
     app.router.add_get("/api/reaction-art/{doc}", reaction_art)
     app.router.add_get("/api/avatar/{peer}/{photo}", avatar)

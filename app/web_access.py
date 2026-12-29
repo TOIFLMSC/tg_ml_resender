@@ -8,6 +8,7 @@ import re
 import secrets
 import sqlite3
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -42,6 +43,8 @@ class Window:
     cookie: str
     checked: float
     hidden: float | None = None
+    permit: Callable[[], bool] | None = None
+    batch: tuple[str, str] | None = None
 
 
 async def stream(req, media, valid):
@@ -88,9 +91,12 @@ async def stream(req, media, valid):
         return response
 
 
-def review_media(db, round_state, key):
-    card = round_state()["current"]
-    item = next((i for i in card["items"] if i["key"] == key), None) if card else None
+def review_media(db, round_state, key, *, archive=None):
+    state = round_state()
+    cards = [state["current"], *state.get("upcoming", [])]
+    item = next((i for card in cards if card for i in card["items"] if i["key"] == key), None)
+    if not item and archive:
+        item = next((i for row in archive() for i in row["items"] if i["key"] == key), None)
     if not item:
         raise web.HTTPNotFound()
     if item["kind"] == "video" and clip_info(db.flow, key):
@@ -148,7 +154,8 @@ def gateway(req, host):
     return True
 
 
-def make_public(owner, host, snapshot, review, media, clock=time.monotonic):
+def make_public(owner, host, snapshot, review, media, clock=time.monotonic, *, panel=None,
+                preview=None, controls=None, pictures=None, on_close=None):
     if not re.fullmatch(r"[a-z0-9-]+\.toinex\.com", host):
         raise ValueError("Invalid public hostname")
     windows = {}
@@ -167,7 +174,7 @@ def make_public(owner, host, snapshot, review, media, clock=time.monotonic):
             response = web.Response(status=429)
         except Conflict:
             response = web.Response(status=409)
-        except (ValueError, TypeError, KeyError, UnicodeError):
+        except (ValueError, TypeError, KeyError, UnicodeError, OverflowError):
             response = web.Response(status=400)
         except (OSError, sqlite3.Error, VerificationError, InvalidToken, RuntimeError):
             response = web.Response(status=503)
@@ -178,7 +185,13 @@ def make_public(owner, host, snapshot, review, media, clock=time.monotonic):
                                     samesite="Strict", path="/", max_age=TRUST)
         return response
 
-    app = web.Application(middlewares=[guard], client_max_size=16384)
+    app = web.Application(middlewares=[guard], client_max_size=4 * 1024**2)
+
+    def retire(window):
+        permit, window.permit = window.permit, None
+        window.batch = None
+        if on_close and permit:
+            on_close(permit)
 
     def valid(token, cookie, resume=False):
         window = windows.get(token)
@@ -186,15 +199,22 @@ def make_public(owner, host, snapshot, review, media, clock=time.monotonic):
             return None
         start = window.hidden if window.hidden is not None else window.checked
         if not 0 <= clock() - start < LOCK:
+            retire(window)
             windows.pop(token, None)
             return None
         if window.hidden is not None and not resume:
             return None
         row = owner.device(cookie)
         if required(row, int(owner.clock())) != "pin" or row["id"] != window.device:
+            retire(window)
             windows.pop(token, None)
             return None
         return window
+
+    def bind_permit(window, token, cookie):
+        def current():
+            return window.permit is current and valid(token, cookie) is window
+        window.permit = current
 
     async def body(req):
         def unique(pairs):
@@ -203,7 +223,13 @@ def make_public(owner, host, snapshot, review, media, clock=time.monotonic):
                 raise web.HTTPBadRequest()
             return result
 
-        data = json.loads(await req.read(), object_pairs_hook=unique)
+        large = req.path in ("/api/panel/sources", "/api/panel/training")
+        if not large and req.content_length and req.content_length > 16384:
+            raise web.HTTPRequestEntityTooLarge(max_size=16384, actual_size=req.content_length)
+        raw = await req.read()
+        if not large and len(raw) > 16384:
+            raise web.HTTPRequestEntityTooLarge(max_size=16384, actual_size=len(raw))
+        data = json.loads(raw, object_pairs_hook=unique)
         if not isinstance(data, dict):
             raise web.HTTPBadRequest()
         return data
@@ -235,6 +261,7 @@ def make_public(owner, host, snapshot, review, media, clock=time.monotonic):
             now = clock()
             for key, window in list(windows.items()):
                 if now - (window.hidden if window.hidden is not None else window.checked) >= LOCK:
+                    retire(window)
                     del windows[key]
             if step == "pin" and len(windows) >= 128:
                 raise Limited()
@@ -248,37 +275,86 @@ def make_public(owner, host, snapshot, review, media, clock=time.monotonic):
         cookie = fresh or cookie
         token = secrets.token_urlsafe(32)
         windows[token] = Window(device, cookie, clock())
+        bind_permit(windows[token], token, cookie)
         response = web.json_response({"window": token})
         response.set_cookie(COOKIE, cookie, secure=True, httponly=True, samesite="Strict",
                             path="/", max_age=TRUST)
         return response
 
+    def accept_vote(data):
+        if not isinstance(data, dict) or set(data) != {"id", "revision", "round", "votes", "groups"}:
+            raise web.HTTPBadRequest()
+        if not isinstance(data["id"], str) or any(type(data[k]) is not int for k in ("revision", "round")):
+            raise web.HTTPBadRequest()
+        if any(not isinstance(data[k], list) for k in ("votes", "groups")):
+            raise web.HTTPBadRequest()
+        return review(data)
+
     async def protected(req):
         operation = req.path.rsplit("/", 1)[-1]
-        data = await body(req) if req.method == "POST" else {}
         cookie = req.cookies.get(COOKIE)
         token = req.headers.get("X-Agent-Window")
-        window = valid(token, cookie, resume=operation in ("resume", "lock", "hide", "logout"))
+        resume = operation in ("resume", "lock", "hide", "logout")
+        window = valid(token, cookie, resume=resume)
         if not window:
             raise web.HTTPUnauthorized()
+        permit = window.permit
+        data = await body(req) if req.method == "POST" else {}
+        if window.permit is not permit or valid(token, cookie, resume=resume) is not window:
+            raise web.HTTPUnauthorized()
         if operation == "hide":
+            if data and (window.hidden is not None or not permit):
+                raise web.HTTPUnauthorized()
             if window.hidden is None:
                 window.hidden = clock()
+            retire(window)
+            if data:
+                votes = data.get("reviews")
+                if set(data) != {"reviews"} or not isinstance(votes, list) or not 1 <= len(votes) <= 6:
+                    raise web.HTTPBadRequest()
+                for vote in votes:
+                    accept_vote(vote)
+                owner.devices(window.device, active=True)
         elif operation == "lock":
+            retire(window)
             del windows[token]
         elif operation in ("resume", "check"):
+            if window.hidden is not None:
+                bind_permit(window, token, cookie)
             window.hidden = None
             window.checked = clock()
         elif operation == "state":
             return web.json_response(snapshot())
+        elif operation == "preview" and preview:
+            window.batch = None
+            result = preview(data)
+            if "tag" in result:
+                ticket = secrets.token_urlsafe(32)
+                window.batch = (ticket, result["tag"])
+                result["tag"] = ticket
+            return web.json_response(result)
+        elif req.match_info.get("picture") and pictures:
+            permit = window.permit
+            image = await pictures[req.match_info["picture"]](req.match_info)
+            if not permit():
+                raise web.HTTPUnauthorized()
+            return await stream(req, image, permit)
+        elif req.method == "POST" and controls and operation in controls:
+            if operation == "release":
+                batch, window.batch = window.batch, None
+                if not batch or data.get("tag") != batch[0]:
+                    raise Conflict("Повторите расчёт состава")
+                data["tag"] = batch[1]
+            permit = window.permit
+            result = await controls[operation](data, permit)
+            if not permit():
+                raise web.HTTPUnauthorized()
+            owner.devices(window.device, active=True)
+            return result
+        elif panel and operation in panel:
+            return web.json_response(panel[operation]())
         elif operation == "review":
-            if set(data) != {"id", "revision", "round", "votes", "groups"}:
-                raise web.HTTPBadRequest()
-            if not isinstance(data["id"], str) or any(type(data[k]) is not int for k in ("revision", "round")):
-                raise web.HTTPBadRequest()
-            if any(not isinstance(data[k], list) for k in ("votes", "groups")):
-                raise web.HTTPBadRequest()
-            result = review(data)
+            result = accept_vote(data)
             owner.devices(window.device, active=True)
             return web.json_response(result)
         elif operation in ("devices", "revoke", "logout", "active"):
@@ -306,6 +382,7 @@ def make_public(owner, host, snapshot, review, media, clock=time.monotonic):
                 allowed = {row["id"] for row in rows}
                 for key, item in list(windows.items()):
                     if item.device not in allowed:
+                        retire(item)
                         del windows[key]
             if operation in ("devices", "revoke"):
                 return web.json_response(rows)
@@ -321,6 +398,11 @@ def make_public(owner, host, snapshot, review, media, clock=time.monotonic):
     def asset(filename):
         async def serve(req):
             data = (STATIC / filename).read_bytes()
+            if filename == "access.html":
+                original = (STATIC / "index.html").read_bytes()
+                shell = original[original.index(b'<div id="alert"'):original.index(b"</body>")]
+                shell = shell[:shell.index(b'<form id="login"')] + shell[shell.index(b'<div hidden id="shell"'):]
+                data = data.replace(b"<!-- PANEL -->", shell)
             return web.Response(body=data, content_type={
                 ".html": "text/html", ".js": "text/javascript", ".css": "text/css",
                 ".webmanifest": "application/manifest+json",
@@ -330,6 +412,19 @@ def make_public(owner, host, snapshot, review, media, clock=time.monotonic):
     for path, file in (("/", "access.html"), ("/access.js", "access.js"),
                        ("/access.css", "access.css"), ("/app.webmanifest", "app.webmanifest")):
         app.router.add_get(path, asset(file), allow_head=False)
+    if panel:
+        for filename in ("app.js", "style.css"):
+            app.router.add_get("/" + filename, asset(filename), allow_head=False)
+        for name in ("round", "catalog", "palette", "pipeline", "queue"):
+            app.router.add_get("/api/panel/" + name, protected, allow_head=False)
+        app.router.add_post("/api/panel/preview", protected)
+        for name in controls or ():
+            app.router.add_post("/api/panel/" + name, protected)
+        if pictures:
+            app.router.add_get(r"/api/panel/{picture:avatar}/{peer:-?[0-9]{1,20}}/{photo:[0-9]{1,20}}",
+                               protected, allow_head=False)
+            app.router.add_get(r"/api/panel/{picture:reaction-art}/{doc:[0-9]{1,20}}",
+                               protected, allow_head=False)
     app.router.add_get("/api/mode", mode, allow_head=False)
     for step in ("start", "password", "code", "pin"):
         app.router.add_post("/api/login/" + step, login)
