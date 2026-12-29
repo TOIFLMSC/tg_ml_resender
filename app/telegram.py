@@ -1108,10 +1108,21 @@ class Publisher:
             self.s.put("callback_error", type(exc).__name__)
 
     def acknowledge(self, oid, payload):
+        # SQLite json_set appends keys. Compare the contents, then CAS the exact
+        # stored row so an intervening decision can never be acknowledged by mistake.
         with self.s.db:
-            self.s.db.execute("""UPDATE offers SET payload=json_remove(json_set(payload,'$.ui_ack',json(?)),'$.needs_caption','$.refresh_icons')
-                WHERE id=? AND state='pending' AND json(payload)=json(?)""",
-                (dump(card_actions.stamp(payload)), oid, dump(payload)))
+            row = self.s.db.execute(
+                "SELECT payload FROM offers WHERE id=? AND state='pending'", (oid,)
+            ).fetchone()
+            if not row or json.loads(row[0]) != payload:
+                return
+            ack = {**payload, "ui_ack": card_actions.stamp(payload)}
+            ack.pop("needs_caption", None)
+            ack.pop("refresh_icons", None)
+            self.s.db.execute(
+                "UPDATE offers SET payload=? WHERE id=? AND state='pending' AND payload=?",
+                (dump(ack), oid, row[0]),
+            )
 
     async def repair_pending(self):
         if (self.s.get("mode", "closed") == "closed" or self.route != self.s.route

@@ -219,3 +219,27 @@ async def test_repair_during_overlap_editor(tmp_path):
     assert legend.recover_keyboard(pub.s)
     pub.pace = type(pub.pace)()
     assert await pub.repair_pending()
+
+
+async def test_repair_accepts_sqlite_appended_refresh_flag(tmp_path, monkeypatch):
+    pub, _, oid, _, _ = fixture(tmp_path, monkeypatch)
+    s = pub.s
+    await pub.repair_pending()
+    assert "refresh_icons" not in s.pending_offer(oid, 11)[2]
+    with s.db:
+        s.put("reaction_legend", {"route": s.route, "message": 81})
+    assert await legend.sync(pub)
+    pub.pace = type(pub.pace)()
+    assert await pub.repair_pending()
+    assert "refresh_icons" not in s.pending_offer(oid, 11)[2]
+    pub.pace = type(pub.pace)()
+    assert not await pub.repair_pending()
+
+
+async def test_stale_ack_does_not_clear_new_selection(tmp_path, monkeypatch):
+    pub, _, oid, _, _ = fixture(tmp_path, monkeypatch)
+    old = pub.s.pending_offer(oid, 11)[2]
+    pub.s.compose(oid, 11, "clear", str(old["edit_rev"]))
+    before = snapshot(pub.s)
+    pub.acknowledge(oid, old)
+    assert snapshot(pub.s) == before
