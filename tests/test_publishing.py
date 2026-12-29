@@ -209,10 +209,10 @@ def test_reaction_contract_and_boundaries(tmp_path, monkeypatch):
     def run():
         asyncio.run(reactions.apply(s, reader, cfg, "react:example", j))
 
-    monkeypatch.setattr(reactions.time, "time", lambda: 1179)
+    monkeypatch.setattr(reactions.time, "time", lambda: 2199)
     run()
     client.assert_not_called()
-    monkeypatch.setattr(reactions.time, "time", lambda: 1180)
+    monkeypatch.setattr(reactions.time, "time", lambda: 2200)
     client.return_value = NS(
         views=[NS(views=4)], full_chat=NS(available_reactions=types.ChatReactionsAll())
     )

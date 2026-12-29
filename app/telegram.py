@@ -642,7 +642,7 @@ class Reader:
     def download_lock(self):
         return asyncio.Lock()
 
-    async def materialize(self, source, item, expected=None, part=None):
+    async def materialize(self, source, item, expected=None, part=None, *, verified_at=None):
         async with self.download_lock:
             flow = self.s.flow
             size = item["bytes"]
@@ -652,7 +652,7 @@ class Reader:
                 raise BufferError("Buffer full")
             if source not in self.allowed:
                 raise FetchError("Канал недоступен в текущей сессии")
-            if part is None:
+            if part is None or (verified_at is not None and time.monotonic() - verified_at >= 30):
                 part = await self.client.get_messages(int(source), ids=item["origin"])
             check_origin(part, item["origin"])
             if fingerprint(part) != item["fingerprint"]:
@@ -784,11 +784,10 @@ class Reader:
         if getattr(channel, "noforwards", False) or getattr(channel, "left", False):
             return False
         part = await self.client.get_messages(source, ids=first["origin"])
-        return bool(
-            part
-            and all(m and not getattr(m, "noforwards", False) for m in part)
-            and fingerprint(part) == first["fingerprint"]
-        )
+        if (not part or not all(m and not getattr(m, "noforwards", False) for m in part)
+                or fingerprint(part) != first["fingerprint"]):
+            return False
+        return part
 
     async def run(self):
         try:
@@ -1398,7 +1397,8 @@ class Publisher:
         payload = json.loads(row["payload"])
         if payload.get("route") != self.route or not cfg.get("delivery_enabled"):
             raise ValueError("Route changed")
-        if not self.reader or not await self.reader.verify(post):
+        verified = await self.reader.verify(post) if self.reader else None
+        if not verified:
             if not payload.get("origin"):
                 self.s.invalidate(row["post"])
             else:
@@ -1464,7 +1464,7 @@ class Publisher:
                 raise ValueError("Telegram file limit")
             if item.get("transfer") and not (self.s.media / item["key"]).is_file():
                 restored.add(item["key"])
-                await self.reader.restore_item(post, item)
+                await self.reader.restore_item(post, item, verified)
         missing = [i for i in items if i["kind"] == "photo" and i["key"] not in self.s.photos.known]
         if missing:
             for key, sig in await asyncio.to_thread(dedup.index_files, self.s, missing):

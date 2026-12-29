@@ -136,7 +136,8 @@ async def test_restored_files_and_single_publish(tmp_path, fail):
     with s.db:
         s.db.execute("UPDATE posts SET items=?", (json.dumps(items),))
 
-    async def restore(post, item):
+    async def restore(post, item, verified):
+        assert verified is True
         assert item == items[1]
         path.write_bytes(b"ok")
 

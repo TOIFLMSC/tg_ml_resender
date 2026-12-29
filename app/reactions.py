@@ -13,6 +13,9 @@ from telethon.errors import FloodWaitError, RPCError
 from . import publishing as pub
 from .store import Conflict
 
+VIEW_INTERVAL = 20 * 60
+REACTION_TTL = 24 * 60 * 60
+
 
 def token(value):
     return "rx" + pub.fingerprint(value)[:16]
@@ -100,8 +103,7 @@ async def catalogue(client, target, values):
     return result
 
 
-async def max_choices(client):
-    me = await client.get_me()
+async def max_choices(client, me):
     if not me.premium:
         return 1
     config = await client(functions.help.GetAppConfigRequest(hash=0))
@@ -205,7 +207,7 @@ async def inventory(s, reader, cfg):
         await asyncio.sleep(1.1)
     vocab = sorted({v for row in samples for v in row["icons"]})
     icons = await catalogue(client, target, vocab) if vocab else []
-    cap = await max_choices(client)
+    cap = await max_choices(client, await client.get_me())
     if not active():
         return
     status.update(
@@ -323,15 +325,18 @@ def exchange(s, data):
 
 def enqueue(s, oid, payload, msg_id, cfg):
     choice = payload.get("choice", {})
-    if not pub.config(s)["reactions"] or not choice.get("icons"):
+    config = pub.config(s)
+    if not config["reactions"] or not choice.get("icons"):
         return
+    now = int(time.time())
     job = {
         "route": payload["route"],
         "msg": msg_id,
-        "time": int(time.time()),
+        "time": now,
         "icons": choice["icons"],
         "state": "waiting",
-        "next": 0,
+        "next": now + config["delay"] * 60,
+        "last_check": None,
     }
     s.put("react:" + oid, job)
 
@@ -339,7 +344,7 @@ def enqueue(s, oid, payload, msg_id, cfg):
 async def apply(s, reader, cfg, key, job):
     now = int(time.time())
     c = pub.config(s)
-    if now - job["time"] >= 86400:
+    if now - job["time"] >= REACTION_TTL:
         job["state"] = "expired"
         return
     if now - job["time"] < c["delay"] * 60:
@@ -373,11 +378,12 @@ async def apply(s, reader, cfg, key, job):
         )
     else:
         permitted = set(job["icons"]) <= {code(r) for r in getattr(permissions, "reactions", [])}
-    if (
-        not permitted
-        or (await client.get_me()).id != cfg["owner"]
-        or len(job["icons"]) > await max_choices(client)
-    ):
+    if not permitted:
+        job["state"] = "changed"
+        return
+    me = await client.get_me()
+    count = len(job["icons"])
+    if me.id != cfg["owner"] or (count > 1 and count > await max_choices(client, me)):
         job["state"] = "changed"
         return
     values = [
@@ -432,43 +438,77 @@ async def run(s, connection, cfg):
                         {**status, "state": "error", "error": type(exc).__name__},
                     )
             continue
-        c = pub.config(s)
-        if (
-            not cfg.get("delivery_enabled")
-            or s.get("mode", "closed") == "closed"
-            or c["pause"]
-            or not c["reactions"]
-        ):
-            continue
-        for key, raw in s.db.execute(
-            """SELECT key,value FROM settings WHERE key LIKE 'react:%'
-            AND json_extract(value,'$.state') IN ('waiting','checking')
-            AND json_extract(value,'$.next')<=? LIMIT 10""",
-            (int(time.time()),),
-        ).fetchall():
-            if c != pub.config(s) or not connection.ready or s.get("mode", "closed") == "closed":
-                break
-            job = json.loads(raw)
-            job["next"] = int(time.time()) + 60
-            try:
-                await apply(s, connection.reader, cfg, key, job)
-            except FloodWaitError as exc:
-                job.update(state="waiting", next=int(time.time()) + exc.seconds + 1)
-                with s.db:
-                    s.put(key, job)
-                await asyncio.sleep(exc.seconds + 1)
-                break
-            except (
-                RPCError,
-                OSError,
-                ValueError,
-                TypeError,
-                AttributeError,
-                IndexError,
-                KeyError,
-            ) as exc:
-                job["error"] = type(exc).__name__
-                if isinstance(exc, Conflict):
-                    job["state"] = "changed"
+        await poll_due(s, connection, cfg)
+
+
+async def poll_due(s, connection, cfg):
+    """Check only posts due for Telegram I/O. The outer loop checks SQLite locally."""
+    c = pub.config(s)
+    if (
+        not connection.ready
+        or s.get("reader_retry_at", 0) > time.time()
+        or not cfg.get("delivery_enabled")
+        or s.get("mode", "closed") == "closed"
+        or c["pause"]
+        or not c["reactions"]
+    ):
+        return
+    now = int(time.time())
+    for key, raw in s.db.execute(
+        """SELECT key,value FROM settings WHERE key LIKE 'react:%'
+        AND json_extract(value,'$.state') IN ('waiting','checking')
+        AND (json_extract(value,'$.next')<=? OR json_extract(value,'$.time')<=?
+             OR (json_type(value,'$.last_check')='null' AND json_extract(value,'$.time')<=?))
+        ORDER BY json_extract(value,'$.next') LIMIT 10""",
+        (now, now - REACTION_TTL, now - c["delay"] * 60),
+    ).fetchall():
+        if c != pub.config(s) or not connection.ready or s.get("mode", "closed") == "closed":
+            break
+        job = json.loads(raw)
+        now = int(time.time())
+        expires = job["time"] + REACTION_TTL
+        if now >= expires:
+            job["state"] = "expired"
             with s.db:
                 s.put(key, job)
+            continue
+        earliest = job["time"] + c["delay"] * 60
+        if "last_check" not in job:
+            # Legacy workers also advanced next during local-only preflight ticks.
+            previous = job["next"] - 60
+            job["last_check"] = previous if previous >= earliest else None
+        if job["last_check"] is not None:
+            earliest = max(earliest, job["last_check"] + VIEW_INTERVAL)
+        if now < earliest:
+            job["next"] = min(earliest, expires)
+            with s.db:
+                s.put(key, job)
+            continue
+        # Persist before I/O so restarting during a request cannot double-poll.
+        previous_state = job["state"]
+        job.update(last_check=now, next=min(now + VIEW_INTERVAL, expires))
+        with s.db:
+            s.put(key, job)
+        try:
+            await apply(s, connection.reader, cfg, key, job)
+        except FloodWaitError as exc:
+            # A retry of an uncertain send may check the result, never send again.
+            job.update(state=previous_state, next=max(job["next"], int(time.time()) + exc.seconds + 1))
+            with s.db:
+                s.put(key, job)
+            await asyncio.sleep(exc.seconds + 1)
+            break
+        except (
+            RPCError,
+            OSError,
+            ValueError,
+            TypeError,
+            AttributeError,
+            IndexError,
+            KeyError,
+        ) as exc:
+            job["error"] = type(exc).__name__
+            if isinstance(exc, Conflict):
+                job["state"] = "changed"
+        with s.db:
+            s.put(key, job)

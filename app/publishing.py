@@ -21,7 +21,7 @@ DEFAULT = {
     "adaptive": False,
     "reactions": False,
     "views": 5,
-    "delay": 3,
+    "delay": 20,
     "pause": False,
 }
 

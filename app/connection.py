@@ -5,6 +5,7 @@ import os
 import secrets
 import struct
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import segno
@@ -19,6 +20,14 @@ from telethon.sessions import StringSession
 
 from .store import Conflict
 from .telegram import Reader
+
+
+@dataclass(frozen=True)
+class VerifiedAlbum:
+    reader: Reader
+    source: str
+    messages: list
+    checked: float
 
 
 class TelegramConnection:
@@ -64,15 +73,21 @@ class TelegramConnection:
     async def album_thumbs(self, post, positions):
         return await self.reader.album_thumbs(post, positions) if self.ready else {}
 
-    async def restore_item(self, post, item):
-        if not self.ready:
-            raise OSError("Reader offline")
-        await self.reader.materialize(post["source"], item, item["key"])
+    async def restore_item(self, post, item, verified):
+        if not self.ready or self.reader is not verified.reader or post["source"] != verified.source:
+            raise OSError("Reader changed")
+        # Reuse only inside this send. Long uploads still refresh expired references.
+        await self.reader.materialize(post["source"], item, item["key"],
+                                      part=verified.messages, verified_at=verified.checked)
 
     async def verify(self, post):
         if not self.ready:
             raise OSError("Reader offline")
-        return await self.reader.verify(post)
+        reader = self.reader
+        messages = await reader.verify(post)
+        if self.reader is not reader or not self.ready:
+            raise OSError("Reader changed")
+        return VerifiedAlbum(reader, post["source"], messages, time.monotonic()) if messages else None
 
     async def close(self):
         for task in [self.listener, self.task]:
