@@ -132,7 +132,13 @@ async def sync(reader):
     # A single stale peer can break resolution of the whole dialog request.
     # Retry those sources individually so healthy peers keep making progress.
     separate = [src for src in todo if src in retry]
-    batch = separate[:1] or list(todo)[:BATCH]
+    fresh = [src for src in todo if src not in retry]
+    # A long download can outlast the retry interval. Alternate with new work
+    # and serve the oldest deadline first, even if every peer is due again.
+    reader.read_retried = bool(separate) and (
+        not fresh or not getattr(reader, "read_retried", False)
+    )
+    batch = [min(separate, key=lambda src: retry[src][0])] if reader.read_retried else fresh[:BATCH]
     written = []
     try:
         if batch:

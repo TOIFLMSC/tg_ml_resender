@@ -260,7 +260,10 @@ async def test_real_download_failure_with_old_key_is_not_ready(tmp_path):
     rd.client.assert_not_awaited()
 
 
-async def test_unresolvable_peer_cannot_block_other_channels(tmp_path):
+@pytest.mark.parametrize("interval", [10, 121])
+async def test_unresolvable_peer_cannot_block_other_channels(tmp_path, monkeypatch, interval):
+    tick = [0]
+    monkeypatch.setattr(read_receipts, "time", NS(monotonic=lambda: tick[0]))
     rd = setup(tmp_path, (SOURCE, OTHER))
     await collect(rd, [30])
     await collect(rd, [38], source=OTHER)
@@ -277,5 +280,6 @@ async def test_unresolvable_peer_cannot_block_other_channels(tmp_path):
     rd.client.side_effect = missing_peer
     for _ in range(3):
         await read_receipts.sync(rd)
+        tick[0] += interval
     assert rd.writes == [(OTHER, 38)]
     assert rd.s.flow.status()["reads"]["errors"] == {SOURCE: "ValueError"}
