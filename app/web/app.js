@@ -31,10 +31,10 @@ function sourceHint(){
  const mode=$('sourceStart').value
  $('startDay').hidden=mode!=='date'
  $('pickInfo').textContent={
-  unread:'При сохранении возьмём непрочитанные посты и все следующие. В Telegram ничего не отметим прочитанным.',
+  unread:'Начнём с непрочитанных постов и продолжим собирать новые.',
   date:'Начнём с 00:00 по Москве выбранного дня. Уже подключённые каналы продолжат с прежней позиции.',
   connected:'Возьмём только посты, опубликованные после сохранения выбора.'
- }[mode]
+ }[mode]+' При сборе Telegram отметит прочитанными все сообщения до последнего полностью скачанного поста включительно.'
 }
 function sourceBadge(i){
  if(training||!selected.has(i))return ''
@@ -1857,12 +1857,14 @@ function renderFlow(f){
  $('trainNow').disabled=!busy||!online||!done
  $('flowProgress').max=Math.max(1,n);$('flowProgress').value=done
  $('flowInfo').textContent=n?fmt(f.inventory)+' постов · '+fmt(n)+' вложений · '+bytes(count('bytes'))+' по данным Telegram. '+(f.snapshot?'История просмотрена.':'Инвентаризация может быть неполной.'):'Инвентаризация считает публикации и размер вложений без загрузки оригиналов.'
- const batch=f.batch
+ const batch=f.batch,reads=f.reads,errors=Object.keys(reads?.errors||{}).length
+ const readStatus=reads?.channels?line('Прочитано в Telegram',fmt(reads.covered)+' из '+fmt(reads.collected)+' постов',
+  'Каналы · '+fmt(reads.confirmed)+' из '+fmt(reads.channels)+(errors?' · Повторим для '+fmt(errors):'')):''
  updateHTML('steps',line('Готово',fmt(done)+' из '+fmt(n),f.active?'Вложение '+f.active.slot+' из '+f.active.total:'')+
  line('В очереди',fmt(waiting),'На VPS · '+fmt(stages('downloaded')))+
  line('Проверено на ПК',fmt(stages('verified','extracted','completed')),'Признаки готовы · '+fmt(stages('extracted','completed')))+
  line('Скорость последней загрузки',f.server_speed?bytes(f.server_speed)+'/с':'Пока нет',pc?.speed?'На ПК · '+bytes(pc.speed)+'/с':'')+
- line('Последний батч',batch?batch.posts+' постов · '+batch.files+' файлов':'Пока нет',batch?bytes(batch.size):''))
+ readStatus+line('Последний батч',batch?batch.posts+' постов · '+batch.files+' файлов':'Пока нет',batch?bytes(batch.size):''))
  const disk=(name,used,cap,free,reserve)=>'<div class="line"><b>'+name+'</b><span>'+bytes(used)+' из '+bytes(cap)+'<meter aria-label="'+name+'" max="'+cap+'" value="'+used+'" high="'+cap*.8+'" optimum="0"></meter></span><small>Свободно '+bytes(free)+' · резерв '+bytes(reserve)+'</small></div>'
  updateHTML('disks',disk('VPS',f.used,l.vps,f.free,l.server_reserve)+(pc&&online?disk('ПК',pc.used,l.pc,pc.free,l.pc_reserve):line('ПК','Нет свежих данных','Лимит '+bytes(l.pc))))
  $('problemsTitle').textContent='Проблемные вложения · '+stages('failed','retry','oversize')
@@ -1893,7 +1895,7 @@ function refreshFlow(){
 }
 setInterval(refreshFlow,5000)
 action('scan',()=>readFlow({op:'inventory'}))
-action('runFlow',async()=>{if(confirm('Скачивать медиа из выбранных каналов и обрабатывать на ПК через ML Hub?'))await readFlow({op:'running'})})
+action('runFlow',async()=>{if(confirm('Начать сбор и обработку через ML Hub? В источниках новых постов Telegram отметит прочитанными все сообщения до последнего скачанного поста включительно.'))await readFlow({op:'running'})})
 action('pauseFlow',()=>readFlow({op:'paused'}))
 action('retryAll',()=>readFlow({op:'retry',id:0}))
 action('trainNow',async()=>{await readFlow({op:'retrain'});$('status').textContent='Запрос передан в очередь ПК'})

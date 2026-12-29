@@ -1,4 +1,4 @@
-"""Telegram boundary: read-only account and separate owner-gated bot."""
+"""Telegram boundary: verified owner session and separate owner-gated bot."""
 
 import asyncio
 import base64
@@ -29,7 +29,7 @@ from aiogram.types import (
 from telethon import TelegramClient, functions, utils
 from telethon.errors import AuthKeyError, FloodWaitError, RPCError, UnauthorizedError
 
-from app import card_actions, dedup, legend, publishing, reactions
+from app import card_actions, dedup, legend, publishing, reactions, read_receipts
 from app.album import (
     display,
     keyboard,
@@ -369,6 +369,7 @@ class Reader:
         with self.s.db:
             self.s.put("catalog", data)
             self.s.put("catalog_time", int(time.time()))
+        self.checked_owner = me.id
         self.ready = True
 
     async def unread_starts(self, sources):
@@ -883,6 +884,7 @@ class Reader:
                         await self.collect_sources()
                         if self.s.flow.mode == "running":
                             await self.drain()
+                            await read_receipts.sync(self)
                     if self.catalog_task is None and not self.flood_delay():
                         with self.s.db:
                             self.s.put("reader", "online")

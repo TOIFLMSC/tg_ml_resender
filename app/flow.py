@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS parts(
  tries INTEGER DEFAULT 0,issue TEXT,at INTEGER,retry INTEGER DEFAULT 0,UNIQUE(post,slot));
 CREATE INDEX IF NOT EXISTS pending_parts ON parts(stage,retry,history,id);
 CREATE INDEX IF NOT EXISTS shared_parts ON parts(key,hold);
+CREATE INDEX IF NOT EXISTS collected_posts ON parts(source,version,history,post);
 CREATE TABLE IF NOT EXISTS previews(key TEXT PRIMARY KEY,expires INTEGER);
 CREATE TABLE IF NOT EXISTS review_clips(key TEXT PRIMARY KEY,digest TEXT,size INTEGER,
  seconds REAL,source_seconds REAL,created INTEGER);
@@ -603,6 +604,7 @@ class Flow:
         ]
         return {
             "mode": self.mode,
+            "reads": self.s.get("read_report", {}),
             "limits": self.limits,
             "maxima": MAXIMA,
             "worker": self.s.get("worker", 0),

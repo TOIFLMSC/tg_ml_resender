@@ -296,6 +296,7 @@ class Store:
                 }
                 self.put("cursor:" + source, cursor)
             self.put("sources", new)
+            self.put("read_report", {})
             self.put("rev", expected + 1)
             for i in old.keys() - new.keys():
                 self.db.execute("UPDATE posts SET invalid=1 WHERE source=? AND history=0", (i,))
