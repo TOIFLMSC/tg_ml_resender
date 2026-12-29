@@ -4,6 +4,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import math
 import shutil
 import time
 from bisect import bisect_right
@@ -22,6 +23,7 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     InputMediaPhoto,
     InputMediaVideo,
+    ReplyParameters,
 )
 from telethon import TelegramClient, functions, utils
 from telethon.errors import AuthKeyError, FloodWaitError, RPCError, UnauthorizedError
@@ -932,7 +934,7 @@ class Publisher:
             await self.update_card(oid, card, q.message)
 
     def cooldown(self):
-        return max(0, self.pace.retry_until - time.monotonic())
+        return max(0, self.pace.retry_until - self.pace.clock())
 
     def defer_render(self, oid, control, payload, render):
         """Only collapse redraws. Every tap already passed compose() and was saved."""
@@ -1050,7 +1052,9 @@ class Publisher:
             async with lock:
                 try:
                     post, original, payload = self.s.pending_offer(oid, control)
-                    if not await self.pace.acquire(Outbound.REPAIR):
+                    # A missed tap is interactive, even when replayed after a restart.
+                    if (self.pace.waiting[Outbound.PUBLICATION] or self.pace.delay(Outbound.CARD)
+                            or not await self.pace.acquire(Outbound.CARD)):
                         return False
                     mark = card_actions.controls(oid, post, original, payload,
                                                  reactions.catalog_ids(self.s),
@@ -1068,16 +1072,17 @@ class Publisher:
                     continue
                 except (TelegramAPIError, OSError, ValueError) as exc:
                     self.record_error(exc)
-                    self.pending_retry[oid] = time.monotonic() + (self.cooldown() or 30)
+                    if not isinstance(exc, TelegramRetryAfter):
+                        self.pending_retry[oid] = time.monotonic() + 30
                 return True
         return False
 
     async def maintenance(self):
         while True:
-            if (not self.pace.delay(Outbound.REPAIR) and not await self.repair_pending()
-                    and not await self.repair_cleared()):
+            if (not self.pace.delay(Outbound.CARD) and not await self.repair_pending()
+                    and not self.pace.delay(Outbound.REPAIR) and not await self.repair_cleared()):
                 await self.sync_queue_card()
-            await asyncio.sleep(1)
+            await asyncio.sleep(.5)
 
     def card_lock(self, control):
         return self.locks.setdefault(control, asyncio.Lock())
@@ -1103,6 +1108,7 @@ class Publisher:
             committed()
             await q.answer("Недоступно")
             return
+        self.pace.interaction()
         action, _, ref = (q.data or "").partition(":")
         oid, sep, rev = ref.partition(":")
         try:
@@ -1160,6 +1166,7 @@ class Publisher:
             await q.answer(str(exc), show_alert=True)
             return
         self.redraws.pop(oid, None)
+        self.pending_retry.pop(oid, None)
         if not view:
             self.refill_requested.set()
         committed()  # Telegram rendering may still be in flight.
@@ -1188,8 +1195,17 @@ class Publisher:
                 self.acknowledge(oid, payload)
 
             if self.cooldown():
-                detail = "Кнопки обновятся после паузы Telegram."
-                await q.answer((notice or "Выбор сохранён.") + " " + detail)
+                delay = math.ceil(self.cooldown())
+                if notice:
+                    text = f"{notice} Пауза Telegram ещё {delay} с."
+                elif action in ("openrx", "palette", "donerx"):
+                    verb = "откроется" if payload.get("palette") else "закроется"
+                    text = f"Меню {verb} после паузы Telegram · {delay} с"
+                else:
+                    selected = " ".join(publishing.reaction_caption(v, icons)
+                                        for v in payload.get("choice", {}).get("icons", []))
+                    text = f"Выбор сохранён · {selected or 'Без реакции'} · пауза Telegram {delay} с"
+                await q.answer(text)
                 return
             if (accepted is not None and (action.startswith("rx") or action == "clear")
                     and not payload.get("needs_caption") and "draft" not in payload):
@@ -1269,7 +1285,98 @@ class Publisher:
                     self.s.put("poll_error", type(e).__name__)
                 await asyncio.sleep(e.retry_after + 1 if isinstance(e, TelegramRetryAfter) else 2)
 
+    def claim_controls(self):
+        """A definite 429 after complete album receipts may retry only its keyboard."""
+        s = self.s
+        if (self.route != s.route or not self.cfg.get("delivery_enabled")
+                or s.get("mode", "closed") == "closed" or publishing.config(s)["pause"]
+                or not self.pace.can_start_refill(1)):
+            return None
+        rows = s.db.execute("""SELECT o.* FROM offers o JOIN posts p ON p.id=o.post
+            WHERE o.state='uncertain' AND o.error='TelegramRetryAfter'
+            AND o.vote IS NULL AND o.control IS NULL AND p.invalid=0 AND p.history=0
+            ORDER BY o.rowid""").fetchall()
+        for row in rows:
+            payload = json.loads(row["payload"])
+            items = json.loads(row["items"])
+            log = json.loads(row["log"])
+            if not isinstance(log, dict) or not isinstance(log.get("sending0"), list):
+                continue
+            receipts = log["sending0"]
+            if (payload.get("route") != self.route or payload.get("epoch") != s.get("epoch", 0)
+                    or s.post(row["post"])["source"] not in s.get("sources", {})
+                    or set(log) != {"sending0"} or not 2 <= len(items) <= 10
+                    or len(receipts) != len(items) or not all(type(i) is int and i > 0 for i in receipts)
+                    or len(set(receipts)) != len(items)
+                    or "caption" not in payload or utf16_len(payload["caption"]) > 1024
+                    or not all(payload.get("file_ids", {}).get(i["key"]) for i in items)):
+                continue
+            with s.db:
+                changed = s.db.execute("""UPDATE offers SET state='sending',error=NULL
+                    WHERE id=? AND state='uncertain' AND error='TelegramRetryAfter'
+                    AND vote IS NULL AND control IS NULL""", (row["id"],))
+                if changed.rowcount:
+                    return {**row, "state": "sending", "reply_to": receipts[0]}
+        return None
+
+    async def resume_controls(self, row):
+        """Never pass a delivered album through upload, reindexing or reselection."""
+        s = self.s
+        payload = json.loads(row["payload"])
+        items = json.loads(row["items"])
+        post = s.post(row["post"])
+        if (row["state"] != "sending" or row["vote"] is not None or payload.get("route") != self.route
+                or post["source"] not in s.get("sources", {}) or not self.reader
+                or not await self.reader.verify(post)):
+            raise ValueError("Invalid control recovery")
+        await self.pace.acquire(Outbound.REFILL)
+        post = s.post(row["post"])
+        if (self.route != s.route or not self.cfg.get("delivery_enabled")
+                or s.get("mode", "closed") == "closed" or publishing.config(s)["pause"]
+                or payload["epoch"] != s.get("epoch", 0) or post["source"] not in s.get("sources", {})):
+            raise ValueError("Inactive")
+        mark = publication_buttons(keyboard(row["id"], True), row["id"], payload,
+                                   reactions.catalog_ids(s), publishing.config(s)["scheduled"])
+        heading = f"{payload['series']} · " if payload.get("series") else ""
+        message = await self.bot.send_message(
+            self.cfg["review"], f"{heading}Вложений · {len(items)}", reply_markup=mark,
+            reply_parameters=ReplyParameters(message_id=row["reply_to"], allow_sending_without_reply=False),
+        )
+        with s.db:
+            s.db.execute("""UPDATE offers SET state='pending',control=?,updated=?,error=NULL,
+                log=json_set(log,'$.sendingtext',json_array(?))
+                WHERE id=? AND state='sending' AND vote IS NULL AND control IS NULL""",
+                (message.message_id, int(time.time()), message.message_id, row["id"]))
+        s.flow.decision(row["post"])
+        for item in items:
+            if item.get("transfer"):
+                s.flow.drop(item["key"])
+
+    def claim_next(self):
+        due = min(publishing.due(self.s).values(), default=None)
+        if self.cooldown():
+            return None
+        if due is not None and due <= time.time():
+            return self.s.claim()
+        if (self.pace.delay(Outbound.REFILL) or self.redraws
+                or (due is not None and due - time.time() < 5)):
+            return None
+        recovery = self.claim_controls()
+        if recovery:
+            return recovery
+        # Budget a whole group, including its control message, before claiming it.
+        queued = self.s.db.execute("""SELECT json_array_length(o.items)
+            FROM offers o JOIN posts p ON p.id=o.post
+            WHERE o.state='queued' AND p.invalid=0 AND p.history=0
+            ORDER BY p.stamp,p.id,o.rowid LIMIT 1""").fetchone()
+        if queued and self.pace.can_start_refill(queued[0] + 1):
+            return self.s.claim()
+        return None
+
     async def send(self, row):
+        if "reply_to" in row:
+            await self.resume_controls(row)
+            return
         restored = set()
         try:
             await self._send(row, restored)
@@ -1380,12 +1487,12 @@ class Publisher:
             ):
                 raise ValueError("Paused")
 
-        async def permit():
-            await self.pace.acquire(Outbound.PUBLICATION if final else Outbound.REFILL)
+        async def permit(weight=1):
+            await self.pace.acquire(Outbound.PUBLICATION if final else Outbound.REFILL, weight=weight)
             check_active()
 
         for i, group in enumerate(parts):
-            await permit()
+            await permit(len(group))
 
             def media(x):
                 if x["key"] in ids:
@@ -1522,15 +1629,7 @@ class Publisher:
                     await asyncio.sleep(1)
                     continue
                 self.send_requested.clear()
-                # Do not claim a refill early when a scheduled slot is about to open.
-                due = min(publishing.due(self.s).values(), default=None)
-                if self.cooldown() or ((due is None or due > time.time()) and (
-                    self.pace.delay(Outbound.REFILL) or self.redraws
-                    or (due is not None and due - time.time() < 5)
-                )):
-                    await asyncio.sleep(.25)
-                    continue
-                row = self.s.claim()
+                row = self.claim_next()
                 if not row:
                     try:
                         await asyncio.wait_for(self.send_requested.wait(), 1)

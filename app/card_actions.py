@@ -21,6 +21,8 @@ def react(s, payload, action, rev):
     """True if handled. Never replay a toggle from a previous keyboard."""
     current = payload.get("edit_rev", 0)
     if action in ("openrx", "donerx", "palette"):
+        # A new request can come from a client still displaying an older keyboard.
+        payload.pop("ui_ack", None)
         # Older clients have a single toggle. An outdated one may only reopen.
         payload["palette"] = action == "openrx" or (
             action == "palette" and (rev != str(current) or not payload.get("palette"))

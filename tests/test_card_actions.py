@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app import card_actions, publishing, reactions
+from app.outbound import Outbound
 from app.store import dump
 
 from .test_composition import find, offer, press
@@ -88,8 +89,9 @@ async def test_failed_answer_and_repair_after_lost_edit(tmp_path):
     q.message.edit_reply_markup.side_effect = OSError()
     with pytest.raises(OSError):
         await pub.callback(q)
+    assert await pub.pace.acquire(Outbound.CARD)  # Another click uses the last credit.
     assert not await pub.repair_pending()
-    pub.pace.at -= 5  # Background repairs wait for the burst to refill.
+    pub.pace.at -= 1  # One credit is enough for a pending interactive edit.
     assert await pub.repair_pending()
     assert not await pub.repair_pending()
     msg = pub.bot.edit_message_reply_markup.await_args.kwargs
