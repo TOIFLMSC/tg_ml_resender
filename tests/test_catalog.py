@@ -1,10 +1,12 @@
 import asyncio
 from datetime import UTC, datetime
 from types import SimpleNamespace as NS
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
+import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from telethon.errors import FloodWaitError
+from telethon.errors import FloodWaitError, UnauthorizedError
+from telethon.tl.types import ChannelForbidden, InputPeerEmpty, InputPeerSelf
 
 from app.server import make_app
 from app.store import Store
@@ -13,6 +15,201 @@ from app.telegram import Reader, channels
 from .test_flow import CFG, items
 
 AUTH = {"Authorization": "Bearer " + CFG["ui_key"]}
+
+
+def test_catalog_skips_forbidden_broadcasts_only(caplog):
+    dialogs = [
+        NS(id=-1, name="hidden", entity=ChannelForbidden(1, 1, "hidden", broadcast=True)),
+        NS(id=-2, name="group", entity=ChannelForbidden(2, 2, "group", megagroup=True)),
+        NS(id=-3, name="private", entity=NS(broadcast=True, username=None)),
+        NS(id=-4, name="protected", entity=NS(broadcast=True, noforwards=True)),
+    ]
+    rows = channels(dialogs, [], set())["channels"]
+    assert [(row["id"], row["user"]) for row in rows] == [("-3", "")]
+    assert caplog.messages == ["Telegram catalog skipped ChannelForbidden broadcasts: 1"]
+
+
+def test_folder_skips_non_channel_placeholders(caplog):
+    dialogs = [
+        NS(id=i, name="private", entity=NS(broadcast=True, username=None)) for i in (-1, -2, -3)
+    ]
+    folders = [
+        NS(id=1, title="folder", include_peers=[InputPeerEmpty(), -1],
+           pinned_peers=[InputPeerSelf(), -2]),
+        NS(id=2, title="other", include_peers=[], pinned_peers=[], broadcasts=True,
+           exclude_peers=[InputPeerEmpty(), InputPeerSelf(), -2]),
+    ]
+    rows = channels(dialogs, folders, set())["channels"]
+    assert [row["folders"] for row in rows] == [["1", "2"], ["1"], ["2"]]
+    assert caplog.messages == ["Telegram catalog skipped InputPeerEmpty/InputPeerSelf links: 4"]
+
+
+@pytest.fixture
+def reader(tmp_path):
+    rd = Reader.__new__(Reader)
+    rd.s = Store(tmp_path)
+    rd.cfg = CFG
+    rd.ready = False
+    rd.client = AsyncMock()
+    rd.client.is_connected = Mock(return_value=True)
+    rd.client.get_me.return_value = NS(id=CFG["owner"])
+    rd.client.iter_dialogs = Mock(side_effect=lambda folder: NS(
+        __anext__=AsyncMock(side_effect=StopAsyncIteration)
+    ))
+    rd.client.return_value = NS(filters=[])
+    yield rd
+    rd.s.db.close()
+
+
+async def test_reader_recovers_catalog_after_unexpected_error(reader, monkeypatch, caplog):
+    reader.ready = True
+    attempts = 0
+    waits = []
+
+    def build_catalog(*args):
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 5:
+            raise AttributeError("private data")
+        return channels(*args)
+
+    async def sleep(delay):
+        waits.append(delay)
+        if reader.ready:
+            assert reader.s.get("reader") == "online"
+            raise asyncio.CancelledError
+        assert reader.s.get("reader") == "AttributeError"
+        assert not reader.s.get("catalog_time")
+        reader.request_catalog()
+        assert reader.catalog_task is None
+
+    monkeypatch.setattr("app.telegram.channels", build_catalog)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await reader.run()
+    assert waits == [10, 20, 40, 60, 60, 10]
+    assert reader.client.get_me.await_count == 6
+    assert reader.s.get("catalog_time") and not reader.ready
+    assert "private data" not in caplog.text
+    assert all("catalog" in msg and "AttributeError" in msg and "build_catalog" in msg
+               for msg in caplog.messages)
+    assert len(caplog.messages) == 5
+    reader.client.disconnect.assert_awaited_once()
+
+
+@pytest.mark.parametrize("expired", [True, False])
+async def test_reader_expired_session(reader, expired):
+    if expired:
+        reader.client.get_me.side_effect = UnauthorizedError(request=None, message="expired")
+    else:
+        reader.client.get_me.return_value = NS(id=CFG["owner"] + 1)
+    await reader.run()
+    assert not reader.ready and reader.s.get("reader") == "expired"
+    assert reader.s.get("catalog") == {"folders": [], "channels": []}
+    reader.client.get_me.assert_awaited_once()
+    reader.client.disconnect.assert_awaited_once()
+
+
+@pytest.mark.parametrize("mismatch", [False, True])
+async def test_collection_error_during_manual_refresh(reader, monkeypatch, mismatch):
+    with reader.s.db:
+        reader.s.put("collection", "inventory")
+    owner = NS(id=CFG["owner"])
+    started = asyncio.Event()
+
+    async def manual_verification():
+        started.set()
+        if mismatch:
+            return NS(id=CFG["owner"] + 1)
+        await asyncio.Future()
+
+    reader.client.get_me.side_effect = [owner, owner]
+
+    async def collect():
+        reader.client.get_me.side_effect = manual_verification
+        reader.request_catalog()
+        await started.wait()
+        raise RuntimeError("private data")
+
+    async def sleep(delay):
+        assert not mismatch and delay == 10
+        assert not reader.ready and reader.catalog_task is None
+        reader.client.get_me.side_effect = None
+        reader.collect_sources = AsyncMock(side_effect=asyncio.CancelledError)
+
+    reader.collect_sources = collect
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    if mismatch:
+        await reader.run()
+        assert reader.s.get("reader") == "expired"
+        assert reader.client.get_me.await_count == 2
+    else:
+        with pytest.raises(asyncio.CancelledError):
+            await reader.run()
+        assert reader.client.get_me.await_count == 3
+        assert reader.s.get("catalog_time")
+    assert not reader.ready and reader.catalog_task is None
+    reader.client.disconnect.assert_awaited_once()
+
+
+async def test_collection_error_preserves_manual_refresh_flood_wait(reader, monkeypatch):
+    with reader.s.db:
+        reader.s.put("collection", "inventory")
+    now = 10_000
+    deadline = now + 61
+    waiting = asyncio.Event()
+    checks = []
+
+    async def get_me():
+        checks.append(now)
+        if len(checks) == 2:
+            raise FloodWaitError(request=None, capture=60)
+        return NS(id=CFG["owner"])
+
+    async def collect():
+        if waiting.is_set():
+            raise asyncio.CancelledError
+        reader.request_catalog()
+        await waiting.wait()
+        raise RuntimeError("collection failed")
+
+    async def sleep(delay):
+        nonlocal now
+        if asyncio.current_task() is reader.catalog_task:
+            assert delay == 61
+            waiting.set()
+            await asyncio.Future()
+        assert reader.catalog_task is None and not reader.ready
+        assert reader.s.get("reader_retry_at") == deadline
+        assert checks == [10_000, 10_000]
+        assert delay == (10 if now == 10_000 else 51)
+        now += delay
+
+    reader.client.get_me.side_effect = get_me
+    reader.collect_sources = collect
+    monkeypatch.setattr("app.telegram.time", NS(time=lambda: now))
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await reader.run()
+    assert checks == [10_000, 10_000, deadline]
+    assert reader.s.get("catalog_time") == deadline
+
+
+async def test_reader_cancellation_during_catalog(reader):
+    started = asyncio.Event()
+
+    async def get_me():
+        started.set()
+        await asyncio.Future()
+
+    reader.client.get_me.side_effect = get_me
+    task = asyncio.create_task(reader.run())
+    await asyncio.wait_for(started.wait(), 1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not reader.ready and reader.catalog_task is None
+    reader.client.disconnect.assert_awaited_once()
 
 
 async def test_training_dates(tmp_path):
