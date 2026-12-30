@@ -20,3 +20,9 @@ Give the reviewer a fresh context, exact diff, expected behavior and checks. Ask
 
 Python 3.12. Install requirements-dev.txt in a private venv. From the repository root run python -m pytest, python -m compileall app tests, ruff check app tests, and node tests/browser.cjs with Playwright and Chrome. The browser fixture must use an isolated store and no real channels.
 Keep sessions, credentials, account bindings, ML weights and media outside Git. Never let browser votes authorize publication. All ML entry points require local ML Hub admission before processing. Deployment contract in deploy/pull-cd/README.md.
+
+## Выпуск готовых правок
+
+По постоянному поручению владельца для задач этого проекта отправляй готовые изменения в отдельную ветку `TOIFLMSC/tg_ml_resender`, открывай PR в `main`, проводи независимое ревью и проектные проверки. Исправляй замечания и проверяй актуальную версию. После успешных проверок, ревью без блокирующих замечаний и зелёного CI для текущего SHA сразу сливай PR в `main` без дополнительного подтверждения. Проверь push CI, штатный выпуск через pull-CD и работу затронутых сценариев на VPS.
+
+Соблюдай явно заданные владельцем ограничения конкретной задачи. Включай только относящиеся к ней изменения. Разрешение на выпуск кода не заменяет одобрение публикаций в Telegram.

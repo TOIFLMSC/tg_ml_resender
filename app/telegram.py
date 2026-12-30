@@ -4,9 +4,11 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
 import math
 import shutil
 import time
+import traceback
 from bisect import bisect_right
 from collections import deque
 from datetime import UTC, datetime
@@ -28,6 +30,7 @@ from aiogram.types import (
 )
 from telethon import TelegramClient, functions, utils
 from telethon.errors import AuthKeyError, FloodWaitError, RPCError, UnauthorizedError
+from telethon.tl.types import ChannelForbidden, InputPeerEmpty, InputPeerSelf
 
 from app import card_actions, dedup, legend, publishing, reactions, read_receipts
 from app.album import (
@@ -44,6 +47,8 @@ from app.outbound import Outbound
 from app.services.text_cleaner import TextCleaner
 from app.store import Conflict, dump, history_start, upload_limit
 from app.utils.entities import domain_entities_to_aiogram, utf16_len
+
+logger = logging.getLogger(__name__)
 
 
 class AvatarCache:
@@ -108,12 +113,32 @@ class AvatarCache:
 
 def channels(dialogs, filters, blocked):
     folders = []
+    membership = []
     rows = []
+    skipped_links = 0
+    forbidden = 0
+
+    def peer_ids(peers):
+        nonlocal skipped_links
+        ids = set()
+        for peer in peers:
+            if isinstance(peer, (InputPeerEmpty, InputPeerSelf)):
+                skipped_links += 1
+                continue
+            ids.add(utils.get_peer_id(peer))
+        return ids
+
     for f in filters:
         if not hasattr(f, "include_peers"):
             continue
         folders.append({"id": str(f.id), "title": getattr(f.title, "text", str(f.title))})
+        include = peer_ids(f.include_peers + f.pinned_peers)
+        ignore = peer_ids(getattr(f, "exclude_peers", []))
+        membership.append((f, include, ignore))
     for d in dialogs:
+        if isinstance(d.entity, ChannelForbidden) and d.entity.broadcast:
+            forbidden += 1
+            continue
         if (
             not getattr(d.entity, "broadcast", False)
             or d.id in blocked
@@ -121,11 +146,7 @@ def channels(dialogs, filters, blocked):
         ):
             continue
         ids = []
-        for f in filters:
-            if not hasattr(f, "include_peers"):
-                continue
-            include = {utils.get_peer_id(i) for i in f.include_peers + f.pinned_peers}
-            ignore = {utils.get_peer_id(i) for i in getattr(f, "exclude_peers", [])}
+        for f, include, ignore in membership:
             implicit = getattr(f, "broadcasts", False) and not (
                 getattr(f, "exclude_read", False)
                 and not d.unread_count
@@ -153,6 +174,10 @@ def channels(dialogs, filters, blocked):
                 "archived": bool(getattr(d, "archived", False)),
             }
         )
+    if forbidden:
+        logger.warning("Telegram catalog skipped ChannelForbidden broadcasts: %d", forbidden)
+    if skipped_links:
+        logger.warning("Telegram catalog skipped InputPeerEmpty/InputPeerSelf links: %d", skipped_links)
     return {"folders": folders, "channels": rows}
 
 
@@ -261,6 +286,7 @@ class AccountMismatch(ValueError):
 
 class Reader:
     catalog_task = None
+    retrying = False
     poll_delays = (100, 200, 300, 600)
 
     def __init__(self, store, cfg):
@@ -301,6 +327,8 @@ class Reader:
     def request_catalog(self):
         # An owner can enter Sources during a large download. Share the same
         # background task with the reader and all other open tabs.
+        if self.retrying:
+            return
         if self.catalog_task is not None:
             if not self.catalog_task.done() or self.catalog_task.exception() is not None:
                 return
@@ -311,6 +339,20 @@ class Reader:
             with self.s.db:
                 self.s.put("reader", "loading")
             self.catalog_task = asyncio.create_task(self.refresh())
+
+    async def cancel_catalog(self):
+        task = self.catalog_task
+        if task is None:
+            return None
+        task.cancel()
+        result, = await asyncio.gather(task, return_exceptions=True)
+        self.catalog_task = None
+        return result
+
+    def expire(self):
+        with self.s.db:
+            self.s.put("reader", "expired")
+            self.s.put("catalog", {"folders": [], "channels": []})
 
     def note_flood(self, exc):
         seconds = max(1, exc.seconds) + 1
@@ -859,8 +901,10 @@ class Reader:
         return part
 
     async def run(self):
+        retry_delay = 10
         try:
             while True:
+                stage = "connect"
                 try:
                     if delay := self.flood_delay():
                         await asyncio.sleep(delay)
@@ -868,6 +912,7 @@ class Reader:
                     if not self.client.is_connected():
                         await self.client.connect()
                         self.ready = False
+                    stage = "catalog"
                     if self.catalog_task is None and self.catalog_due():
                         self.request_catalog()
                     if self.catalog_task is not None:
@@ -879,19 +924,23 @@ class Reader:
                                 self.catalog_task = None
                     if not self.ready or self.flood_delay():
                         continue
+                    stage = "cleanup"
                     self.s.flow.clean()
                     if self.s.flow.mode in ("inventory", "running"):
+                        stage = "collect"
                         await self.collect_sources()
                         if self.s.flow.mode == "running":
+                            stage = "download"
                             await self.drain()
+                            stage = "receipts"
                             await read_receipts.sync(self)
+                    stage = "online"
                     if self.catalog_task is None and not self.flood_delay():
                         with self.s.db:
                             self.s.put("reader", "online")
+                    retry_delay = 10
                 except (UnauthorizedError, AuthKeyError, AccountMismatch):
-                    with self.s.db:
-                        self.s.put("reader", "expired")
-                        self.s.put("catalog", {"folders": [], "channels": []})
+                    self.expire()
                     return
                 except FloodWaitError as exc:
                     await self.wait_flood(exc)
@@ -900,12 +949,35 @@ class Reader:
                     with self.s.db:
                         self.s.put("reader", type(e).__name__)
                     await asyncio.sleep(getattr(e, "seconds", 20))
+                except Exception as exc:  # noqa: BLE001 - supervise the long-lived reader
+                    self.ready = False
+                    error = type(exc).__name__
+                    origin = traceback.extract_tb(exc.__traceback__)[-1]
+                    logger.error(
+                        "Telegram reader stage=%s error=%s at=%s:%d retry=%ds",
+                        stage, error, origin.name, origin.lineno, retry_delay,
+                    )
+                    with self.s.db:
+                        self.s.put("reader", error)
+                        self.s.put("catalog_time", 0)
+                    self.retrying = True
+                    try:
+                        # A manual refresh may have started during collection or downloads.
+                        result = await self.cancel_catalog()
+                        if isinstance(result, (UnauthorizedError, AuthKeyError, AccountMismatch)):
+                            self.expire()
+                            return
+                        if isinstance(result, FloodWaitError):
+                            self.note_flood(result)
+                        await asyncio.sleep(retry_delay)
+                    finally:
+                        self.retrying = False
+                    retry_delay = min(retry_delay * 2, 60)
+                    continue
                 await asyncio.sleep(10)
         finally:
             self.ready = False
-            if self.catalog_task is not None:
-                self.catalog_task.cancel()
-                await asyncio.gather(self.catalog_task, return_exceptions=True)
+            await self.cancel_catalog()
             await self.client.disconnect()
 
 
