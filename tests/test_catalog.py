@@ -5,7 +5,9 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from telethon.errors import FloodWaitError, UnauthorizedError
+from telethon import functions, types, utils
+from telethon.client.dialogs import DialogMethods
+from telethon.errors import ChannelPrivateError, FloodWaitError, UnauthorizedError
 from telethon.tl.types import ChannelForbidden, InputPeerEmpty, InputPeerSelf
 
 from app.server import make_app
@@ -210,6 +212,88 @@ async def test_reader_cancellation_during_catalog(reader):
         await task
     assert not reader.ready and reader.catalog_task is None
     reader.client.disconnect.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "case", ["main", "archive", "end", "empty", "repeat", "unrelated", "pinned_only",
+             "pinned_empty", "wrong_peer", "wrong_folder", "missing_message", "no_message_after"]
+)
+async def test_forbidden_dialog_page_boundary(reader, monkeypatch, case):
+    folder = int(case == "archive")
+    date = datetime(2026, 1, 1, tzinfo=UTC)
+    calls = []
+
+    def page(ids, *, full=False):
+        dialogs, messages, chats = [], [], []
+        for i in ids:
+            peer = types.PeerChannel(i)
+            dialogs.append(types.Dialog(
+                peer, i * 2, 0, 0, 0, 0, 0, 0, types.PeerNotifySettings(),
+                folder_id=folder or None, pinned=i == 1 or (case.startswith("pinned") and i < 100),
+            ))
+            if (i, case) not in ((99, "missing_message"), (101, "no_message_after")):
+                messages.append(types.Message(i * 2, peer, date=date))
+            if i == 100 and case != "unrelated":
+                chats.append(ChannelForbidden(i, i, "hidden", broadcast=True))
+            else:
+                chats.append(types.Channel(
+                    i, "channel", types.ChatPhotoEmpty(), date, access_hash=i, broadcast=True,
+                ))
+        return types.messages.DialogsSlice(101, dialogs, messages, chats, []) if full else (
+            types.messages.Dialogs(dialogs, messages, chats, [])
+        )
+
+    async def request(req):
+        if isinstance(req, functions.messages.GetDialogFiltersRequest):
+            return NS(filters=[])
+        assert isinstance(req, functions.messages.GetDialogsRequest)
+        if req.folder_id != folder:
+            assert isinstance(req.offset_peer, InputPeerEmpty)
+            return page([])
+        offset = getattr(req.offset_peer, "channel_id", 0)
+        calls.append(offset)
+        if not offset:
+            if req.exclude_pinned:
+                assert case.startswith("pinned")
+                assert not req.offset_id and req.offset_date is None
+                return page([] if case == "pinned_empty" else [100, 101])
+            assert not req.exclude_pinned and req.limit == 100
+            return page(range(1, 101), full=True)
+        if offset == 100:
+            if case == "wrong_peer":
+                req.offset_peer = types.InputPeerChannel(98, 98)
+            if case == "wrong_folder":
+                req.folder_id = 1
+            raise ChannelPrivateError(req)
+        assert offset == (98 if case == "missing_message" else 99) and req.exclude_pinned
+        assert req.offset_id == offset * 2 and req.offset_date is None
+        if case == "empty":
+            return page([])
+        if case == "repeat":
+            return page(range(1, 101), full=True)
+        if case == "missing_message":
+            return page([99, 100, 101])
+        return page([100] if case == "end" else [100, 101])
+
+    reader.client._mb_entity_cache = Mock()
+    reader.client.iter_dialogs = lambda **kw: DialogMethods.iter_dialogs(reader.client, **kw)
+    reader.client.side_effect = request
+    sleep = AsyncMock()
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    if case in ("empty", "repeat", "unrelated", "pinned_empty", "wrong_peer", "wrong_folder"):
+        with pytest.raises(ChannelPrivateError):
+            await reader.refresh()
+        assert not reader.ready and not reader.s.get("catalog_time")
+        assert calls == {"empty": [0, 100, 99], "repeat": [0, 100, 99, 100],
+                         "pinned_empty": [0, 100, 0]}.get(case, [0, 100])
+        return
+    await reader.refresh()
+    sleep.assert_any_await(1.5)
+    assert calls == [0, 100, {"missing_message": 98, "pinned_only": 0}.get(case, 99)]
+    expected = list(range(1, 100)) + ([] if case == "end" else [101])
+    rows = reader.s.get("catalog")["channels"]
+    assert [r["id"] for r in rows] == [str(utils.get_peer_id(types.PeerChannel(i))) for i in expected]
+    assert reader.ready and reader.s.get("catalog_time")
 
 
 async def test_training_dates(tmp_path):

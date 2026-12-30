@@ -29,8 +29,14 @@ from aiogram.types import (
     ReplyParameters,
 )
 from telethon import TelegramClient, functions, utils
-from telethon.errors import AuthKeyError, FloodWaitError, RPCError, UnauthorizedError
-from telethon.tl.types import ChannelForbidden, InputPeerEmpty, InputPeerSelf
+from telethon.errors import (
+    AuthKeyError,
+    ChannelPrivateError,
+    FloodWaitError,
+    RPCError,
+    UnauthorizedError,
+)
+from telethon.tl.types import ChannelForbidden, ChatForbidden, InputPeerEmpty, InputPeerSelf
 
 from app import card_actions, dedup, legend, publishing, reactions, read_receipts
 from app.album import (
@@ -388,26 +394,75 @@ class Reader:
         with self.s.db:
             self.s.put("verified_at", int(time.time()))
             self.s.put("reader", "loading")
-        dialogs = []
+        dialogs = {}
         for folder in (0, 1):
             # Keep Telethon's live offset across rate limits, including the archive.
             pages = self.client.iter_dialogs(folder=folder)
             pages.wait_time = 1.5
+            last = anchor = retry_error = None
+            only_pinned = True
+            tried = set()
             while True:
                 try:
-                    dialogs.append(await self.catalog_call(pages.__anext__))
+                    dialog = await self.catalog_call(pages.__anext__)
                 except StopAsyncIteration:
+                    if last is None and retry_error is not None:
+                        # Telethon can silently filter an entire page by offset_date.
+                        raise retry_error
                     break
+                except ChannelPrivateError as exc:
+                    # A full page can end on a forbidden channel. Resume behind the
+                    # preceding accessible dialog, keeping the peer and message together.
+                    req = exc.request
+                    if (
+                        last is None
+                        or not isinstance(last.entity, ChannelForbidden)
+                        or not isinstance(req, functions.messages.GetDialogsRequest)
+                        or req.folder_id != folder
+                        or req.offset_peer != last.input_entity
+                    ):
+                        raise
+                    if anchor is None:
+                        # The first page contained only pins before the forbidden peer.
+                        if not only_pinned or retry_error is not None:
+                            raise
+                        pages = self.client.iter_dialogs(folder=folder, ignore_pinned=True)
+                    else:
+                        if anchor.id in tried:
+                            raise
+                        tried.add(anchor.id)
+                        # Telethon filters out dialogs without messages on every page
+                        # when an initial offset_date is supplied.
+                        pages = self.client.iter_dialogs(
+                            folder=folder,
+                            ignore_pinned=True,
+                            offset_peer=anchor.input_entity,
+                            offset_id=anchor.message.id,
+                        )
+                    pages.wait_time = 1.5
+                    retry_error = exc
+                    last = anchor = None
+                    # A fresh iterator does not wait before its first request.
+                    await asyncio.sleep(pages.wait_time)
+                    continue
+                only_pinned = only_pinned and (last is None or getattr(last, "pinned", False))
+                last = dialog
+                dialogs[last.id] = last
+                if (
+                    getattr(last, "message", None)
+                    and last.date
+                    and not last.pinned
+                    and not isinstance(last.entity, (ChannelForbidden, ChatForbidden))
+                ):
+                    anchor = last
         filters = (
             await self.catalog_call(
                 lambda: self.client(functions.messages.GetDialogFiltersRequest())
             )
         ).filters
-        data = channels(
-            list({d.id: d for d in dialogs}.values()), filters, {self.cfg.get("review")}
-        )
+        data = channels(list(dialogs.values()), filters, {self.cfg.get("review")})
         self.allowed = {r["id"] for r in data["channels"]}
-        self.avatars.update(dialogs, self.allowed)
+        self.avatars.update(dialogs.values(), self.allowed)
         with self.s.db:
             self.s.put("catalog", data)
             self.s.put("catalog_time", int(time.time()))
