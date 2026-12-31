@@ -1607,7 +1607,7 @@ async function refreshPalette(signal){
   if(!signal.aborted)$('paletteStatus').textContent='Показан сохранённый список'
  }
 }
-let feedbackChanged=false
+let feedbackChanged=false,feedbackRequest=0
 function editIcons(block,row){
  const p=state.publication
  if(!row.choice||!p)return
@@ -1819,14 +1819,16 @@ function feedbackMatrix(matrix,label){
   '</tbody></table><ul class="mobileChanges">'+list+'</ul>'
 }
 async function refreshFeedback(){
+ const revision=++feedbackRequest
  const p=state.publication
  feedbackChanged=false
  try{
   const {publication}=await request('state')
-  if(state.publication!==p||feedbackChanged)return
+  if(revision!==feedbackRequest||state.publication!==p||feedbackChanged)return
   p.feedback=publication.feedback
   reactionFeedback(p)
  }catch{
+  if(revision!==feedbackRequest||state.publication!==p)return
   feedbackChanged=true
   if(location.hash==='#quality')notice('Не удалось обновить статистику реакций. Обновите состояние.')
  }
@@ -1934,7 +1936,7 @@ function publication(){
  inv.state==='running'?'Проверено постов · '+(inv.checked||0)+' из '+(inv.total||'…')+(inv.retry>Date.now()/1000?' · Пауза Telegram до '+new Date(inv.retry*1000).toLocaleTimeString('ru'):''):
  inv.state?'Сбор остановлен. Проверьте подключение Telegram.':'История ещё не собрана.'
  $('customReport').textContent=p.palette?.custom?
-  'Особые эмодзи · '+p.palette.custom+' / Совпадений с ручным выбором · '+
+  'Особые эмодзи · '+p.palette.custom+' / Совпадений с выбором · '+
   (p.palette.compared?p.palette.hits+' из '+p.palette.compared:'пока нет сравнений'):''
  $('reactionReport').innerHTML=Object.entries(p.report||{}).filter(([n])=>n!=='version').map(([n,r])=>reactionProfile(n,r)).join('')
 }

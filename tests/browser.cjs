@@ -974,9 +974,11 @@ await editors.nth(2).getByText('Заменить').click()
 assert.equal(await editors.nth(2).locator('.reactionLabel').count(),0)
 assert.equal(await editors.nth(2).locator('[aria-pressed]').count(),icons.length)
 await page.keyboard.press('Escape')
-const mockFeedback=async next=>page.route('**/api/state',async r=>{
+const mockFeedback=async (next,hold,received)=>page.route('**/api/state',async r=>{
+ received?.(r.request())
  const data=await (await r.fetch()).json()
  const feedback={'25':next,'50':next,'100':next,all:next}
+ if(hold)await hold
  await r.fulfill({json:{...data,publication:{...data.publication,feedback}}})
 },{times:1})
 await mockFeedback(windowStats)
@@ -988,21 +990,38 @@ await page.unroute('**/api/refresh-reactions')
 await page.route('**/api/preview',r=>r.fulfill({json:{rows:parts,tag:'demo'}}),{times:1})
 await click('#previewBtn')
 await page.waitForSelector('.entry .iconChoices')
-let releaseChoice
-const delayedChoice=new Promise(resolve=>{releaseChoice=resolve})
-await page.route('**/api/choose-reaction',async r=>{
- await delayedChoice
- await r.fulfill({json:{origin:'manual',rev:2,icons:[]}})
-},{times:1})
-const sent=page.waitForRequest('**/api/choose-reaction')
-await editors.nth(2).getByText('Без реакции').click()
-await sent
+const holdChoice=async index=>{
+ let release,received
+ const delayed=new Promise(resolve=>{release=resolve})
+ const sent=new Promise(resolve=>{received=resolve})
+ await page.route('**/api/choose-reaction',async r=>{
+  received()
+  await delayed
+  await r.fulfill({json:{origin:'manual',rev:3,icons:[]}})
+ },{times:1})
+ await editors.nth(index).getByText('Без реакции').click()
+ await sent
+ return release
+}
+const releaseChoice=await holdChoice(2)
+const releaseOther=await holdChoice(1)
 await nav('quality')
 assert.match(await text('#feedbackTotal'),/Решений · 13/)
-await mockFeedback({...windowStats,n:11,manual:7,top1_n:8,top1:75})
+let releaseOlder,receivedOlder
+const older=new Promise(resolve=>{releaseOlder=resolve})
+const requested=new Promise(resolve=>{receivedOlder=resolve})
+await mockFeedback({...windowStats,n:11,manual:7,top1_n:8,top1:75},older,receivedOlder)
 releaseChoice()
-await page.waitForFunction(()=>document.querySelector('#feedbackTotal').textContent.includes('Решений · 14'))
-assert.equal(await page.locator('#feedbackRates span').first().innerText(),'75% · решений 8')
+const earlier=await requested
+await mockFeedback({...windowStats,n:12,manual:8,top1_n:9,top1:77.8})
+releaseOther()
+await page.waitForFunction(()=>document.querySelector('#feedbackTotal').textContent.includes('Решений · 15'))
+releaseOlder()
+await earlier.response()
+await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))
+assert.match(await text('#feedbackTotal'),/Решений · 15/)
+assert.equal(await page.locator('#feedbackRates span').first().innerText(),'77.8% · решений 9')
+assert.equal(await page.evaluate(()=>feedbackChanged),false)
 await page.unroute('**/api/state')
 
 assert.deepEqual(errors,[])
