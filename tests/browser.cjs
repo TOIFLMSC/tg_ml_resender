@@ -695,6 +695,22 @@ await click('#viewer .expand:visible');await page.waitForSelector('#zoom:visible
 await vote(1);await page.keyboard.press('ArrowRight');await vote(-1)
 await frame(1);assert.equal(await page.locator('#grid [aria-pressed=true]').innerText(),'Да')
 await page.evaluate(()=>document.getElementById('model').replaceChildren())
+const cuts={'siglip-cuda-v1':47,'dino-cpu':41,'siglip-dino':46,top20:46,hybrid:47,video:70}
+const {video,...limits}=cuts
+const names=Object.keys(limits)
+const unsafePost='<img src=x onerror=alert(1)>'
+const counts={posts:50,shown:30,manual:0,liked_posts:19,found_posts:18,skips:0,views:51,
+ selected:20,hits:12,albums:8,exact_albums:4,photo:60,video:20,liked_photo:14,found_photo:13,
+ liked_video:6,found_video:6}
+const report={round:1,total:50,paired:50,limits,video,active:false,complete:true,
+ strategies:Object.fromEntries(names.map(key=>[key,{counts,misses:[{id:unsafePost,positions:[2,4]}],extras:['extra']} ])),
+ control:{},calibration:{[unsafePost]:{photo:{cut:0,seen:23,likes:10,selected:23,missed:0},
+  video:{cut:null,seen:4,likes:1,selected:null,missed:null}}}}
+const shadow={config:{shadow:true},latest:report,rounds:1,totals:Object.fromEntries(names.map(key=>[key,counts]))}
+await page.route('**/api/state',async r=>{
+ const data=await (await r.fetch()).json()
+ await r.fulfill({json:{...data,selection:shadow}})
+},{times:1})
 await page.route('**/api/state',r=>r.fulfill({status:503}),{times:1})
 await frame(3);await vote(1);await frame(4);await click('#fast');await vote(1)
 await page.waitForSelector('#prepError:visible')
@@ -708,6 +724,39 @@ assert.match(await text('#resultTitle'),/Итоги раунда 1/)
 assert.match(await text('#resultVotes'),/Понравилось · 3/)
 assert.match(await text('#resultVotes'),/Не понравилось · 1/)
 assert.equal(closeCalls,0)
+assert.match(await text('#shadowSummary'),/Раунд 1 .*50 из 50/)
+assert.equal(await page.locator('#shadowStrategies details').count(),5)
+assert.match(await text('#shadowStrategies'),/Сохранено · 19 из 20 · 95%.*Экономия · 20 · 40%/s)
+assert.match(await text('#shadowStrategies'),/Видно · 51 .*Предложено · 20 .*Совпало · 12/)
+assert.match(await text('#shadowStrategies'),/Состав альбомов · 4 из 8 · 50%/)
+assert.match(await text('#shadowStrategies'),/Фото · 13 из 14.*Видео и GIF · 6 из 6/s)
+assert.match(await text('#pilotRounds'),/1 из 10/)
+assert.doesNotMatch(await text('#pilotResults'),/Оба ориентира достигнуты/)
+await page.locator('#shadowStrategies summary').first().click()
+assert((await text('#shadowStrategies')).includes(unsafePost+' · позиции 2, 4'))
+assert.match(await text('#shadowStrategies'),/Лишний · extra/)
+await click('#shadowCalibration summary')
+assert.match(await text('#shadowCalibration'),/Оценок · 23 .*Лайков · 10.*Порог · 0.*Недостаточно данных/s)
+assert.equal(await page.locator('#shadowReport img').count(),0)
+const setShadow=selection=>page.evaluate(s=>{state.selection=s;metrics()},selection)
+await setShadow({...shadow,rounds:10})
+assert.match(await text('#pilotResults'),/Оба ориентира достигнуты/)
+assert.equal(await page.inputValue('#mode'),'closed')
+const control={...counts,posts:4,shown:2,liked_photo:1,found_photo:1,liked_video:0,found_video:0}
+await setShadow({...shadow,rounds:0,latest:{...report,active:true,complete:false,
+ control:Object.fromEntries(names.map(key=>[key,control]))}})
+await click('#shadowControl summary')
+assert.match(await text('#shadowControl'),/Открыто · 2 из 4/)
+assert.match(await text('#shadowSummary'),/Вне пилота/)
+assert.match(await text('#pilotRounds'),/0 из 10/)
+await setShadow({...shadow,rounds:0,latest:{...report,paired:0,complete:false}})
+assert.match(await text('#shadowStrategies'),/Нет постов/)
+assert(await page.locator('#shadowControl').isHidden())
+await setShadow({...shadow,latest:null})
+assert.match(await text('#shadowSummary'),/после закрытия раунда/)
+await setShadow(undefined)
+assert(await page.locator('#shadowReport').isHidden())
+await setShadow(shadow)
 await page.selectOption('#resultScope','all')
 assert.match(await text('#resultTitle'),/Сравнение моделей/)
 await page.selectOption('#resultScope','last')
@@ -735,6 +784,7 @@ for(const width of [320,375,640,768,1280,1920]){
 await page.emulateMedia({colorScheme:'light'})
 await page.setViewportSize({width:1280,height:900})
 await page.evaluate(data=>{state.last_result=data;metrics()},savedResult)
+await setShadow(undefined)
 await click('#continueRound')
 await page.waitForSelector('#roundWait:visible')
 assert.match(await text('#roundCount'),/0 из 1$/)
@@ -1026,6 +1076,105 @@ await page.unroute('**/api/state')
 
 assert.deepEqual(errors,[])
 await nav('stream')
+assert.equal(await page.locator('#mode option[value=shadow]').count(),1)
+await page.locator('#mode').selectOption('shadow')
+assert(await page.locator('#shadowSettings').isVisible())
+assert.match(await text('#shadowSettings'),/Resend.*ваши лайки.*скрыты до закрытия/)
+assert(await page.locator('#thresholdLine').isHidden())
+const settings=[]
+await page.route('**/api/settings',r=>{
+ settings.push(r.request().postDataJSON())
+ return r.fulfill({json:{ok:true}})
+})
+await page.route('**/api/state',async r=>{
+ const data=await (await r.fetch()).json()
+ const saved=settings.at(-1)
+ const config={shadow:true,...(saved.cuts?{video:saved.cuts.video,cuts:{...limits,top20:saved.cuts.top20}}:{})}
+ const mode=['auto','hybrid'].includes(saved.mode)?'auto':'review'
+ const automation={...data.automation,...saved.automation,hybrid:saved.mode==='hybrid'}
+ await r.fulfill({json:{...data,mode,automation,selection:{...shadow,config},
+  active_learning:saved.active_learning??data.active_learning,progress:parallelState.progress}})
+})
+const saveShadow=async(mode='shadow')=>{
+ const count=settings.length
+ await click('#settings')
+ await page.waitForFunction(expected=>document.querySelector('#mode').value===expected&&
+  document.querySelector('#status').textContent==='Настройки сохранены'&&!document.querySelector('#settings').disabled,mode)
+ assert.equal(settings.length,count+1)
+}
+await saveShadow()
+assert.equal(settings[0].mode,'shadow')
+assert.equal(settings[0].cuts,undefined)
+const topCut=page.locator('#shadowCuts [name=top20]')
+await topCut.fill('101')
+await click('#settings')
+assert.equal(settings.length,1)
+await topCut.fill('42')
+await saveShadow()
+assert.deepEqual(settings[1].cuts,{...cuts,top20:42})
+assert.equal(await topCut.inputValue(),'42')
+await saveShadow()
+assert.equal(settings[2].cuts,undefined)
+assert.equal(settings[2].active_learning,undefined)
+await page.check('#activeLearning')
+await saveShadow()
+assert.equal(settings[3].active_learning,true)
+await saveShadow()
+assert.equal(settings[4].active_learning,undefined)
+await page.locator('#mode').selectOption('auto')
+await page.fill('#miniSize','9')
+await click('#settings')
+assert.equal(settings.length,5)
+await page.fill('#miniSize','10')
+await page.fill('#videoThreshold','101')
+await click('#settings')
+assert.equal(settings.length,5)
+await page.fill('#videoThreshold','80')
+await page.check('#diverseSources')
+await saveShadow('auto')
+assert.deepEqual(settings[5].automation,{video:80,mini:10,diverse:true})
+assert.equal(settings[5].active_learning,undefined)
+await page.locator('#mode').selectOption('hybrid')
+assert(await page.locator('#videoThreshold').isDisabled())
+assert.match(await text('#autoHint'),/видео и GIF.*ручную сверку/)
+await saveShadow('hybrid')
+assert.equal(settings[6].mode,'hybrid')
+assert.deepEqual(settings[6].automation,{video:80,mini:10,diverse:true})
+assert.equal(settings[6].cuts,undefined)
+await page.evaluate(()=>{
+ state.automation.previous={model:'fixture-cpu',threshold:44,video:77,mini:20,hybrid:false,diverse:false}
+ stream()
+})
+await click('#restorePolicy')
+assert.equal(await page.inputValue('#mode'),'auto')
+assert.equal(await page.inputValue('#model'),'fixture-cpu')
+assert.equal(await page.inputValue('#autoThreshold'),'44')
+assert.equal(await page.inputValue('#videoThreshold'),'77')
+assert.equal(await page.inputValue('#miniSize'),'20')
+assert.equal(await page.isChecked('#diverseSources'),false)
+assert.equal(settings.length,7)
+for(const width of [320,375,768,1280]){
+ await page.setViewportSize({width,height:840})
+ assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
+}
+await page.unroute('**/api/settings')
+await page.unroute('**/api/state')
+await page.route('**/api/state',async r=>{
+ const data=await (await r.fetch()).json()
+ delete data.selection
+ delete data.automation
+ delete data.quality
+ delete data.active_learning
+ await r.fulfill({json:data})
+},{times:1})
+await page.reload()
+await page.waitForSelector('#mode:visible')
+assert.equal(await page.locator('#mode option[value=shadow]').count(),0)
+assert.equal(await page.locator('#mode option[value=hybrid]').count(),0)
+assert(await page.locator('#automationSettings').isHidden())
+assert(await page.locator('#qualityOverview').isHidden())
+assert(await page.locator('#activeSettings').isHidden())
+assert(await page.locator('#shadowSettings').isHidden())
 await page.locator('#mode').selectOption('auto')
 assert(await page.locator('#thresholdLine').isVisible())
 await page.locator('#mode').selectOption('closed')
@@ -1153,7 +1302,53 @@ for(let section of ['collection','dataset']){
   if(process.env.SHOTS)await page.screenshot({path:path.join(process.env.SHOTS,section+width+'.png'),fullPage:true})
  }
 }
+const shortRound={...parallelState,reviewed:7,active_learning:true,
+ progress:{...parallelState.progress,active:true,pool:3,pool_ready:0,can_shrink:true}}
+await nav('round')
+await page.evaluate(x=>{applyRound(x);round()},shortRound)
+assert.match(await text('#roundStats'),/Готово кандидатов 0 из 3/)
+assert(await page.locator('#shrink').isVisible())
+let shrinks=0
+await page.route('**/api/shrink',r=>{
+ assert.deepEqual(r.request().postDataJSON(),{round:shortRound.round})
+ shrinks++
+ return shrinks===1?r.fulfill({status:409,body:'Сверка изменилась'}):r.fulfill({json:{ok:true}})
+})
+await page.evaluate(()=>{window.confirm=()=>false})
+await click('#shrink')
+assert.equal(shrinks,0)
+await page.evaluate(()=>{window.confirm=()=>true})
+await click('#shrink')
+await page.waitForFunction(()=>document.querySelector('#alert').textContent==='Сверка изменилась')
+assert(await page.locator('#shrink').isVisible())
+const audit={round:shortRound.round,checked:4,videos:3,misses:[{id:unsafePost,positions:[2,4]}],
+ policy:{hybrid:true,model:'fixture-cpu',threshold:44,video:77}}
+const quality={sources:[{source:unsafePost,posts:10,useful:3,useful_pct:30,contribution_pct:100,approved:1,rejected:1,approval_pct:50}],
+ diversity:{sources:1,useful_sources:1,top_share_pct:100,effective_sources:1},
+ drift:[{family:'DINO',recent:{rounds:[6,7,8,9,10],hits:44,likes:50,recall_pct:88},
+  previous:{rounds:[1,2,3,4,5],hits:48,likes:50,recall_pct:96},delta_pp:-8,warning:true}],
+ compute:{reported_at:1771111111,fresh:false,encoders:{DINO:25},
+  models:[{family:'DINO',version:'fixture-cpu',forecasts:10,items:25,compute_ms:null}]}}
+await page.route('**/api/state',async r=>{
+ const data=await (await r.fetch()).json()
+ await r.fulfill({json:{...data,round:shortRound.round+1,quality,automation:{...data.automation,audit}}})
+},{times:1})
+await click('#shrink')
+await page.waitForSelector('#quality:visible')
+assert.equal(shrinks,2)
+assert.match(await text('#auditSummary'),/Проверено пропусков 4 .*вручную 3/)
+await click('#auditMisses summary')
+assert((await text('#auditMisses')).includes(unsafePost+' · позиции 2, 4'))
+for(const id of ['sourceReport','driftReport','computeReport'])await click('#'+id+' summary')
+assert.match(await text('#sourceReport'),/С лайками · 3 из 10 .*Доля одобрений · 50%/s)
+assert.match(await text('#driftReport'),/Снижение · -8 п. п.*44 из 50.*48 из 50/s)
+assert.match(await text('#computeReport'),/Отчёт устарел.*Векторов · 25.*Время вычислений неизвестно/s)
+assert.equal(await page.locator('#auditReport img,#qualityOverview img').count(),0)
+for(const width of [320,375,768,1280]){
+ await page.setViewportSize({width,height:840})
+ assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
+}
 assert.deepEqual(errors,[])
-console.log('Chrome OK: auto-finish, results, next round, waiting, automatic reveal, quick votes, touch, drag, cancel, autoplay, fallback, seek, fullscreen, album, swipe, mixed media, retry, solo, pipeline, dataset, QR, archive, training, external sources, reload, layouts, review, scores, batch gate')
+console.log('Chrome OK: auto-finish, results, next round, waiting, automatic reveal, quick votes, touch, drag, cancel, autoplay, fallback, seek, fullscreen, album, swipe, mixed media, retry, solo, pipeline, dataset, QR, archive, training, external sources, reload, layouts, review, scores, batch gate, shadow, active, hybrid, mini-review, quality')
 }finally{if(b)await b.close();service.kill()}
 })().catch(e=>{console.error(e);process.exitCode=1})

@@ -207,7 +207,7 @@ const reads = {
   "state?scope=round": "panel/round", "state?scope=palette": "panel/palette",
   "state?scope=catalog": "panel/catalog", "publication-queue": "panel/queue", pipeline: "panel/pipeline"
 };
-const writes = new Set(["sources", "training", "telegram", "refresh", "settings",
+const writes = new Set(["sources", "training", "telegram", "refresh", "settings", "shrink",
   "inventory-reactions", "refresh-reactions", "choose-reaction", "release",
   "restore-offer", "cancel-send", "preview", "restore-preview"]);
 

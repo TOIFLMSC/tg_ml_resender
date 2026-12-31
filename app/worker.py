@@ -17,6 +17,8 @@ from .store import Conflict, dump
 
 PROJECT = "tg-ml-resender"
 PREDICTION_BATCH = 10
+PAIR_RECIPE = "series-pairs-v2"
+PAIR_WEIGHT = 0.25
 BASE = Path(__file__).resolve().parent.parent
 PROFILES = {
     p["profile_id"].split(".")[-1]: p
@@ -279,7 +281,19 @@ class Gate:
             raise InterruptedError("ML Hub paused this batch")
 
 
-def fit_head(x, y, w, device, check):
+def _pair_rows(data, y, w, pairs):
+    """Append preference differences with a fixed total weight and zero intercept."""
+    import numpy as np
+
+    positive, negative, mass = zip(*pairs, strict=True)
+    extra = np.asarray(mass, dtype="float32")
+    data = np.concatenate((data, data[list(positive)] - data[list(negative)]))
+    y = np.concatenate((y, np.ones(len(pairs), dtype="float32")))
+    w = np.concatenate((w, extra * (PAIR_WEIGHT / extra.sum())))
+    return data, y, w
+
+
+def fit_head(x, y, w, device, check, *, pairs=()):
     import numpy as np
 
     if len(set(y)) < 2:
@@ -288,6 +302,10 @@ def fit_head(x, y, w, device, check):
     w = np.asarray(w, dtype="float32")
     w /= np.where(y, w[y > 0].sum(), w[y == 0].sum())
     data = np.column_stack((x, np.ones(len(x), dtype="float32")))
+    if pairs:
+        # Logistic loss on score differences. Subtracting the intercept cancels it.
+        # The two ordinary classes each have weight 1, all pairs together have 0.25.
+        data, y, w = _pair_rows(data, y, w, pairs)
     if device == "gpu":
         import torch
 
@@ -358,7 +376,7 @@ def train_series(posts, features):
     )
 
 
-def samples(posts, features, kind):
+def samples(posts, features, kind, *, pairs=None):
     import numpy as np
 
     x = []
@@ -373,7 +391,10 @@ def samples(posts, features, kind):
     }
     newest = max(p["stamp"] for p in posts if p["history"] or p.get("review") or p.get("telegram"))
     for p in posts:
-        votes = (p.get("review") or {}).get("votes", [])
+        review = p.get("review") or {}
+        votes = review.get("votes", [])
+        groups = review.get("groups", [])
+        series = {}
         tg = p.get("telegram", {})
         for i, item in enumerate(p["items"]):
             if ("photo" if item["kind"] == "photo" else "video") != kind:
@@ -394,6 +415,16 @@ def samples(posts, features, kind):
             x.append(features[key])
             y.append(int(label > 0))
             w.append(weight)
+            if (pairs is not None and kind == "photo" and not p["history"]
+                    and not review.get("pending") and votes and votes[i] in (-1, 1)
+                    and i < len(groups) and groups[i] in "ABCDEFGHIJ" and len(groups[i]) == 1):
+                series.setdefault(groups[i], ([], []))[y[-1]].append(len(y) - 1)
+        if series:
+            comparisons = [(a, b) for negative, positive in series.values()
+                           for a in positive for b in negative]
+            # Album length and the number of split series must not multiply its weight.
+            for a, b in comparisons:
+                pairs.append((a, b, min(w[a], w[b]) / len(comparisons)))
     return np.asarray(x), y, w
 
 
@@ -458,10 +489,15 @@ def cycle(rep, gate, recipe, extract):
     ]
     if not snapshot:
         return
+    pairs = []
+    photo = samples(posts, features, "photo", pairs=pairs)
+    # Preserve the old recipe byte for byte when there is no usable comparison.
+    # The server still sees the original family, with a distinct snapshot hash.
+    fit_recipe = {**recipe, "preference": PAIR_RECIPE} if pairs else recipe
     version = (
         recipe["id"]
         + "-"
-        + hashlib.sha256(dump([recipe, rep.epoch, snapshot]).encode()).hexdigest()[:12]
+        + hashlib.sha256(dump([fit_recipe, rep.epoch, snapshot]).encode()).hexdigest()[:12]
     )
     computed = version
     counted = sum(bool(p["history"]) for p in posts)
@@ -481,7 +517,11 @@ def cycle(rep, gate, recipe, extract):
         and labels - prev["labels"] < every
         and not (finished and not prev["complete"])
         and rep.request == prev["request"]
-        and db.execute("SELECT 1 FROM runs WHERE version=?", (prev["version"],)).fetchone()
+        and db.execute(
+            """SELECT 1 FROM runs WHERE version=? AND recipe=?
+               AND json_extract(weights,'$.preference') IS ?""",
+            (prev["version"], dump(recipe), PAIR_RECIPE if pairs else None),
+        ).fetchone()
     ):
         version = prev["version"]
     elif not prev and not finished and counted < 100 and not rep.request:
@@ -494,10 +534,17 @@ def cycle(rep, gate, recipe, extract):
             heads = {}
             for j, k in enumerate(("photo", "video")):
                 check(j)
-                x, y, w = samples(posts, features, k)
+                x, y, w = photo if k == "photo" else samples(posts, features, k)
                 if any(y):
-                    heads[k] = fit_head(x, y, w, device, check)
+                    if k == "photo" and pairs:
+                        heads[k] = fit_head(x, y, w, device, check, pairs=pairs)
+                    else:
+                        heads[k] = fit_head(x, y, w, device, check)
         weights = {"heads": heads, "threshold": threshold}
+        if pairs:
+            # Keep the original recipe lookup for workers that can score this
+            # coefficient vector but do not know the additional training loss.
+            weights.update(preference=PAIR_RECIPE, pairs=len(pairs), pair_weight=PAIR_WEIGHT)
         with db:
             db.execute("INSERT INTO runs VALUES(?,?,?)", (version, dump(recipe), dump(weights)))
     milestone = (recipe["id"], counted, labels, rep.request, finished, version)

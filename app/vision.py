@@ -80,12 +80,16 @@ def frames(path, kind, check):
             return [ImageOps.exif_transpose(im).convert("RGB")]
     seconds, _ = duration(path)
     n = 6 if kind == "animation" else 8
+    return _frames_at(path, [max(0, seconds * i / n - 0.05) for i in range(n)], check)
+
+
+def _frames_at(path, starts, check):
     images = []
-    for i in range(n):
+    for start in starts:
         check(0)
         raw = ffmpeg(
             path,
-            max(0, seconds * i / n - 0.05),
+            start,
             [
                 "-map",
                 "0:V:0",
@@ -104,6 +108,73 @@ def frames(path, kind, check):
     if not images:
         raise ValueError("No frames")
     return images
+
+
+def _scene_starts(path, seconds, check):
+    """Low-resolution probes limit memory independently of the input duration."""
+    check(0)
+    raw = ffmpeg(
+        path, 0,
+        ["-map", "0:V:0", "-an", "-frames:v", "48", "-vf",
+         f"fps={48 / seconds},scale=32:32", "-f", "rawvideo", "-pix_fmt", "rgb24"],
+    )
+    if not raw:
+        return []
+    probes = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 32, 32, 3)
+    changes = np.abs(np.diff(probes.astype("float32"), axis=0)).mean(axis=(1, 2, 3))
+    # Prioritize the middle of the new shot, including shots that end before the next
+    # uniform sample. Equal changes keep chronological order.
+    cuts = [i + 1 for i, change in enumerate(changes) if change >= 32]
+    if not cuts:
+        return []
+    ends = cuts[1:] + [len(probes)]
+    shots = sorted(zip(cuts, ends, strict=True), key=lambda shot: -changes[shot[0] - 1])
+    return [(start + end) * seconds / 96 for start, end in shots]
+
+
+def _enrich(starts, scenes, span, count):
+    """Retain uniform coverage, then spend the extra budget on distinct shots."""
+    if span <= 0:
+        return list(starts)
+    selected = list(starts)
+    # Three motion windows already include the midpoint. Try quarter points as well.
+    fallback = [(i + 0.5) * span / count for i in range(count)]
+    fallback.extend((i + 0.5) * span / (2 * count) for i in range(2 * count))
+    for point in [*scenes, *fallback]:
+        if len(selected) == len(starts) + count:
+            break
+        if all(abs(point - other) >= span / (count * 4) for other in selected):
+            selected.append(point)
+    return sorted(selected)
+
+
+def scene_benchmark(path, kind, gate, *, encoder="clip-cpu"):
+    """Read-only, isolated comparison on a new clip under an existing embed grant.
+
+    Neither encoder weights nor the production feature cache participate. Return
+    sampling times and counts only, to avoid mixing different input representations.
+    """
+    if kind not in ("video", "animation") or encoder not in ("clip-cpu", "dino-cpu"):
+        raise ValueError("Expected a moving image and a CPU image encoder profile")
+    with gate.job(encoder, 1) as check:
+        check(0)
+        seconds, _ = duration(path)
+        count = 6 if kind == "animation" else 8
+        starts = [max(0, seconds * i / count - 0.05) for i in range(count)]
+        scenes = _scene_starts(path, seconds, check)
+        adaptive = _enrich(starts, scenes, seconds, count)
+        baseline = len(_frames_at(path, starts, check))
+        selected = len(_frames_at(path, adaptive, check))
+        # Compare motion windows without loading a motion model or writing vectors.
+        span = max(0, seconds - 16 / 15)
+        motion = [0, span / 2, span] if span else [0]
+        clips = _enrich(motion, [min(span, max(0, t - 8 / 15)) for t in scenes], span, 3)
+        check(1)
+        return {
+            "recipe": "scene-v1", "scenes": len(scenes),
+            "baseline": {"frames": baseline, "starts": starts, "clips": motion},
+            "adaptive": {"frames": selected, "starts": adaptive, "clips": clips},
+        }
 
 
 def motion_frames(path, start, n):

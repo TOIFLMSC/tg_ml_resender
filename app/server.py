@@ -12,7 +12,15 @@ from pathlib import Path
 
 from aiohttp import web
 
-from . import palette, parallel, publishing, reactions
+from . import (
+    palette,
+    parallel,
+    publishing,
+    reactions,
+    selection,
+    selection_modes,
+    selection_quality,
+)
 from .clips import Playback
 from .connection import TelegramConnection
 from .store import MOSCOW, Conflict, Store
@@ -321,11 +329,16 @@ def make_app(root, cfg):
         }
 
     def round_state():
+        if parallel.active(db):
+            pool = db.get(f"active_pool:{db.get('round', 1)}", {})
+            if pool.get("ready") and time.time() >= pool["deadline"]:
+                with sql:
+                    parallel.refresh(db)
         panel = db.get("panel", [])
         reviewed = db.reviewed()
-        round_limit = db.flow.limits["round_posts"]
+        round_limit = selection_modes.round_limit(db)
         cards = []
-        if panel or not cfg.get("collection_allowed", cfg.get("processing_enabled")):
+        if panel or db.get("mode") == "auto" or not cfg.get("collection_allowed", cfg.get("processing_enabled")):
             for post in ready_deck(min(17, round_limit - reviewed)):
                 p = db.post(post)
                 pred = sql.execute(
@@ -365,6 +378,9 @@ def make_app(root, cfg):
 
         if parallel.enabled(db):
             result["progress"] = parallel.progress(db)
+        elif db.get("mode") == "auto" and reviewed and not current:
+            result["progress"] = {"can_shrink": True}
+        result["active_learning"] = db.get("active_learning", False)
         if not current and (reviewed < round_limit or parallel.enabled(db)):
             result["waiting"] = round_wait(panel, round_limit - reviewed)
         return result
@@ -377,7 +393,8 @@ def make_app(root, cfg):
             if not db.get("panel") or data["id"] not in db.get("lineup", []):
                 raise Conflict("Пост не входит в текущую сверку")
         elif (
-            cfg.get("collection_allowed", cfg.get("processing_enabled")) and not db.get("panel")
+            db.get("mode") != "auto" and cfg.get("collection_allowed", cfg.get("processing_enabled"))
+            and not db.get("panel")
         ) or not db.ready(data["id"]):
             raise Conflict("Ожидаем прогнозы моделей")
         if db.get("mode") == "auto" and not db.get("audit:" + data["id"]):
@@ -449,6 +466,12 @@ def make_app(root, cfg):
             "can_send": not public and bool(cfg.get("delivery_enabled")),
             "publication": publishing.status(db),
             "metrics": db.metrics(),
+            "selection": selection.status(db),
+            "automation": {
+                **selection_modes.options(db), "previous": db.get("previous_policy"),
+                "audit": selection_modes.audit_summary(db),
+            },
+            "quality": selection_quality.status(db),
             "last_result": {"summary": summary, "metrics": db.metrics(latest=True)}
             if (summary := last_summary())
             else None,
@@ -534,6 +557,17 @@ def make_app(root, cfg):
         elif name == "review":
             submit_review(data)
             return web.json_response({"ok": True, "review_state": round_state()})
+        elif name == "shrink":
+            with sql:
+                if type(data["round"]) is not int or data["round"] != db.get("round", 1):
+                    raise Conflict("Сверка изменилась")
+                if parallel.active(db):
+                    parallel.refresh(db)
+                    exhausted = parallel.progress(db)["can_shrink"]
+                else:
+                    exhausted = db.get("mode") == "auto" and not any(ready_deck(1))
+                if not exhausted or not db.finish_round(early=True):
+                    raise Conflict("Дождитесь готовности прогнозов и оцените доступные посты")
         elif name == "close":
             if parallel.enabled(db):
                 raise Conflict("Дождитесь всех оценок и прогнозов")
@@ -544,7 +578,50 @@ def make_app(root, cfg):
         elif name == "settings":
             model = data.get("model")
             mode = data["mode"]
+            shadow = mode == "shadow"
+            hybrid = mode == "hybrid"
+            if hybrid:
+                mode = "auto"
+            if shadow:
+                mode = "review"
+            cfg_selection = dict(db.get("selection", {}))
+            active = data.get("active_learning", db.get("active_learning", False))
+            if type(active) is not bool:
+                raise Conflict("Проверьте выбор примеров")
+            change = active != db.get("active_learning", False)
+            if change and (db.reviewed() or (active and (mode != "review" or not db.get("parallel")))):
+                raise Conflict("Меняйте выбор примеров между параллельными сверками")
+            if mode != "closed" and bool(cfg_selection.get("shadow")) != shadow and db.reviewed():
+                raise Conflict("Завершите сверку перед сменой теневого режима")
+            if mode != "closed":
+                cfg_selection["shadow"] = shadow
+            if "cuts" in data:
+                cuts = data["cuts"]
+                if (not isinstance(cuts, dict) or set(cuts) != {*selection.STRATEGIES, "video"}
+                        or any(type(c) is not int or not 0 <= c <= 100 for c in cuts.values())):
+                    raise Conflict("Проверьте пороги отбора")
+                cfg_selection.update(
+                    cuts={k: cuts[k] for k in selection.STRATEGIES}, video=cuts["video"]
+                )
+                if db.reviewed() and cfg_selection != db.get("selection", {}):
+                    raise Conflict("Изменение порогов доступно между сверками")
             threshold = data["threshold"]
+            automation = selection_modes.options(db)
+            if (mode == "auto" and not hybrid and db.get("mode") == "auto"
+                    and automation["hybrid"] and "automation" not in data):
+                raise Conflict("Обновите панель перед выходом из гибридного режима")
+            if "automation" in data:
+                extra = data["automation"]
+                if (mode != "auto" or not isinstance(extra, dict)
+                        or set(extra) != {"mini", "video", "diverse"}
+                        or type(extra["mini"]) is not int or not 10 <= extra["mini"] <= 20
+                        or type(extra["video"]) is not int or not 0 <= extra["video"] <= 100
+                        or type(extra["diverse"]) is not bool):
+                    raise Conflict("Проверьте порог видео и размер мини-сверки")
+                automation.update(extra)
+            elif not db.get("automation"):
+                automation["video"] = threshold
+            automation["hybrid"] = hybrid
             if (
                 mode not in ["closed", "review", "auto"]
                 or type(threshold) is not int
@@ -562,26 +639,45 @@ def make_app(root, cfg):
                 not cfg.get("delivery_enabled") or (mode=="auto" and not model) or db.get("round", 1) < 2
             ):
                 raise Conflict("Сначала завершите сверку и подключите бот")
-            if (mode=="auto") != (db.get("mode")=="auto") and db.reviewed():
+            was_auto = db.get("mode") == "auto"
+            previous = selection_modes.policy(db)
+            updated = {"model": model, "threshold": threshold, **automation}
+            if db.reviewed() and ((mode=="auto") != was_auto or (was_auto and updated != previous)):
                 raise Conflict("Сначала закончите параллельную сверку")
             if mode == "auto" and model not in db.metrics():
                 raise Conflict("Нет независимой сверки этой версии")
             with sql:
+                db.put("selection", cfg_selection)
+                if change:
+                    db.put("active_learning", active)
+                    db.put("lineup", [])
+                    number = db.get("round", 1)
+                    db.put(f"active:{number}", {})
+                    db.put(f"active_pool:{number}", {})
                 if "publication" in data:
                     publishing.schedule(db,data["publication"])
                 if "reaction_model" in data:
                     if data["reaction_model"] not in ("Hybrid","Color","CLIP","SigLIP"):
                         raise Conflict("Выберите модель реакций")
                     db.put("reaction_model",data["reaction_model"])
-                if mode == "auto" and (mode != db.get("mode") or model != db.get("model")):
-                    db.put("auto_since", int(time.time()))
+                if was_auto and (mode != "auto" or updated != previous):
+                    db.put("previous_policy", previous)
+                if mode == "auto":
+                    if not was_auto:
+                        db.put("auto_since", int(time.time()))
+                    if not was_auto or updated != previous:
+                        sql.execute("DELETE FROM settings WHERE key LIKE 'audit:%' AND NOT EXISTS "
+                                    "(SELECT 1 FROM posts WHERE 'audit:'||id=key AND review IS NOT NULL)")
+                    db.put("automation", automation)
                 for k, v in [
-                    ("mode", mode),
+                    ("mode", "hybrid" if hybrid else mode),
                     ("model", model),
                     ("threshold", threshold),
                     ("footer_only", bool(data.get("footer_only"))),
                 ]:
                     db.put(k, v)
+                if change or (was_auto and mode != "auto"):
+                    parallel.refresh(db)
         elif name in ("preview", "release"):
             if data.get("archive"):
                 if name=="preview":
@@ -690,6 +786,8 @@ def make_app(root, cfg):
                     decided[pred["post"]] = None
                 else:
                     rated.append(pred["post"])
+            if predictions and current and parallel.active(db):
+                parallel.refresh(db)
             if not predictions:
                 if current and data.get("pinned") and data["pinned"] == db.get("panel"):
                     supports = data.get("supports", [])
@@ -785,6 +883,8 @@ def make_app(root, cfg):
                 db.get("epoch", 0), db.get("mode", "closed"), db.get("model"),
                 db.get("threshold", 70), db.get("footer_only", False), db.get("reaction_model"),
                 publishing.config(db), db.get("calendar_start"), db.get("rev", 0),
+                db.get("selection", {}), db.get("active_learning", False),
+                db.get("automation", {}),
             ])
 
         def allow(name, required, fields):
@@ -825,8 +925,12 @@ def make_app(root, cfg):
         allow("training", "collection", ({"ids", "rev", "dates"},))
         allow("refresh", "telegram", (set(),))
         allow("telegram", "telegram", ({"op", "attempt"}, {"op", "attempt", "password"}))
-        allow("settings", "delivery", ({"version", "publication", "reaction_model", "model", "mode",
-                                         "threshold", "footer_only"},))
+        settings_fields = {"version", "publication", "reaction_model", "model", "mode",
+                           "threshold", "footer_only"}
+        allow("settings", "delivery", tuple(settings_fields | extra | other for extra in (
+            set(), {"cuts"}, {"active_learning"}, {"cuts", "active_learning"}
+        ) for other in (set(), {"automation"})))
+        allow("shrink", "collection", ({"round"},))
         allow("inventory-reactions", "delivery", (set(),))
         allow("refresh-reactions", "delivery", (set(),))
         allow("choose-reaction", "delivery", ({"ref", "rev", "icons"},))

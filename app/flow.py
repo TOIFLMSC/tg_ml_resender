@@ -684,7 +684,7 @@ class Flow:
             AND NOT EXISTS(SELECT 1 FROM offers WHERE post=p.id)
             AND NOT EXISTS(SELECT 1 FROM parts x WHERE x.key=r.key
                 AND x.stage NOT IN ('completed','extracted','retired','oversize'))
-            ORDER BY r.id""", (int(parallel.enabled(self.s)),)).fetchall()
+            ORDER BY r.id""", (int(parallel.enabled(self.s) or self.s.get("mode") == "auto"),)).fetchall()
         excluded = set(self.s.get("duplicates", [])) if parallel.enabled(self.s) else set()
         seen = set()
         with self.db:
@@ -696,7 +696,8 @@ class Flow:
                     continue
                 video = json.loads(row["doc"])["item"]["kind"] == "video"
                 if (not video or clips.clip_info(self, key)) and (
-                    not parallel.enabled(self.s) or (self.preview / key).is_file()
+                    (not parallel.enabled(self.s) and self.s.get("mode") != "auto")
+                    or (self.preview / key).is_file()
                 ):
                     continue
                 seen.add(key)
@@ -805,21 +806,6 @@ class Flow:
     def audit(self):
         if self.s.get("mode") != "auto":
             return
-        import hashlib
+        from .selection_modes import audit
 
-        version = self.s.get("model")
-        cut = self.s.get("threshold", 70)
-        with self.db:
-            for r in self.db.execute(
-                """SELECT p.id,m.scores FROM posts p JOIN predictions m ON p.id=m.post
-                 WHERE p.history=0 AND p.invalid=0 AND p.review IS NULL AND m.version=?
-                 AND NOT EXISTS(SELECT 1 FROM offers WHERE post=p.id)
-                 AND NOT EXISTS(SELECT 1 FROM settings WHERE key='audit:'||p.id)""",
-                (version,),
-            ).fetchall():
-                score = max(json.loads(r[1])) * 100
-                rate = self.limits["audit_border" if score >= cut - 10 else "audit_low"]
-                chosen = (
-                    int(hashlib.sha256((r[0] + version).encode()).hexdigest()[:8], 16) % 100 < rate
-                )
-                self.s.put("audit:" + r[0], chosen)
+        audit(self.s)

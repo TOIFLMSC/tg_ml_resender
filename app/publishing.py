@@ -151,14 +151,16 @@ def release(s, limit, tag, auto=False):
 def _enqueue(s, b, auto):
     """Insert only selections built locally inside the same transaction."""
     for row in b["rows"]:
+        # Auto batches can include reviewed archive rows from a completed audit round.
+        model_proposal = auto and "round" not in row
         payload = {
             "route": s.route,
             "epoch": s.get("epoch", 0),
-            "version": s.get("model") if auto else "archive",
+            "version": s.get("model") if model_proposal else "archive",
             "scope": row.get("scope"),
             "series": row.get("series"),
             "footer_only": s.get("footer_only", True),
-            "origin": "auto" if auto else "archive",
+            "origin": "auto" if model_proposal else "archive",
             "choice": row["choice"],
         }
         s.db.execute(

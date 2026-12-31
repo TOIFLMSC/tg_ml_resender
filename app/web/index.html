@@ -28,6 +28,7 @@
  <div><label id="roundCount" for="roundBar"></label><progress id="roundBar" max="50" value="0"></progress></div>
 </div>
 <small id="roundStats" hidden></small>
+<button id="shrink" hidden>Завершить неполный раунд</button>
 <p id="emptyRound"></p>
 <div id="roundWait" hidden>
  <div class="preparing">
@@ -116,6 +117,47 @@
  <h2>Сравнение прогнозов</h2>
  <small>Учитываются только прогнозы до вашей оценки. Пропуски исключены.</small>
  <div id="scores"></div>
+ <div id="auditReport" hidden>
+  <h2>Мини-сверка</h2>
+  <p id="auditSummary"></p>
+  <small id="auditPolicy"></small>
+  <details id="auditMisses" hidden><summary>Пропущенные посты</summary><ul></ul></details>
+ </div>
+ <div id="qualityOverview" hidden>
+  <h2>Качество отбора</h2>
+  <details id="sourceReport"><summary>Источники</summary>
+   <small>Посты с лайками в обычных завершённых сверках. Одобрения в Resend считаются отдельно по карточкам.</small>
+   <p id="sourceDiversity"></p><div></div>
+  </details>
+  <details id="driftReport"><summary>Изменение полноты</summary>
+   <small>Сравнение при одном пороге. Для оценки изменения нужны две группы по 5 полных раундов и от 50 лайков в каждой.</small>
+   <div></div>
+  </details>
+  <details id="computeReport"><summary>Обработка на ПК</summary>
+   <small id="computeStatus"></small><div></div>
+  </details>
+ </div>
+ <div id="shadowReport" hidden>
+  <h2>Теневой отбор</h2>
+  <p id="shadowSummary"></p>
+  <div id="shadowResults" hidden>
+   <small>Одно вложение выше порога открывает весь пост. В топе открываются лучшие 40% постов. Гибрид открывает все посты с видео или GIF.</small>
+   <small>Видны все вложения открытого поста. В состав предложены только позиции, прошедшие порог. Экономия считается по открытиям постов.</small>
+   <div id="shadowStrategies"></div>
+   <details id="shadowControl" hidden><summary>Контрольная выборка</summary><div></div></details>
+   <div id="shadowPilot">
+    <h3>Пилот · <span id="pilotRounds"></span></h3>
+    <progress id="pilotProgress" max="10" aria-label="Полные сопоставимые раунды"></progress>
+    <small>Ориентиры пилота · сохранить 95% понравившихся вложений и сократить открытия постов на 40%. Автоотбор включается отдельно.</small>
+    <div id="pilotResults"></div>
+   </div>
+   <details id="shadowCalibration">
+    <summary>Калибровка порогов</summary>
+    <small>До 10 завершённых раундов без активного отбора. Порог рассчитан на сохранение 95% лайков по типу медиа на этих данных. Для расчёта нужно от 10 лайков и хотя бы одна отрицательная оценка. Настройки меняются вручную.</small>
+    <div></div>
+   </details>
+  </div>
+ </div>
 <h2>Персональные реакции</h2>
 <p id="historyInfo" role="status"></p><p id="customReport"></p>
 <div id="feedback" hidden>
@@ -183,6 +225,27 @@
 <div class="line"><label for="mode">Отбор</label><select id="mode"><option value="closed">Только сверка</option><option value="review">Мои лайки</option><option value="auto">Автоотбор моделью</option></select><small id="connection"></small></div>
 <div class="line" id="versionLine"><label for="model">Рабочая версия</label><select id="model"></select><small>Новые версии подключаются вручную</small></div>
 <div class="line" id="thresholdLine"><label for="autoThreshold">Порог автоотбора · <span id="autoValue"></span></label><input type="range" min="0" max="100" id="autoThreshold"></div>
+<div id="activeSettings" hidden>
+ <label><input id="activeLearning" type="checkbox"> Активный выбор примеров</label>
+ <small>Модель подбирает спорные посты, видео и альбомы. Случайная контрольная выборка учитывается отдельно. Меняйте выбор между параллельными сверками.</small>
+</div>
+<div id="automationSettings" hidden>
+ <p id="autoHint"></p>
+ <div class="pubFields">
+  <label>Порог видео и GIF<input id="videoThreshold" type="number" min="0" max="100" required></label>
+  <label>Постов в мини-сверке<input id="miniSize" type="number" min="10" max="20" required></label>
+  <label><input id="diverseSources" type="checkbox"> Чередовать источники</label>
+ </div>
+</div>
+<div id="previousPolicy" hidden>
+ <button id="restorePolicy">Подставить предыдущие настройки</button>
+ <small id="previousInfo"></small>
+</div>
+<div id="shadowSettings" hidden>
+ <p>В Resend по-прежнему идут ваши лайки. Прогнозы отбора скрыты до закрытия раунда. Сравнение доступно в «Моделях».</p>
+ <small>Пороги меняются между раундами. В топе пороги влияют только на состав, в гибриде видео и GIF открываются всегда.</small>
+ <div id="shadowCuts" class="pubFields" role="group" aria-label="Пороги теневого отбора"></div>
+</div>
 <div class="pubFields" id="publishFields">
 <label><input type="checkbox" id="only"> Только подпись канала</label>
 <label><input type="checkbox" id="pub-pause"> Приостановить отправку и реакции</label>
