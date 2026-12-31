@@ -38,14 +38,14 @@ from telethon.errors import (
 )
 from telethon.tl.types import ChannelForbidden, ChatForbidden, InputPeerEmpty, InputPeerSelf
 
-from app import card_actions, dedup, legend, publishing, reactions, read_receipts
+from app import card_actions, dedup, legend, publishing, queue_edit, reactions, read_receipts
 from app.album import (
     display,
     keyboard,
     publication_buttons,
-    queue_label,
     queue_status,
     queued_buttons,
+    sheet_media,
 )
 from app.models.config_models import CleanerConfig
 from app.models.domain import TextEntity
@@ -1073,6 +1073,9 @@ class Publisher:
             return
         if self.queue_card(oid, card["control"]) != card:
             return
+        known = self.s.get("queue_cards", {})
+        caption = None
+        media = None
         if card.get("duplicate"):
             overlap = card["duplicate"] == "overlap"
             mark = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
@@ -1080,9 +1083,40 @@ class Publisher:
                 callback_data=f"edit:{oid}:{card['rev']}" if overlap else f"status:{oid}"
             )]])
         else:
-            mark = queued_buttons(oid, queue_label(card))
+            post = edit = None
+            if card["editing"] or card["album"]:
+                post, _, payload = queue_edit.view(self.s, oid, card["control"])
+                edit = payload.get("queue_edit")
+                # An earlier picker approval already has a numbered sheet. A plain
+                # control becomes one only when the owner opens the composition.
+                sheet = payload.get("queue_sheet", "removed" in payload)
+                show_sheet = edit and edit["composition"] and not sheet
+                if show_sheet or (sheet and known.get(oid, {}).get("selected") != card["selected"]):
+                    heading = f"{payload['series']} · " if payload.get("series") else ""
+                    caption = heading + "В очереди на публикацию · № " + ", ".join(map(str, card["selected"]))
+                    if show_sheet:
+                        media = await sheet_media(post, self.s.flow.preview, self.reader, caption)
+                        if self.cooldown() or self.queue_card(oid, card["control"]) != card:
+                            return
+            mark = queued_buttons(oid, card, post=post, edit=edit, icons=reactions.catalog_ids(self.s))
         try:
-            if msg is None:
+            if media is not None:
+                legend.invalidate(self.s, oid)
+                if msg is None:
+                    await self.bot.edit_message_media(
+                        chat_id=self.cfg["review"], message_id=card["control"], media=media, reply_markup=mark
+                    )
+                else:
+                    await msg.edit_media(media=media, reply_markup=mark)
+            elif caption is not None:
+                legend.invalidate(self.s, oid)
+                if msg is None:
+                    await self.bot.edit_message_caption(
+                        chat_id=self.cfg["review"], message_id=card["control"], caption=caption, reply_markup=mark
+                    )
+                else:
+                    await msg.edit_caption(caption=caption, reply_markup=mark)
+            elif msg is None:
                 await self.bot.edit_message_reply_markup(
                     chat_id=self.cfg["review"], message_id=card["control"], reply_markup=mark
                 )
@@ -1095,8 +1129,11 @@ class Publisher:
             if "message is not modified" not in str(exc).lower():
                 raise
         known = self.s.get("queue_cards", {})
-        if known.get(oid) != card:
-            with self.s.db:
+        with self.s.db:
+            if media is not None:
+                self.s.db.execute("""UPDATE offers SET payload=json_set(payload,'$.queue_sheet',json('true'))
+                    WHERE id=? AND control=? AND state='approved'""", (oid, card["control"]))
+            if known.get(oid) != card:
                 self.s.put("queue_cards", {**known, oid: card})
         self.card_retry.pop(oid, None)
 
@@ -1135,12 +1172,17 @@ class Publisher:
     async def show_queue(self, q, oid, card, *, repeat):
         text = ("Уже в очереди · " if repeat else "В очереди · ")
         text += queue_status(card, oid, publishing.due(self.s))
+        await self.answer_queue(q, oid, card, text)
+
+    async def answer_queue(self, q, oid, card, text, *, alert=False):
         known = self.s.get("queue_cards", {}).get(oid)
         if self.cooldown() and known != card:
             text += " · Кнопки обновятся позже"
-        await q.answer(text)
-        if known != card and self.queue_card(oid, q.message.message_id) == card:
-            await self.update_card(oid, card, q.message)
+        try:
+            await q.answer(text, show_alert=alert)
+        finally:
+            if card and known != card and self.queue_card(oid, q.message.message_id) == card:
+                await self.update_card(oid, card, q.message)
 
     def cooldown(self):
         return max(0, self.pace.retry_until - self.pace.clock())
@@ -1359,14 +1401,23 @@ class Publisher:
                 committed()
                 await q.answer(terminal)
                 return
-            if action=="unsend":
-                with self.s.db:
-                    publishing.cancel(self.s,oid,msg.message_id)
-                committed()
-                await q.answer("Публикация отменена")
-                await self.clear_buttons(oid, msg)
-                return
             card = self.queue_card(oid, msg.message_id)
+            if action == "unsend" or (action.startswith("q") and not action.startswith("queue")):
+                if not card or not card.get("editable"):
+                    raise Conflict("Карточка недоступна. Проверьте очередь.")
+                if action == "unsend":
+                    if rev != str(card["rev"]):
+                        raise Conflict("Карточка обновлена. Проверьте выбор.")
+                    with self.s.db:
+                        publishing.cancel(self.s, oid, msg.message_id)
+                    committed()
+                    await q.answer("Публикация отменена")
+                    await self.clear_buttons(oid, msg)
+                else:
+                    notice = queue_edit.apply(self.s, oid, msg.message_id, action, rev)
+                    committed()
+                    await self.answer_queue(q, oid, self.queue_card(oid, msg.message_id), notice)
+                return
             if card and card.get("duplicate") == "overlap" and action == "edit":
                 card = None
             if card and card.get("duplicate"):
@@ -1405,7 +1456,7 @@ class Publisher:
                 view = self.s.compose(oid, msg.message_id, action, rev if sep else "0")
         except Conflict as exc:
             committed()
-            await q.answer(str(exc), show_alert=True)
+            await self.answer_queue(q, oid, self.queue_card(oid, msg.message_id), str(exc), alert=True)
             return
         self.redraws.pop(oid, None)
         self.pending_retry.pop(oid, None)

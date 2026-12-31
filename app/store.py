@@ -673,16 +673,21 @@ class Store:
         return seen
 
     def pending_offer(self, oid, control):
+        return self.controlled_offer(oid, control, "pending")
+
+    def controlled_offer(self, oid, control, state):
         row = self.db.execute(
-            "SELECT * FROM offers WHERE id=? AND control=? AND state='pending'", (oid, control)
+            "SELECT * FROM offers WHERE id=? AND control=? AND state=?", (oid, control, state)
         ).fetchone()
-        if not row or self.get("mode", "closed") == "closed":
+        if not row or self.get("mode", "closed") == "closed" or (
+            state == "approved" and row["vote"] != 1
+        ):
             raise Conflict("Предложение недоступно")
         payload = json.loads(row["payload"])
         post = self.post(row["post"])
         if (
             payload.get("route") != self.route
-            or payload["epoch"] != self.get("epoch", 0)
+            or payload.get("epoch") != self.get("epoch", 0)
             or post["history"]
             or post["source"] not in self.get("sources", {})
         ):

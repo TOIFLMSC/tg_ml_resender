@@ -279,6 +279,7 @@ def due(s, t=None):
     result = {}
     rows = s.db.execute("""SELECT o.id,o.updated,o.payload FROM offers o JOIN posts p ON p.id=o.post
         WHERE o.state='approved' AND o.vote=1
+        AND json_type(o.payload,'$.queue_edit') IS NULL
         ORDER BY coalesce(json_extract(o.payload,'$.immediate'),0) DESC, p.stamp,p.id,o.rowid""").fetchall()
     day = midnight(t)
     times = slots(c, day)
@@ -345,7 +346,8 @@ def claim(s):
           state=CASE state WHEN 'approved' THEN 'publishing' ELSE 'sending' END,
           payload=CASE state WHEN 'approved' THEN json_set(payload,'$.reserved',?) ELSE payload END
           WHERE id=(SELECT o.id FROM offers o JOIN posts p ON p.id=o.post
-          WHERE (state='queued' OR (state='approved' AND o.id=? AND vote=1))
+          WHERE (state='queued' OR (state='approved' AND o.id=? AND vote=1
+                 AND json_type(o.payload,'$.queue_edit') IS NULL))
           AND invalid=0 AND history=0 ORDER BY state='approved' DESC,p.stamp,p.id,o.rowid LIMIT 1)
           RETURNING *""",
             (now, selected),
@@ -400,7 +402,8 @@ def label(s, post, items, choice):
 def cancel(s, oid, control=None):
     changed = s.db.execute(
         """UPDATE offers SET state='cancelled',updated=?,payload=json_set(payload,'$.clear_buttons',1) WHERE id=?
-        AND state='approved' AND (? IS NULL OR control=?)""",
+        AND state='approved' AND json_type(payload,'$.queue_edit') IS NULL
+        AND (? IS NULL OR control=?)""",
         (int(time.time()), oid, control, control),
     )
     if not changed.rowcount:
@@ -437,12 +440,13 @@ def queue_cards(s, oid=None):
     icons = catalog_ids(s)
     cards = {}
     rows = s.db.execute(
-        """SELECT o.id,o.control,o.payload,p.source,o.state,o.error FROM offers o JOIN posts p ON p.id=o.post
+        """SELECT o.id,o.control,o.payload,p.source,o.state,o.error,o.items,json_array_length(p.items)
+           FROM offers o JOIN posts p ON p.id=o.post
            WHERE ((o.state='approved' AND o.vote=1) OR o.state='duplicate'
                   OR (o.state='pending' AND o.error='overlap')) AND o.control IS NOT NULL
            AND p.invalid=0 AND p.history=0 AND (? IS NULL OR o.id=?)""", (oid, oid)
     )
-    for key, control, raw, source, state, error in rows:
+    for key, control, raw, source, state, error, items, total in rows:
         payload = json.loads(raw)
         if state in ("duplicate", "pending"):
             if (payload.get("route") == s.route and payload.get("epoch") == epoch
@@ -459,8 +463,14 @@ def queue_cards(s, oid=None):
         ):
             continue
         chosen = payload.get("choice", {}).get("icons", [])
+        album = (len(payload["scope"]) if payload.get("scope") else total) > 1
         cards[key] = {
             "control": control,
+            "editable": True,
+            "rev": payload.get("edit_rev", 0),
+            "editing": "queue_edit" in payload,
+            "album": album,
+            "selected": [i["pos"] for i in json.loads(items)] if album else [],
             "icons": [reaction_caption(v, icons) for v in chosen],
             "enabled": c["reactions"],
         }

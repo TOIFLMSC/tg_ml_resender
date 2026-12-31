@@ -61,7 +61,9 @@ async def test_restore_after_interrupted_edit(tmp_path, monkeypatch, stale):
     mark = q.message.edit_reply_markup.await_args.kwargs["reply_markup"].inline_keyboard
     assert "😍" in mark[0][0].text and "19:12" not in mark[0][0].text
     assert "Позиция 1 из 1" in text
-    assert [b.callback_data for row in mark for b in row] == [f"status:{oid}", f"unsend:{oid}"]
+    assert [b.callback_data for row in mark for b in row] == [
+        f"status:{oid}", f"qreact:{oid}:2", f"qedit:{oid}:2", f"unsend:{oid}:2"
+    ]
     assert snapshot(pub.s) == before
     assert not pub.s.claim()
 
@@ -118,6 +120,9 @@ async def test_existing_cards_stay_static_on_schedule_change(tmp_path, monkeypat
     await pub.sync_queue_card()
     assert edit.await_count == 2
     q.data = f"unsend:{oid}"
+    await pub.callback(q)
+    assert list(publishing.due(s)) == [oid]
+    q.data = f"unsend:{oid}:3"
     await pub.callback(q)
     assert not publishing.due(s)
     assert not s.claim()

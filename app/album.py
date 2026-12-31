@@ -30,6 +30,21 @@ def columns(n):
     return {2: 2, 4: 2, 7: 4, 8: 4, 10: 5}.get(n, 3)
 
 
+def selection_rows(oid, post, draft, rev, prefix=""):
+    items = post["items"]
+    buttons = [
+        button(("✓ " if i["key"] in draft else "＋ ") + str(i["pos"]), f"{prefix}pick{i['pos']}", oid, rev)
+        for i in items
+    ]
+    cols = columns(len(items))
+    rows = [buttons[i : i + cols] for i in range(0, len(items), cols)]
+    origin = items[0].get("origin")
+    if not prefix and origin and post["source"].startswith("-100") and post["source"][4:].isdigit():
+        url = f"https://t.me/c/{post['source'][4:]}/{origin[0]}"
+        rows.append([InlineKeyboardButton(text="Открыть исходный альбом", url=url)])
+    return rows
+
+
 def picker(oid, post, original, payload):
     items = post["items"]
     rev = payload["edit_rev"]
@@ -39,16 +54,7 @@ def picker(oid, post, original, payload):
     proposed = ", ".join(str(i["pos"]) for i in items if i["key"] in original)
     if draft is None:
         return f"{heading}Выбор модели · № {proposed}", keyboard(oid, True, rev)
-    buttons = [
-        button(("✓ " if i["key"] in draft else "＋ ") + str(i["pos"]), f"pick{i['pos']}", oid, rev)
-        for i in items
-    ]
-    cols = columns(len(items))
-    rows = [buttons[i : i + cols] for i in range(0, len(items), cols)]
-    origin = items[0].get("origin")
-    if origin and post["source"].startswith("-100") and post["source"][4:].isdigit():
-        url = f"https://t.me/c/{post['source'][4:]}/{origin[0]}"
-        rows.append([InlineKeyboardButton(text="Открыть исходный альбом", url=url)])
+    rows = selection_rows(oid, post, draft, rev)
     actions = [button("Отмена", "cancel", oid, rev)]
     if draft:
         actions.append(button(f"В канал · {len(draft)}", "publish", oid, rev))
@@ -91,6 +97,19 @@ def sheet(items, preview, thumbs):
     return result.getvalue()
 
 
+async def sheet_media(post, preview, reader, text):
+    missing = [
+        i["pos"]
+        for i in post["items"]
+        if i["kind"] != "photo" or not (preview / i["key"]).is_file()
+    ]
+    thumbs = {}
+    if missing and hasattr(reader, "album_thumbs"):
+        thumbs = await reader.album_thumbs(post, missing)
+    blob = await asyncio.to_thread(sheet, post["items"], preview, thumbs)
+    return InputMediaPhoto(media=BufferedInputFile(blob, filename="album.jpg"), caption=text)
+
+
 async def display(msg, oid, post, original, payload, preview, reader, *, permit, icons=(), scheduled=False):
     text, mark = picker(oid, post, original, payload)
     publication_buttons(mark,oid,payload,icons,scheduled)
@@ -101,16 +120,7 @@ async def display(msg, oid, post, original, payload, preview, reader, *, permit,
             return False
         await msg.edit_caption(caption=text, reply_markup=mark)
         return True
-    missing = [
-        i["pos"]
-        for i in post["items"]
-        if i["kind"] != "photo" or not (preview / i["key"]).is_file()
-    ]
-    thumbs = {}
-    if missing and hasattr(reader, "album_thumbs"):
-        thumbs = await reader.album_thumbs(post, missing)
-    blob = await asyncio.to_thread(sheet, post["items"], preview, thumbs)
-    media = InputMediaPhoto(media=BufferedInputFile(blob, filename="album.jpg"), caption=text)
+    media = await sheet_media(post, preview, reader, text)
     if not await permit():
         return False
     await msg.edit_media(media=media, reply_markup=mark)
@@ -139,11 +149,35 @@ def reaction_pages(icons, top3=None):
             for i in range(0, max(1, len(rest)), 25)]
 
 
+def reaction_rows(oid, payload, icons, prefix=""):
+    from .reactions import token
+
+    rev = payload.get("edit_rev", 0)
+    choice = payload.get("choice", {})
+    selected = choice.get("icons", [])
+    title = " ".join(reaction_caption(v, icons) for v in selected) or "Без реакции"
+    rows = [[button("Реакции · " + title, prefix + "openrx", oid, rev)]]
+    if payload.get("palette"):
+        pages = reaction_pages(icons, choice.get("top3"))
+        page = min(payload.get("rx_page", 0), len(pages)-1)
+        for values in pages[page]:
+            rows.append([
+                button(("✓ " if v in selected else "") + reaction_caption(v, icons),
+                       prefix + token(v) + ("-" if v in selected else "+"), oid, rev)
+                for v in values
+            ])
+        if len(pages) > 1:
+            rows.append([
+                button(f"Страница {i+1}", f"{prefix}rxpage{i}", oid, rev)
+                for i in (page-1, page+1) if 0 <= i < len(pages)])
+        rows.append([button("Без реакции", prefix + "clear", oid, rev),
+                     button("Готово", prefix + "donerx", oid, rev)])
+    return rows
+
+
 def publication_buttons(mark,oid,payload,icons,scheduled):
     """Render only the current revision. Callback payloads contain no Telegram data."""
     rev=payload.get("edit_rev",0)
-    choice=payload.get("choice",{})
-    selected=choice.get("icons",[])
     archive=payload.get("origin")=="archive"
     for row in mark.inline_keyboard:
         for b in row:
@@ -154,23 +188,7 @@ def publication_buttons(mark,oid,payload,icons,scheduled):
             if archive and op=="no":
                 b.text="Не публиковать"
     if icons:
-        from .reactions import token
-        title=" ".join(reaction_caption(v, icons) for v in selected) or "Без реакции"
-        mark.inline_keyboard.append([button("Реакции · "+title,"openrx",oid,rev)])
-        if payload.get("palette"):
-            pages = reaction_pages(icons, choice.get("top3"))
-            page = min(payload.get("rx_page", 0), len(pages)-1)
-            for values in pages[page]:
-                mark.inline_keyboard.append([
-                    button(("✓ " if v in selected else "") + reaction_caption(v, icons),
-                           token(v) + ("-" if v in selected else "+"), oid, rev)
-                    for v in values
-                ])
-            if len(pages) > 1:
-                mark.inline_keyboard.append([
-                    button(f"Страница {i+1}", f"rxpage{i}", oid, rev)
-                    for i in (page-1, page+1) if 0 <= i < len(pages)])
-            mark.inline_keyboard.append([button("Без реакции","clear",oid,rev),button("Готово","donerx",oid,rev)])
+        mark.inline_keyboard.extend(reaction_rows(oid, payload, icons))
     if scheduled and "draft" not in payload:
         mark.inline_keyboard.append([button("Опубликовать сейчас","now",oid,rev)])
     return mark
@@ -180,6 +198,8 @@ def queue_label(card):
     selected = " ".join(card["icons"]) or "Без реакции"
     if not card["enabled"] and card["icons"]:
         selected += " (выкл.)"
+    if card["selected"]:
+        selected += " · № " + ", ".join(map(str, card["selected"]))
     return selected
 
 
@@ -188,6 +208,8 @@ def queue_status(card, oid, plan):
 
     from .store import MOSCOW
 
+    if card["editing"]:
+        return queue_label(card) + " · Пауза до сохранения или отмены изменений"
     when = plan.get(oid)
     if not when:
         return queue_label(card) + " · Пауза"
@@ -195,8 +217,28 @@ def queue_status(card, oid, plan):
     return f"{queue_label(card)} · {label} · Позиция {list(plan).index(oid) + 1} из {len(plan)}"
 
 
-def queued_buttons(oid, label):
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [button("В очереди · " + label, "status", oid, 0)],
-        [button("Отменить публикацию", "unsend", oid, 0)],
-    ])
+def queued_buttons(oid, card, *, post=None, edit=None, icons=()):
+    rev = str(card["rev"])
+    if not card["editing"]:
+        rows = [[button("В очереди · " + queue_label(card), "status", oid, 0)]]
+        if card["editable"]:
+            rows.append([button("Изменить реакции", "qreact", oid, rev)])
+            if card["album"]:
+                rows.append([button("Изменить состав", "qedit", oid, rev)])
+        rows.append([button("Отменить публикацию", "unsend", oid, rev)])
+    else:
+        draft = edit["draft"]
+        label = "Публикация на паузе"
+        if card["album"]:
+            positions = [str(i["pos"]) for i in post["items"] if i["key"] in draft]
+            label += " · № " + ", ".join(positions) if positions else " · Выберите вложения"
+        rows = [[button(label, "status", oid, 0)]]
+        if edit["composition"]:
+            rows.extend(selection_rows(oid, post, draft, rev, "q"))
+        elif card["album"]:
+            rows.append([button("Изменить состав", "qedit", oid, rev)])
+        rows.extend(reaction_rows(oid, edit, icons, "q"))
+        if draft:
+            rows.append([button("Сохранить", "qsave", oid, rev)])
+        rows.append([button("Отменить изменения", "qdiscard", oid, rev)])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
