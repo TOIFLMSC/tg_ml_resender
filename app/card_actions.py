@@ -1,7 +1,7 @@
 """Telegram reaction controls. Navigation never grants publication consent."""
 import json
 
-from . import reactions
+from . import reaction_feedback, reactions
 from .album import keyboard, picker, publication_buttons, reaction_pages
 
 
@@ -22,7 +22,8 @@ def react(s, payload, action, rev):
     current = payload.get("edit_rev", 0)
     if action.startswith("rxpage"):
         page = action.removeprefix("rxpage")
-        if not page.isascii() or not page.isdigit() or int(page) >= len(reaction_pages(reactions.catalog_ids(s))):
+        pages = reaction_pages(reactions.catalog_ids(s), payload.get("choice", {}).get("top3"))
+        if not page.isascii() or not page.isdigit() or int(page) >= len(pages):
             from .store import Conflict
             raise Conflict("Список реакций изменился")
         payload.pop("ui_ack", None)
@@ -66,9 +67,7 @@ def react(s, payload, action, rev):
         else:
             values.remove(icon)
     reactions.allowed(s, values)
-    payload["choice"] = {"origin": "manual", "icons": values,
-                         "predicted": before.get("predicted",before.get("origin")=="model"),
-                         "prediction": before.get("prediction", before.get("icons", []))}
+    payload["choice"] = reaction_feedback.manual(before, values)
     payload["edit_rev"] = current + 1
     if explicit:
         payload.setdefault("rx_floor", current)

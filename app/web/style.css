@@ -310,6 +310,25 @@ main:has(#grid:not([hidden])) #status:empty{display:none}
 #filters{margin:0}
 #scores .line{grid-template-columns:minmax(0,1.45fr) minmax(0,1fr) minmax(0,.8fr);overflow-wrap:anywhere}
 #quality h2{margin-bottom:4px}
+#feedback,#reactionReport{overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+#feedback{margin-block:18px;border-block:1px solid var(--line);padding-block:12px}
+#feedbackWindow{margin:0}
+#feedbackWindow button{padding-inline:10px}
+#feedbackTotal{margin-block:10px;max-width:none}
+#feedbackRates{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,235px),1fr));gap:8px 20px}
+#feedbackRates span{display:block;color:var(--dim)}
+#feedbackMatrix table{width:100%;table-layout:fixed;border-collapse:collapse;text-align:center}
+#feedbackMatrix :is(th,td){padding:8px 4px;border-bottom:1px solid var(--line)}
+#feedbackMatrix ul{list-style:none;padding:0;margin:0}
+#feedbackMatrix li{padding:8px 0;border-bottom:1px solid var(--line)}
+#feedbackMatrix .mobileChanges{display:none}
+#reactionReport .line{grid-template-columns:minmax(0,1fr) minmax(0,1.4fr) minmax(0,2.6fr)}
+@media(max-width:730px){
+ #feedback>.row{flex-wrap:wrap;gap:8px}
+ #feedbackMatrix table{display:none}
+ #feedbackMatrix .mobileChanges{display:block}
+ #reactionReport .line{grid-template-columns:1fr}
+}
 @media(max-width:800px){
  #scores .line{grid-template-columns:1fr;gap:6px;padding-block:14px}
  #resultVotes{gap:6px 14px;font-size:15px}
@@ -334,6 +353,13 @@ main:has(#grid:not([hidden])) #status:empty{display:none}
 .iconChoices img{display:block;object-fit:contain}
 .iconChoices button[aria-pressed],.iconChoices span[role=img]{display:inline-flex;gap:4px;align-items:center}
 .iconChoices small{font-size:14px;font-variant-numeric:tabular-nums}
+.reactionLabel{width:100%;color:var(--accent);font-weight:600}
+.reactionGrid{width:100%;display:flex;flex-wrap:wrap;gap:6px}
+.reactionGrid button{justify-content:center;min-width:46px}
+@media(max-width:375px){
+ .reactionGrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}
+ .reactionGrid button{padding-inline:2px}
+}
 #reactionPalette{margin:0 0 20px;border-block:1px solid var(--line);padding:12px 0}
 #reactionPalette summary{cursor:pointer;font-weight:600}
 #paletteStatus,#paletteHint{font-size:14px;font-weight:400}

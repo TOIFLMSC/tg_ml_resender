@@ -856,7 +856,53 @@ await page.waitForSelector('#roundWait:visible')
 await nav('quality');assert.match(await text('#scores'),/fixture-cpu/)
 // A channel may contain two different animated documents with the same fallback.
 const customIds=['custom:8100000000000000001','custom:8100000000000000002']
-const icons=[{id:'🔥'},...customIds.map((id,n)=>({id,number:n+1,alt:'🔥'}))]
+const image='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+const icons=[{id:'🔥'},...customIds.map((id,n)=>({id,number:n+1,alt:'🔥',image})),{id:'👍'},{id:'❤️'},{id:'✨'}]
+const unsafe='<img src=x onerror=alert(1)>'
+const windowStats={
+ n:10,manual:6,confirmed:4,legacy:2,unpredicted:1,top1:71.4,top1_n:7,top3:75,top3_n:8,
+ exact:50,unchanged:40,second:33.3,second_n:3,custom:{n:2,exact:50},
+ icons:{[customIds[1]]:{predicted:2,selected:3,kept:1},[unsafe]:{predicted:0,selected:1,kept:0}},
+ matrix:{'':{[customIds[1]]:1},'🔥':{'':3,[unsafe]:1}}
+}
+const emptyStats={n:0,manual:0,confirmed:0,legacy:0,unpredicted:0,top1:null,top3:null,top3_n:0,
+ exact:null,unchanged:null,second:null,second_n:0,custom:{n:0,exact:null},icons:{},matrix:{}}
+const profiles={
+ version:'demo',Hybrid:{train:20,n:4,top1:50,top3:75,exact:25,second:null,recall:50,macro:40,coverage:100,
+  custom_n:2,custom_exact:50,decay_days:30,validation:{0:{n:3,exact:0,top3:33.3},30:{n:3,exact:33.3,top3:66.7}}},
+ [unsafe]:{train:3,n:0}
+}
+const previousPublication=await page.evaluate(data=>{
+ const previous=state.publication
+ state.publication={...previous,...data}
+ publication()
+ return previous
+},{icons,feedback:{'25':emptyStats,'50':windowStats,'100':windowStats,all:windowStats},report:profiles})
+assert.equal(await text('#feedbackWindow [aria-pressed=true]'),'50')
+assert.match(await text('#feedbackTotal'),/Решений · 13 .*С прогнозом · 10 .*без прогноза · 1 .*источник · 2/)
+assert.deepEqual(await page.locator('#feedbackRates span').allTextContents(),
+ ['71.4% · решений 7','75% · решений 8','50% · решений 10','40% · решений 10','33.3% · решений 3','50% · решений 2'])
+await click('#feedbackIcons summary')
+await click('#feedbackMatrix summary')
+await click('#reactionReport summary')
+assert.match(await text('#feedbackIcons'),/🔥 №2\s+Предложено · 2 \/ Выбрано · 3\s+Сохранено · 1/)
+assert.match(await text('#reactionReport'),/В тройке · 75%.*30 дней · Выбран.*66.7%/s)
+assert.equal(await page.locator('#feedback img,#reactionReport img').count(),0)
+assert((await text('#feedbackMatrix')).includes(unsafe))
+for(const width of [320,375,768,1280]){
+ await page.setViewportSize({width,height:830})
+ assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
+ assert.equal(await page.locator('#feedbackMatrix table').isVisible(),width>730)
+ assert.match(await text('#feedbackMatrix'),/Без реакции/)
+ if(width<730)assert.match(await text('#feedbackMatrix'),/Без реакции → 🔥 №2 · 1/)
+}
+for(const period of ['25','100','all','50']){
+ await click('#feedbackWindow [data-window="'+period+'"]')
+ assert.match(await text('#feedbackTotal'),period==='25'?/Решений · 0/:/Решений · 13/)
+ if(period==='25')assert.match(await text('#feedbackRates'),/— · решений 0/)
+}
+await page.evaluate(data=>{state.publication=data;publication()},previousPublication)
+assert.equal(await page.locator('#feedback').isVisible(),Boolean(previousPublication.feedback))
 await page.route('**/api/refresh-reactions',r=>r.fulfill({json:{
  palette:{version:'demo',custom:2,manual:customIds,stamp:1771111111},maximum:2,icons
 }}))
@@ -870,6 +916,8 @@ const parts=['Серия A','Серия B','Отдельные'].map((series,i)=
  post:'one',series,items:[{...waitingFixture.items[0],pos:i+1}],ref:'test-'+i,
  choice:{origin:'model',rev:1,icons:['🔥']}
 }))
+parts[0].choice.top3=[customIds[1],'gone',customIds[1],'🔥',customIds[0]]
+parts[1].choice={origin:'manual',rev:2,icons:['❤️'],top3:['👍']}
 await page.route('**/api/preview',r=>r.fulfill({json:{rows:parts,tag:'demo'}}),{times:1})
 await click('#previewBtn')
 await page.waitForFunction(()=>document.querySelectorAll('#preview .entry').length===3)
@@ -881,13 +929,31 @@ assert(await page.locator('#release').isDisabled())
 const paletteButtons=page.locator('.entry .iconChoices').first()
 await paletteButtons.getByText('Заменить').click()
 const special=paletteButtons.getByRole('button',{name:'Особая реакция №2 · 🔥'})
+assert.equal(await page.locator('#paletteSwatches [role=img]').count(),icons.length)
+assert.equal(await paletteButtons.locator('.reactionLabel').innerText(),'Рекомендуем')
+assert.deepEqual(await paletteButtons.locator('[aria-pressed]').evaluateAll(bs=>bs.map(b=>b.title)),
+ ['Особая реакция №2 · 🔥','🔥','Особая реакция №1 · 🔥','👍','❤️','✨'])
+assert(await special.evaluate(b=>document.activeElement===b))
+await page.keyboard.press('Space')
+assert.equal(await special.getAttribute('aria-pressed'),'true')
+await page.keyboard.press('Escape')
+assert.equal(await paletteButtons.locator('[aria-expanded=false]').evaluate(b=>document.activeElement===b),true)
+assert.equal(await paletteButtons.locator('[aria-pressed=true]').count(),1)
+await page.keyboard.press('Enter')
+assert.equal(await special.getAttribute('aria-pressed'),'false')
 await special.click()
 assert.equal(await special.getAttribute('aria-pressed'),'true')
 assert.equal(await paletteButtons.getByRole('button',{name:'Особая реакция №1 · 🔥'}).getAttribute('aria-pressed'),'false')
 if(process.env.SHOTS)await page.screenshot({path:path.join(process.env.SHOTS,'series.png')})
-for(const width of [375,1280]){
+for(const width of [320,375,768,1280]){
  await page.setViewportSize({width,height:830})
  assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
+ assert(await paletteButtons.locator('.reactionGrid').evaluateAll(groups=>groups.every(g=>{
+  const sizes=Array.from(g.children,b=>b.getBoundingClientRect())
+  return sizes.every(r=>r.height>=46&&r.width>=46)&&
+   (innerWidth>375||sizes.every(r=>Math.abs(r.width-sizes[0].width)<1&&r.y===sizes[0].y))
+ })))
+ assert(await special.locator('img').evaluate(img=>img.width===30&&img.height===30))
  if(process.env.SHOTS)await page.locator('#batch').screenshot({path:path.join(process.env.SHOTS,'icons'+width+'.png')})
 }
 let chosen
@@ -899,7 +965,64 @@ await paletteButtons.getByText('Подтвердить').click()
 await page.waitForFunction(()=>document.querySelector('.entry .iconChoices')?.innerText.includes('Ваш выбор'))
 assert.deepEqual(chosen.icons,['🔥',customIds[1]])
 assert(await page.locator('#release').isDisabled())
+const editors=page.locator('.entry .iconChoices')
+await editors.nth(1).getByText('Заменить').click()
+assert.equal(await editors.nth(1).locator('.reactionGrid').first().locator('button').count(),1)
+assert.equal(await editors.nth(1).locator('[aria-pressed=true]').getAttribute('title'),'❤️')
+await page.keyboard.press('Escape')
+await editors.nth(2).getByText('Заменить').click()
+assert.equal(await editors.nth(2).locator('.reactionLabel').count(),0)
+assert.equal(await editors.nth(2).locator('[aria-pressed]').count(),icons.length)
+await page.keyboard.press('Escape')
+const mockFeedback=async (next,hold,received)=>page.route('**/api/state',async r=>{
+ received?.(r.request())
+ const data=await (await r.fetch()).json()
+ const feedback={'25':next,'50':next,'100':next,all:next}
+ if(hold)await hold
+ await r.fulfill({json:{...data,publication:{...data.publication,feedback}}})
+},{times:1})
+await mockFeedback(windowStats)
+await nav('quality')
+await page.waitForFunction(()=>document.querySelector('#feedbackTotal').textContent.includes('Решений · 13'))
+await nav('batch')
+await page.waitForFunction(()=>document.querySelector('#paletteTitle').textContent.includes('Особых 2'))
 await page.unroute('**/api/refresh-reactions')
+await page.route('**/api/preview',r=>r.fulfill({json:{rows:parts,tag:'demo'}}),{times:1})
+await click('#previewBtn')
+await page.waitForSelector('.entry .iconChoices')
+const holdChoice=async index=>{
+ let release,received
+ const delayed=new Promise(resolve=>{release=resolve})
+ const sent=new Promise(resolve=>{received=resolve})
+ await page.route('**/api/choose-reaction',async r=>{
+  received()
+  await delayed
+  await r.fulfill({json:{origin:'manual',rev:3,icons:[]}})
+ },{times:1})
+ await editors.nth(index).getByText('Без реакции').click()
+ await sent
+ return release
+}
+const releaseChoice=await holdChoice(2)
+const releaseOther=await holdChoice(1)
+await nav('quality')
+assert.match(await text('#feedbackTotal'),/Решений · 13/)
+let releaseOlder,receivedOlder
+const older=new Promise(resolve=>{releaseOlder=resolve})
+const requested=new Promise(resolve=>{receivedOlder=resolve})
+await mockFeedback({...windowStats,n:11,manual:7,top1_n:8,top1:75},older,receivedOlder)
+releaseChoice()
+const earlier=await requested
+await mockFeedback({...windowStats,n:12,manual:8,top1_n:9,top1:77.8})
+releaseOther()
+await page.waitForFunction(()=>document.querySelector('#feedbackTotal').textContent.includes('Решений · 15'))
+releaseOlder()
+await earlier.response()
+await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))
+assert.match(await text('#feedbackTotal'),/Решений · 15/)
+assert.equal(await page.locator('#feedbackRates span').first().innerText(),'77.8% · решений 9')
+assert.equal(await page.evaluate(()=>feedbackChanged),false)
+await page.unroute('**/api/state')
 
 assert.deepEqual(errors,[])
 await nav('stream')

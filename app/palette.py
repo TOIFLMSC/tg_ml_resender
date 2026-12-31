@@ -9,7 +9,7 @@ import time
 from telethon import functions, types
 from telethon.errors import FloodWaitError, RPCError
 
-from . import emoji_art, publishing, reactions
+from . import emoji_art, publishing, reaction_feedback, reactions
 from .store import Conflict, dump
 
 
@@ -153,11 +153,10 @@ def install(s, icons, cap):
 
         def clear(choice):
             return {
+                **reaction_feedback.manual(choice, []),
                 "origin": "unavailable",
-                "icons": [],
                 "rev": choice.get("rev", 0) + 1,
                 "previous": choice["icons"],
-                "prediction": choice.get("prediction", []),
             }
 
         for key, raw in s.db.execute(
@@ -273,8 +272,7 @@ def snapshot(s):
     compared = [
         r
         for r in rows
-        if "prediction" in r
-        and r.get("predicted", True)
+        if reaction_feedback.reliable(r)
         and custom.intersection(r["icons"] + r["prediction"])
     ]
     hits = sum(set(r["icons"]) & custom == set(r["prediction"]) & custom for r in compared)

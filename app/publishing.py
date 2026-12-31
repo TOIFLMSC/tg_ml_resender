@@ -7,6 +7,7 @@ import secrets
 import time
 from datetime import datetime
 
+from . import reaction_feedback
 from .store import MOSCOW, Conflict, dump, series_rows
 
 START_RATE = 15
@@ -372,6 +373,7 @@ def status(s, coverage=False):
         "model": s.get("reaction_model", "Hybrid"),
         "inventory": s.get("reaction_inventory", {}),
         "report": s.get("reaction_report", {}),
+        "feedback": reaction_feedback.status(s),
         **palette.snapshot(s),
     }
 
@@ -390,19 +392,7 @@ def edit_choice(s, data):
 
 
 def label(s, post, items, choice):
-    if choice.get("origin") == "manual":
-        s.event(
-            post,
-            "reaction-label",
-            {
-                "keys": [i["key"] for i in items],
-                "post": post,
-                "stamp": int(time.time()),
-                "icons": choice["icons"],
-                "prediction": choice.get("prediction", []),
-                "predicted": choice.get("predicted",bool(choice.get("prediction"))),
-            },
-        )
+    reaction_feedback.record(s, post, items, choice)
 
 
 def cancel(s, oid, control=None):
@@ -420,6 +410,7 @@ def restore(s, oid):
     if not row or json.loads(row["payload"]).get("origin") != "archive":
         raise Conflict("Возврат недоступен")
     s.post(row["post"])
+    reaction_feedback.recover(s, returning=oid)
     s.event(row["post"], "return", {"offer": oid})
     s.db.execute("DELETE FROM offers WHERE id=?", (oid,))
 

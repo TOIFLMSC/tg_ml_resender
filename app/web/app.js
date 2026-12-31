@@ -1607,6 +1607,7 @@ async function refreshPalette(signal){
   if(!signal.aborted)$('paletteStatus').textContent='Показан сохранённый список'
  }
 }
+let feedbackChanged=false,feedbackRequest=0
 function editIcons(block,row){
  const p=state.publication
  if(!row.choice||!p)return
@@ -1617,33 +1618,72 @@ function editIcons(block,row){
  let picked=[...row.choice.icons],open=false
  const controls=document.createElement('div');controls.className='iconChoices'
  block.append(controls)
- function render(){
+ const available=new Map(p.icons.map(icon=>[icon.id,icon]))
+ function render(focus){
   const head=document.createElement('span')
   head.textContent=({empty:'Без подсказки',manual:'Ваш выбор',model:'Прогноз модели',unavailable:'Реакция удалена · без реакции'})[row.choice.origin]||'Реакции'
   controls.replaceChildren(head)
-  for(const icon of p.icons){
-   if(!open&&!picked.includes(icon.id))continue
-   const b=shelfButton(controls,'',()=>{
-    if(!open){open=true;render();return}
-    if(picked.includes(icon.id))picked=picked.filter(x=>x!==icon.id)
-    else if(p.maximum===1)picked=[icon.id]
-    else if(picked.length<p.maximum)picked.push(icon.id)
-    else throw Error('Сначала снимите одну из двух реакций')
-    render();controls.children[1+p.icons.indexOf(icon)].focus()
-   })
-   swatch(b,icon);b.setAttribute('aria-pressed',picked.includes(icon.id))
+  const ranked=Array.isArray(row.choice.top3)?row.choice.top3:[]
+  const recommended=[...new Set(ranked.filter(id=>available.has(id)))].slice(0,3)
+  const rest=p.icons.map(icon=>icon.id).filter(id=>!recommended.includes(id))
+  let active
+  function buttons(parent,ids){
+   for(const id of ids){
+    const b=shelfButton(parent,'',()=>{
+     if(!open)open=true
+     else if(picked.includes(id))picked=picked.filter(x=>x!==id)
+     else if(p.maximum===1)picked=[id]
+     else if(picked.length<p.maximum)picked.push(id)
+     else throw Error('Сначала снимите одну из двух реакций')
+     render(id)
+    })
+    swatch(b,available.get(id));b.setAttribute('aria-pressed',picked.includes(id))
+    if(id===focus)active=b
+   }
   }
+  if(open){
+   if(recommended.length){
+    const label=document.createElement('b')
+    label.textContent='Рекомендуем';label.className='reactionLabel'
+    controls.append(label)
+   }
+   for(const ids of [recommended,rest]){
+    if(!ids.length)continue
+    const group=document.createElement('div')
+    group.className='reactionGrid'
+    group.setAttribute('role','group')
+    group.setAttribute('aria-label',ids===recommended?'Рекомендуем':'Реакции канала')
+    controls.append(group);buttons(group,ids)
+   }
+  }else buttons(controls,picked.filter(id=>available.has(id)))
   if(!permitted('delivery')){for(const b of controls.querySelectorAll('button'))b.disabled=true;return}
-  shelfButton(controls,open?'Скрыть варианты':picked.length?'Заменить':'Выбрать',()=>{open=!open;render()})
+  const toggle=shelfButton(controls,open?'Скрыть варианты':picked.length?'Заменить':'Выбрать',()=>{
+   open=!open;render(open?recommended[0]||rest[0]:null)
+  })
+  toggle.setAttribute('aria-expanded',open)
   const save=async values=>{
    const rev=listRevision
-   const choice=await request('choose-reaction',{ref:row.ref,rev:row.choice.rev,icons:values})
-   if(rev!==listRevision)return
-   row.choice=choice;picked=choice.icons;open=false;render();tag='';$('release').disabled=true
+   const buttons=controls.querySelectorAll('button')
+   for(const b of buttons)b.disabled=true
+   try{
+    const choice=await request('choose-reaction',{ref:row.ref,rev:row.choice.rev,icons:values})
+    feedbackChanged=true
+    if(location.hash==='#quality')refreshFeedback()
+    if(rev!==listRevision)return
+    row.choice=choice;picked=[...choice.icons];open=false;render(null);tag='';$('release').disabled=true
+   }finally{
+    for(const b of buttons)b.disabled=false
+   }
    $('batchHint').textContent='Выбор сохранён. Обновите состав перед отправкой.'
   }
   if(picked.length)shelfButton(controls,'Подтвердить',()=>save(picked))
   shelfButton(controls,'Без реакции',()=>save([]))
+  if(focus!==undefined)(active||toggle).focus()
+ }
+ controls.onkeydown=e=>{
+  if(e.key==='Escape'&&open&&!controls.querySelector('button:disabled')){
+   e.preventDefault();open=false;picked=[...row.choice.icons];render(null)
+  }
  }
  render()
 }
@@ -1763,10 +1803,90 @@ function pubConfig(){
  }
  return c
 }
+const reactionPercent=n=>n==null?'—':n+'%'
+const reactionRate=(value,n)=>reactionPercent(value)+(n==null?'':' · решений '+n)
+function feedbackMatrix(matrix,label){
+ const rows=Object.entries(matrix)
+ const targets=[...new Set(rows.flatMap(([,changes])=>Object.keys(changes)))]
+ if(!targets.length)return 'Замен пока нет.'
+ const list=rows.flatMap(([from,changes])=>Object.entries(changes).map(([to,count])=>
+  '<li>'+safe(label(from))+' → '+safe(label(to))+' · '+safe(count)+'</li>')).join('')
+ if(targets.length>6)return '<ul>'+list+'</ul>'
+ const header=targets.map(to=>'<th scope="col">'+safe(label(to))+'</th>').join('')
+ const body=rows.map(([from,changes])=>'<tr><th scope="row">'+safe(label(from))+'</th>'+
+  targets.map(to=>'<td>'+safe(changes[to]??'—')+'</td>').join('')+'</tr>').join('')
+ return '<table><thead><tr><th>Было → Стало</th>'+header+'</tr></thead><tbody>'+body+
+  '</tbody></table><ul class="mobileChanges">'+list+'</ul>'
+}
+async function refreshFeedback(){
+ const revision=++feedbackRequest
+ const p=state.publication
+ feedbackChanged=false
+ try{
+  const {publication}=await request('state')
+  if(revision!==feedbackRequest||state.publication!==p||feedbackChanged)return
+  p.feedback=publication.feedback
+  reactionFeedback(p)
+ }catch{
+  if(revision!==feedbackRequest||state.publication!==p)return
+  feedbackChanged=true
+  if(location.hash==='#quality')notice('Не удалось обновить статистику реакций. Обновите состояние.')
+ }
+}
+function reactionFeedback(p){
+ const selected=$('feedbackWindow').querySelector('[aria-pressed=true]').dataset.window
+ const f=p?.feedback?.[selected]
+ $('feedback').hidden=!f
+ const total=f?f.n+f.legacy+f.unpredicted:0
+ $('feedbackTotal').textContent=f?'Решений · '+total+' / С прогнозом · '+f.n+
+  ' / Вручную · '+f.manual+' / Подтверждено · '+f.confirmed+
+  ' / Пропущено без прогноза · '+f.unpredicted+' / Неизвестен источник · '+f.legacy:''
+ const rates=f?[
+  ['Первая (top‑1)',f.top1,f.top1_n??f.n],['В тройке (top‑3)',f.top3,f.top3_n],
+  ['Полное совпадение',f.exact,f.n],['Не меняли',f.unchanged,f.n],
+  ['Верная вторая',f.second,f.second_n],['Особые · точное совпадение',f.custom?.exact,f.custom?.n]
+ ]:[]
+ $('feedbackRates').innerHTML=rates.map(([name,value,n])=>
+  '<div><b>'+safe(name)+'</b><span>'+safe(reactionRate(value,n))+'</span></div>').join('')
+ const icons=new Map((p?.icons||[]).map(icon=>[icon.id,icon]))
+ function label(id){
+  if(!id)return 'Без реакции'
+  if(!id.startsWith('custom:'))return id
+  const icon=icons.get(id)
+  return icon?.number?((icon.alt||'')+' №'+icon.number).trim():'Особая · '+id.slice(7)
+ }
+ const entries=Object.entries(f?.icons||{})
+ $('feedbackIcons').querySelector('div').innerHTML=entries.map(([id,r])=>
+  line(label(id),'Предложено · '+r.predicted+' / Выбрано · '+r.selected,'Сохранено · '+r.kept)).join('')||
+  'Пока нет сравнений.'
+ $('feedbackMatrix').querySelector('div').innerHTML=f?feedbackMatrix(f.matrix||{},label):''
+}
+for(const button of $('feedbackWindow').children)button.onclick=()=>{
+ for(const b of $('feedbackWindow').children)b.setAttribute('aria-pressed',b===button)
+ reactionFeedback(state.publication)
+}
+function reactionProfile(name,r){
+ const pc=reactionPercent
+ const metrics=r.n?[
+  'Полное совпадение · '+pc(r.exact),'Первая · '+pc(r.top1),
+  ...(r.top3!==undefined?['В тройке · '+pc(r.top3)]:[]),
+  'Вторая · '+pc(r.second),'Полнота · '+pc(r.recall),'Macro F1 · '+pc(r.macro),
+  'С прогнозом · '+pc(r.coverage),
+  ...(r.custom_n!==undefined?['Особые · '+reactionRate(r.custom_exact,r.custom_n)]:[])
+ ].join(' / '):'Мало данных'
+ const result=line(name,'Обучение · '+r.train+' / Проверка · '+r.n,metrics)
+ const validation=Object.entries(r.validation||{})
+ if(!validation.length)return result
+ return result+'<details><summary>Сравнение профилей · '+safe(name)+'</summary>'+
+  validation.map(([days,v])=>line((days==='0'?'Без затухания':days+' дней')+
+   (String(r.decay_days)===days?' · Выбран':''),'Проверка · '+v.n,
+   'Полное совпадение · '+pc(v.exact)+' / В тройке · '+pc(v.top3))).join('')+'</details>'
+}
 let checkInventory
 function publication(){
  clearTimeout(checkInventory)
  const p=state.publication
+ reactionFeedback(p)
  if(!p)return
  $('mode').onchange=()=>{$('versionLine').hidden=$('thresholdLine').hidden=$('mode').value!=='auto'}
  $('mode').onchange()
@@ -1815,11 +1935,10 @@ function publication(){
  $('historyInfo').textContent=inv.state==='done'?'Личных примеров · '+inv.matched+' / Пар · '+inv.pairs+' / Значков · '+p.icons.length+' / Пропущено · '+inv.skipped:
  inv.state==='running'?'Проверено постов · '+(inv.checked||0)+' из '+(inv.total||'…')+(inv.retry>Date.now()/1000?' · Пауза Telegram до '+new Date(inv.retry*1000).toLocaleTimeString('ru'):''):
  inv.state?'Сбор остановлен. Проверьте подключение Telegram.':'История ещё не собрана.'
- const pc=n=>n==null?'—':n+'%'
  $('customReport').textContent=p.palette?.custom?
-  'Особые эмодзи · '+p.palette.custom+' / Совпадений с ручным выбором · '+
+  'Особые эмодзи · '+p.palette.custom+' / Совпадений с выбором · '+
   (p.palette.compared?p.palette.hits+' из '+p.palette.compared:'пока нет сравнений'):''
- $('reactionReport').innerHTML=Object.entries(p.report).filter(([n])=>n!=='version').map(([n,r])=>line(n,'Обучение · '+r.train+' / Проверка · '+r.n,r.n?'Полное совпадение · '+pc(r.exact)+' / Первая · '+pc(r.top1)+' / Вторая · '+pc(r.second)+' / Полнота · '+pc(r.recall)+' / Macro F1 · '+pc(r.macro)+' / С прогнозом · '+pc(r.coverage):'Мало данных')).join('')
+ $('reactionReport').innerHTML=Object.entries(p.report||{}).filter(([n])=>n!=='version').map(([n,r])=>reactionProfile(n,r)).join('')
 }
 action('collectReactions',async()=>{
  await request('inventory-reactions',{})
@@ -2009,7 +2128,10 @@ function view(){
  document.querySelectorAll('nav a').forEach(a=>{if(a.hash==='#'+(['collection','dataset'].includes(name)?'stream':name))a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')})
  document.querySelectorAll('.flowTabs a').forEach(a=>a.hash==='#'+name?a.setAttribute('aria-current','page'):a.removeAttribute('aria-current'))
  refreshFlow()
- if(name==='quality'){resultProgress();publication()}
+ if(name==='quality'){
+  resultProgress();publication()
+  if(feedbackChanged)refreshFeedback()
+ }
  clearMedia();invalidate()
  paletteSync?.abort()
  for(const image of motionCache.values())image.then(url=>{if(url)URL.revokeObjectURL(url)})
