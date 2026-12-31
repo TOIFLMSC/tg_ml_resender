@@ -3,11 +3,15 @@
 import json
 from collections import deque
 
-from . import clips
+from . import active_learning, clips
 
 
 def enabled(store):
     return store.get("parallel", False) and store.get("mode", "closed") != "auto"
+
+
+def active(store):
+    return enabled(store) and store.get("active_learning", False)
 
 
 def targets(store):
@@ -26,6 +30,7 @@ def available(store, items):
 
 def window(store):
     """Preserve the already issued order while new channels or previews arrive."""
+    learning = active(store)
     used = {
         r[0]
         for r in store.db.execute("""
@@ -37,7 +42,19 @@ def window(store):
     supports = store.get("supports", ["photo", "video"])
     channels = {}
     by_id = {}
+    media = {}
     excluded = set()
+    if learning:
+        # A prior Telegram decision also disqualifies an otherwise unrated duplicate.
+        used.update(r[0] for r in store.db.execute("""
+            SELECT json_extract(i.value,'$.key') FROM posts p,json_each(p.items) i
+            WHERE EXISTS(SELECT 1 FROM events WHERE post=p.id AND kind='telegram')
+        """))
+        excluded.update(r[0] for r in store.db.execute("""
+            SELECT post FROM events WHERE kind='telegram'
+            UNION SELECT post FROM predictions WHERE blind=0
+            AND version IN (SELECT value FROM json_each(?))
+        """, (json.dumps(store.get("panel", [])),)))
     for post, source, raw in store.db.execute("""
         SELECT id,source,items FROM posts p WHERE history=0 AND invalid=0 AND review IS NULL
         AND NOT EXISTS(SELECT 1 FROM offers WHERE post=p.id)
@@ -46,6 +63,8 @@ def window(store):
     """):
         items = json.loads(raw)
         keys = {it["key"] for it in items}
+        if post in excluded:
+            continue
         if any(("photo" if i["kind"] == "photo" else "video") not in supports for i in items):
             excluded.add(post)
             continue
@@ -55,6 +74,8 @@ def window(store):
         if not available(store, items):
             continue
         by_id[post] = (source, keys)
+        if learning:
+            media[post] = items
         channels.setdefault(source, deque()).append(post)
 
     order = []
@@ -80,6 +101,10 @@ def window(store):
         if len(order) >= remaining:
             break
         take(post)
+    if learning:
+        # Keep a pending forecast request ahead of later duplicates.
+        for post in store.get(active_learning.pool_key(store), {}).get("pool", []):
+            take(post)
     turns = deque(sorted(channels, key=lambda s: (s <= last, s)))
     while turns:
         source = turns.popleft()
@@ -89,6 +114,8 @@ def window(store):
             take(q.popleft())
         if q:
             turns.append(source)
+    if learning:
+        return active_learning.deck(store, order, media, remaining), len(order), excluded
     return order[:remaining], len(order), excluded
 
 
@@ -113,15 +140,22 @@ def jobs(store):
             (store.get("round", 1),),
         )
     ]
+    queued = store.get("lineup", [])
+    if active(store):
+        pool = store.get(active_learning.pool_key(store), {})
+        if pool.get("panel") == panel:
+            queued += pool["pool"]
+    requested = posts + queued
+    done = {post: set() for post in requested}
+    for post, version in store.db.execute(
+        """SELECT post,version FROM predictions WHERE blind=1
+           AND post IN (SELECT value FROM json_each(?))""",
+        (json.dumps(requested),),
+    ):
+        done[post].add(version)
     work = {}
-    for post in posts + store.get("lineup", []):
-        done = {
-            r[0]
-            for r in store.db.execute(
-                "SELECT version FROM predictions WHERE post=? AND blind=1", (post,)
-            )
-        }
-        missing = [v for v in panel if v not in done]
+    for post in requested:
+        missing = [v for v in panel if v not in done[post]]
         if missing:
             work[post] = missing
     return work
@@ -132,11 +166,26 @@ def progress(store):
     size = store.flow.limits["round_posts"]
     remaining = max(0, size - store.reviewed())
     planned = min(remaining, len(store.get("lineup", [])))
-    missing = sum(len(group) for group in jobs(store).values())
-    return {
+    work = jobs(store)
+    learning = active(store)
+    pool = store.get(active_learning.pool_key(store), {}) if learning else {}
+    if pool.get("panel") != panel:
+        pool = {}
+    candidates = set(pool.get("pool", ()))
+    missing = sum(len(group) for post, group in work.items() if post not in candidates)
+    result = {
         "done": (size - remaining + planned) * len(panel) - missing,
         "total": size * len(panel),
         "prepared": planned,
         "ahead": max(0, store.get("prepared", 0) - remaining),
         "target": targets(store)[1],
     }
+    if learning:
+        result.update(
+            active=True,
+            pool=len(candidates),
+            pool_ready=pool.get("ready", 0),
+            can_shrink=bool(panel and 0 < size - remaining < size and not planned
+                            and not missing and not pool.get("ready")),
+        )
+    return result

@@ -780,7 +780,7 @@ async function pollRound(){
   const fresh=await request('state?scope=round',null,controller.signal)
   if(waitRequest!==controller||!waitingHere())return
   if(fresh.round!==state.round){
-   if(state.reviewed>=state.round_limit){
+   if(state.reviewed>=state.round_limit||state.progress?.can_shrink){
     const result=await request('state',null,controller.signal)
     if(waitRequest===controller&&waitingHere())showResults(result,'#round')
    }else await load('Раунд изменился')
@@ -810,9 +810,20 @@ document.addEventListener('visibilitychange',()=>{
  if(document.hidden)stopWaiting()
  else if(waitingHere())pollRound()
 })
+const waitingForAudit=p=>p?.audit||(p?.can_shrink&&p.total==null)
 function renderPreparation(w){
  const remaining=state.round_limit-state.reviewed
  const prog=state.progress
+ if(waitingForAudit(prog)){
+  $('prepTitle').textContent='Мини-сверка · доступные посты оценены'
+  $('prepNote').textContent='Можно завершить раунд сейчас или дождаться новых постов.'
+  for(const id of ['modelMeter','fitList','forecastCaption','forecastBar','prepWhy','previousRound'])$(id).hidden=true
+  $('queueCount').parentElement.hidden=true
+  $('fitNote').textContent=$('prepError').textContent=''
+  $('prepTime').textContent='Автообновление каждые 5 с'
+  $('prepRetry').disabled=false
+  return
+ }
  const confirmed=state.panel.length>0
  const missing=!w.sources&&!w.queued
  const paused=w.mode==='paused'
@@ -1098,9 +1109,22 @@ function countVotes(){
  $('roundBar').max=state.round_limit
  $('roundBar').value=state.reviewed
  const p=state.progress
- $('roundStats').hidden=!p||!state.current
- if(p)$('roundStats').textContent='Прогнозы '+p.done+' из '+p.total+' · В запасе '+p.ahead+' из '+p.target+' постов'
+ $('roundStats').hidden=!p||waitingForAudit(p)||(!state.current&&!p.active)
+ if(!$('roundStats').hidden)$('roundStats').textContent='Прогнозы '+p.done+' из '+p.total+' · В запасе '+p.ahead+' из '+p.target+' постов'+
+  (p.active?' · Активный выбор · Готово кандидатов '+p.pool_ready+' из '+p.pool:'')
+ $('shrink').hidden=!p?.can_shrink||!permitted('collection')
+ $('activeLearning').disabled=!permitted('delivery')||!p||waitingForAudit(p)||state.reviewed>0
 }
+action('shrink',async()=>{
+ const number=state.round
+ if(!permitted('collection')||!state.progress?.can_shrink||!confirm('Завершить раунд '+number+' по '+state.reviewed+' оценённым постам?'))return
+ stopWaiting()
+ try{
+  await request('shrink',{round:number})
+  const fresh=await request('state')
+  if(state.round===number)showResults(fresh,'#round')
+ }finally{scheduleWait()}
+})
 function commitPrevious(){
  const last=lastReview()
  if(!last)return
@@ -1430,7 +1454,7 @@ $('previousRound').querySelector('a').onclick=()=>metrics()
 function showResults(fresh,origin){
  savedDrafts.clear()
  draft=null
- for(const key of ['round_limit','round','panel','current','reviewed','total','waiting','progress','upcoming','metrics','last_result','versions']){
+ for(const key of ['round_limit','round','panel','current','reviewed','total','waiting','progress','upcoming','metrics','last_result','versions','selection','active_learning','automation','quality']){
   state[key]=fresh[key]
  }
  modelOptions($('model').value)
@@ -1446,8 +1470,8 @@ function showResults(fresh,origin){
 }
 function resultProgress(){
  const p=state.progress,w=state.waiting,ready=!!state.panel?.length
- $('nextFit').hidden=!p
- if(!p)return
+ $('nextFit').hidden=!p||waitingForAudit(p)
+ if($('nextFit').hidden)return
  const n=ready?state.panel.length:w?.models||0
  const count=ready?n:w?.trained||0
  $('nextFit').classList.toggle('ready',ready)
@@ -1482,6 +1506,8 @@ async function updateProgress(){
 setInterval(updateProgress,5000)
 function metrics(){
  resultProgress()
+ shadowReport()
+ qualityOverview()
  const last=state.last_result
  const summary=last?.summary
  $('resultScope').hidden=!summary
@@ -1491,6 +1517,7 @@ function metrics(){
  let kind=''
  function draw(){
   const latest=summary&&$('resultScope').value==='last'
+  const sample=latest&&({active:'Активный выбор',audit:'Мини-сверка',dependent:'Повторная выборка после активного отбора'})[summary.sample]
   $('resultTitle').textContent=latest?'Итоги раунда '+summary.round:'Сравнение моделей'
   $('resultVotes').hidden=!latest
   if(latest){
@@ -1498,6 +1525,11 @@ function metrics(){
     'Понравилось · '+summary.yes,'Не понравилось · '+summary.no,'Пропущено · '+summary.skip].map(label=>{
     const span=document.createElement('span');span.textContent=label;return span
    }))
+   if(sample){
+    const note=document.createElement('small')
+    note.textContent=sample+' · раунд не входит в независимые метрики.'
+    $('resultVotes').append(note)
+   }
   }
   const data=latest?last.metrics:state.metrics
   for(const b of $('filters').children)b.setAttribute('aria-pressed',b.value===kind)
@@ -1509,7 +1541,8 @@ function metrics(){
    const pct=(a,b)=>b?Math.round(100*a/b)+'%':'—'
    return '<div class="line"><b>'+safe(version)+'<small>Порог '+state.threshold+' · Полнота '+pct(hits,total)+' · Точность '+pct(hits,picked.length)+'</small></b><span>В топ-'+k+' найдено '+found+' из '+total+' понравившихся</span><span>Вне топа · '+(total-found)+'<small>Размечено вложений · '+all.length+'</small></span></div>'
   })
-  $('scores').innerHTML=scores.join('')||(kind?'Нет оценок для этого типа медиа.':'Для сравнения нужны прогнозы до сверки и завершённый раунд.')
+  $('scores').innerHTML=sample?'Независимые метрики доступны в разделе «Все раунды».':
+   scores.join('')||(kind?'Нет оценок для этого типа медиа.':'Для сравнения нужны прогнозы до сверки и завершённый раунд.')
  }
  for(const [k,label] of [['','Все'],['photo','Фото'],['video','Видео'],['animation','GIF']]){
   const b=document.createElement('button')
@@ -1888,7 +1921,18 @@ function publication(){
  const p=state.publication
  reactionFeedback(p)
  if(!p)return
- $('mode').onchange=()=>{$('versionLine').hidden=$('thresholdLine').hidden=$('mode').value!=='auto'}
+ $('mode').onchange=()=>{
+  const mode=$('mode').value
+  const automatic=mode==='auto'||mode==='hybrid'
+  $('versionLine').hidden=$('thresholdLine').hidden=!automatic
+  $('shadowSettings').hidden=mode!=='shadow'
+  $('activeSettings').hidden=typeof state.active_learning!=='boolean'||!['review','shadow'].includes(mode)
+  $('activeLearning').disabled=!permitted('delivery')||!state.progress||waitingForAudit(state.progress)||state.reviewed>0
+  $('automationSettings').hidden=!automatic||!state.automation
+  $('videoThreshold').disabled=mode==='hybrid'||!permitted('delivery')
+  $('autoHint').textContent=mode==='hybrid'?'Фото отбирает модель. Посты с видео и GIF целиком идут на ручную сверку.':
+   'Модель отбирает фото и видео по отдельным порогам. В мини-сверке проверяются пропуски.'
+ }
  $('mode').onchange()
  $('quota').textContent='За сегодня · '+p.today+' из '+p.limits.daily+' · МСК'
  $('reactionModel').value=p.model
@@ -1944,13 +1988,69 @@ action('collectReactions',async()=>{
  await request('inventory-reactions',{})
  await load('Начат сбор личных реакций')
 })
+const strategies={
+ 'siglip-cuda-v1':'SigLIP','dino-cpu':'DINO','siglip-dino':'Среднее SigLIP и DINO',
+ top20:'Топ-20 · 40%',hybrid:'Гибрид · SigLIP и все видео'
+}
+const shadowDefaults={'siglip-cuda-v1':47,'dino-cpu':41,'siglip-dino':46,top20:46,hybrid:47,video:70}
+function shadowLimits(){
+ const config=state.selection?.config
+ return Object.fromEntries(Object.entries(shadowDefaults).map(([key,value])=>
+  [key,(key==='video'?config?.video:config?.cuts?.[key])??value]))
+}
+function shadowSettings(){
+ const mode=$('mode')
+ const option=mode.querySelector('[value=shadow]')
+ if(!state.selection)option?.remove()
+ else if(!option)mode.add(new Option('Теневой · мои лайки','shadow'),mode.querySelector('[value=auto]'))
+ mode.value=state.mode==='review'&&state.selection?.config?.shadow?'shadow':state.mode
+ const limits=shadowLimits()
+ $('shadowCuts').replaceChildren()
+ if(!state.selection)return
+ for(const [key,value] of Object.entries(limits)){
+  const label=document.createElement('label')
+  label.textContent=key==='video'?'Видео и GIF · все стратегии':strategies[key]+' · фото'
+  const input=document.createElement('input')
+  input.type='number';input.min=0;input.max=100;input.required=true;input.name=key;input.value=value
+  input.disabled=!permitted('delivery')
+  label.append(input);$('shadowCuts').append(label)
+ }
+}
+function setAutomation(policy){
+ $('videoThreshold').value=policy.video
+ $('miniSize').value=policy.mini
+ $('diverseSources').checked=policy.diverse
+}
+function automationSettings(){
+ const config=state.automation,mode=$('mode')
+ const option=mode.querySelector('[value=hybrid]')
+ if(!config)option?.remove()
+ else if(!option)mode.add(new Option('Гибрид · видео вручную','hybrid'))
+ if(state.mode==='auto'&&config?.hybrid)mode.value='hybrid'
+ $('activeLearning').checked=!!state.active_learning
+ $('previousPolicy').hidden=!config?.previous
+ $('previousInfo').textContent=config?.previous?'Предыдущая версия · '+config.previous.model:''
+ if(config)setAutomation(config)
+}
+action('restorePolicy',()=>{
+ const policy=state.automation?.previous
+ if(!policy||!permitted('delivery'))return
+ if(!state.versions.includes(policy.model))throw Error('Предыдущая версия недоступна.')
+ $('mode').value=policy.hybrid?'hybrid':'auto'
+ $('mode').onchange()
+ $('model').value=policy.model
+ $('autoThreshold').value=policy.threshold
+ $('autoThreshold').oninput()
+ setAutomation(policy)
+ $('previousInfo').textContent='Настройки подставлены. Для применения нажмите «Сохранить настройки».'
+})
 function stream(){
  const starts=new Set(state.training.map(id=>state.training_dates[id]||state.default_day))
  const first=[...starts][0]
  $('history').textContent=starts.size>1?'Разные даты начала · МСК':first?'С '+first.split('-').reverse().join('.')+' · МСК':'Каналы не выбраны'
  $('total').textContent='Постов в истории · '+state.history+' / Новых · '+state.total+' / Пропущено · '+state.skipped+(state.issues.length?' / Ошибки · '+state.issues.join(', '):'')
  $('worker').textContent=state.worker?'Последняя связь · '+new Date(state.worker*1000).toLocaleString('ru'):'Нет связи'
- $('mode').value=state.mode;$('only').checked=state.footer_only
+ shadowSettings();automationSettings();$('only').checked=state.footer_only
  modelOptions(state.model)
  publication();$('autoThreshold').value=state.threshold
  $('autoThreshold').oninput=()=>$('autoValue').textContent=$('autoThreshold').value;$('autoThreshold').oninput()
@@ -1958,13 +2058,127 @@ function stream(){
  $('offers').innerHTML=state.offers.map(o=>'<div class="line"><b>'+safe(labels[o.state])+'</b><span>'+new Date(o.updated*1000).toLocaleString('ru')+'</span><small>'+safe(o.error||o.id)+'</small></div>').join('')||'Предложения ещё не отправлялись.'
 }
 action('settings',async()=>{
- if($('mode').value!=='closed'&&!confirm('Разрешить выдачу в канал проверки с выбранными настройками?'))return
- await request('settings',{publication:pubConfig(),reaction_model:$('reactionModel').value,model:$('model').value,mode:$('mode').value,threshold:+$('autoThreshold').value,footer_only:$('only').checked})
+ const mode=$('mode').value
+ const data={publication:pubConfig(),reaction_model:$('reactionModel').value,model:$('model').value,
+  mode,threshold:+$('autoThreshold').value,footer_only:$('only').checked}
+ if(mode==='shadow'){
+  const limits=shadowLimits(),cuts={}
+  for(const input of $('shadowCuts').querySelectorAll('input')){
+   if(!input.reportValidity())return
+   cuts[input.name]=input.valueAsNumber
+  }
+  if(Object.keys(shadowDefaults).some(key=>cuts[key]!==limits[key]))data.cuts=cuts
+ }
+ const active=$('activeLearning')
+ if(!active.disabled&&!$('activeSettings').hidden&&active.checked!==state.active_learning)data.active_learning=active.checked
+ if(state.automation&&['auto','hybrid'].includes(mode)){
+  if(!$('videoThreshold').reportValidity()||!$('miniSize').reportValidity())return
+  data.automation={video:$('videoThreshold').valueAsNumber,mini:$('miniSize').valueAsNumber,diverse:$('diverseSources').checked}
+ }
+ if(mode!=='closed'&&!confirm('Разрешить выдачу в канал проверки с выбранными настройками?'))return
+ await request('settings',data)
  await load('Настройки сохранены')
 })
 const fmt=n=>Number(n).toLocaleString('ru')
 const bytes=n=>n>=1e9?(n/1e9).toFixed(2)+' ГБ':n>=1e6?(n/1e6).toFixed(1)+' МБ':fmt(Math.ceil(n/1000))+' КБ'
 const line=(a,b,c='')=>'<div class="line"><b>'+safe(a)+'</b><span>'+safe(b)+'</span><small>'+safe(c)+'</small></div>'
+const share=(n,total)=>total?(100*n/total).toLocaleString('ru',{maximumFractionDigits:1})+'%':'—'
+const percent=n=>n==null?'—':n+'%'
+function auditReport(audit){
+ $('auditReport').hidden=!audit
+ if(!audit)return
+ const {policy,misses}=audit
+ $('auditSummary').textContent='Раунд '+audit.round+' · Проверено пропусков '+audit.checked+
+  ' · Постов с видео или GIF вручную '+audit.videos+' · Найдено пропущенных постов '+misses.length
+ $('auditPolicy').textContent=(policy.hybrid?'Гибрид':'Автоотбор')+' · '+policy.model+
+  ' · Порог фото '+policy.threshold+(policy.hybrid?'':' · Порог видео и GIF '+policy.video)
+ $('auditMisses').hidden=!misses.length
+ $('auditMisses').querySelector('ul').innerHTML=misses.map(({id,positions})=>
+  '<li>'+safe(id)+' · позиции '+safe(positions.join(', '))+'</li>').join('')
+}
+function qualityOverview(){
+ auditReport(state.automation?.audit)
+ const quality=state.quality
+ $('qualityOverview').hidden=!quality
+ if(!quality)return
+ const {sources,diversity:d,drift,compute:c}=quality
+ const names=new Map(state.catalog?.channels.map(channel=>[channel.id,channel.name]))
+ $('sourceDiversity').textContent='Источников · '+d.sources+' / С лайками · '+d.useful_sources+
+  ' / Доля крупнейшего · '+percent(d.top_share_pct)+' / Эффективное число · '+(d.effective_sources??'—')
+ $('sourceReport').querySelector('div').innerHTML=sources.map(r=>line(names.get(r.source)||r.source,
+  'С лайками · '+r.useful+' из '+r.posts+' · '+percent(r.useful_pct)+' / Вклад · '+percent(r.contribution_pct),
+  'Одобрено · '+r.approved+' / Отклонено · '+r.rejected+' / Доля одобрений · '+percent(r.approval_pct))).join('')||
+  'Пока нет решений по источникам.'
+ const windowLabel=w=>w.rounds.length?'Раунды '+w.rounds.join(', ')+' · '+w.hits+' из '+w.likes+' · '+percent(w.recall_pct):'Нет раундов'
+ $('driftReport').querySelector('div').innerHTML=drift.map(r=>{
+  const delta=r.delta_pp==null?'Недостаточно данных':(r.delta_pp>0?'+':'')+r.delta_pp+' п. п.'
+  return line(r.family+' · '+(r.warning?'Снижение · ':'')+delta,
+   'Последние · '+windowLabel(r.recent),'Предыдущие · '+windowLabel(r.previous))
+ }).join('')||'Пока нет сопоставимых раундов.'
+ $('computeStatus').textContent=c.reported_at?(c.fresh?'Свежий отчёт · ':'Отчёт устарел · ')+
+  new Date(c.reported_at*1000).toLocaleString('ru'):'Нет отчёта с ПК.'
+ const vectors=Object.entries(c.encoders).map(([name,n])=>line(name,'Векторов · '+fmt(n))).join('')
+ const models=c.models.map(m=>line(m.version,'Прогнозов · '+m.forecasts+' / Вложений · '+m.items,
+  m.compute_ms==null?'Время вычислений неизвестно':fmt(m.compute_ms)+' мс')).join('')
+ $('computeReport').querySelector('div').innerHTML=vectors+models
+}
+function shadowCounts(name,c){
+ const liked=c.liked_photo+c.liked_video,found=c.found_photo+c.found_video
+ const saved=c.posts-c.shown
+ const overview=line(name,'Сохранено · '+found+' из '+liked+' · '+share(found,liked),
+  'Открыто · '+c.shown+' из '+c.posts+' / Экономия · '+saved+' · '+share(saved,c.posts))
+ const detail=line('Вложения','Видно · '+c.views+' / Предложено · '+c.selected+' / Совпало · '+c.hits,
+  'Состав альбомов · '+c.exact_albums+' из '+c.albums+' · '+share(c.exact_albums,c.albums))
+ const media=line('Лайки по типам','Фото · '+c.found_photo+' из '+c.liked_photo+' · '+share(c.found_photo,c.liked_photo),
+  'Видео и GIF · '+c.found_video+' из '+c.liked_video+' · '+share(c.found_video,c.liked_video))
+ const posts=line('Посты с лайками','Открыто · '+c.found_posts+' из '+c.liked_posts,
+  'Открыто по правилу видео · '+c.manual+' / Пропущено оценок · '+c.skips)
+ return overview+posts+detail+media
+}
+function shadowStrategy(key,report){
+ const {counts:c,misses,extras}=report.strategies[key]
+ const name=strategies[key]+' · фото '+report.limits[key]
+ const missed=misses.map(({id,positions})=>'Пропущен · '+safe(id)+' · позиции '+safe(positions.join(', ')))
+ const lists=[...missed,...extras.map(id=>'Лишний · '+safe(id))]
+ const result=shadowCounts(name,c)
+ const summary='Пропущено постов · '+misses.length+' / Лишних · '+extras.length
+ return result+(lists.length?'<details><summary>'+safe(summary)+'</summary><ul><li>'+
+  lists.join('</li><li>')+'</li></ul></details>':'<small>'+safe(summary)+'</small>')
+}
+function shadowPilot({rounds,totals}){
+ $('pilotRounds').textContent=rounds+' из 10 полных сопоставимых раундов'
+ $('pilotProgress').value=rounds
+ $('pilotResults').innerHTML=rounds?Object.entries(strategies).map(([key,name])=>{
+  const c=totals[key]
+  const liked=c.liked_photo+c.liked_video,found=c.found_photo+c.found_video
+  const saved=c.posts-c.shown
+  const status=rounds<10?'Пилот продолжается':!liked?'Нет лайков для оценки':
+   found*100>=liked*95&&saved*100>=c.posts*40?'Оба ориентира достигнуты':'Ориентиры не достигнуты'
+  return line(name,'Сохранено · '+found+' из '+liked+' · '+share(found,liked),
+   'Экономия · '+saved+' из '+c.posts+' · '+share(saved,c.posts)+' / '+status)
+ }).join(''):''
+}
+function shadowReport(){
+ const selection=state.selection,report=selection?.latest
+ $('shadowReport').hidden=!report&&!selection?.config?.shadow
+ $('shadowResults').hidden=!report
+ $('shadowSummary').textContent=report?'Раунд '+report.round+' · Сопоставлено постов '+report.paired+' из '+report.total+
+  ' · Порог видео и GIF '+report.video+(report.complete?'':' · Вне пилота'):'Сравнение появится после закрытия раунда.'
+ if(!report)return
+ const keys=Object.keys(strategies)
+ updateHTML('shadowStrategies',report.paired?keys.map(key=>shadowStrategy(key,report)).join(''):
+  'Нет постов с прогнозами обеих моделей до оценки.')
+ $('shadowControl').hidden=!report.active
+ $('shadowControl').querySelector('div').innerHTML=report.active&&report.control[keys[0]].posts?
+  keys.map(key=>shadowCounts(strategies[key],report.control[key])).join(''):'Нет сопоставимых контрольных постов.'
+ shadowPilot(selection)
+ const calibration=Object.entries(report.calibration)
+ $('shadowCalibration').querySelector('div').innerHTML=calibration.map(([model,types])=>
+  Object.entries(types).map(([type,r])=>line((strategies[model]||model)+' · '+(type==='photo'?'Фото':'Видео и GIF'),
+   'Оценок · '+r.seen+' / Лайков · '+r.likes,r.cut==null?'Недостаточно данных':
+   'Порог · '+r.cut+' / Предложено · '+r.selected+' / Пропущено лайков · '+r.missed)).join('')).join('')||
+  'Пока нет данных для калибровки.'
+}
 const flowFields={round_posts:'Постов в раунде сверки',video_seconds:'Видео в сверке, сек.',preview_seconds:'Превью GIF, сек.',target:'Ориентир, постов',maximum:'Максимум постов',batch:'Батч, ГБ',file:'Файл, ГБ',vps:'Буфер VPS, ГБ',pc:'Буфер ПК, ГБ',uploads:'Передач на ПК',attempts:'Попыток',fit_every:'Обучение каждые N оценок',compare_every:'Сравнение каждые N оценок',calibrate_every:'Калибровка каждые N оценок',audit_border:'Сверка около порога, %',audit_low:'Сверка ниже порога, %'}
 const scale=k=>['batch','file','vps','pc'].includes(k)?1e9:1
 function updateHTML(id,value){if($(id)._render!==value){$(id).innerHTML=value;$(id)._render=value}}
@@ -2132,6 +2346,7 @@ function view(){
   resultProgress();publication()
   if(feedbackChanged)refreshFeedback()
  }
+ if(name==='stream')$('mode').onchange()
  clearMedia();invalidate()
  paletteSync?.abort()
  for(const image of motionCache.values())image.then(url=>{if(url)URL.revokeObjectURL(url)})
@@ -2175,7 +2390,7 @@ action('reload',()=>load('Состояние обновлено'))
 window.onhashchange=view
 function configurePermissions(){
  const groups={collection:['apply','scan','runFlow','pauseFlow','retryAll','trainNow'],
-  delivery:['settings','collectReactions','release']}
+  delivery:['settings','collectReactions','release','restorePolicy']}
  for(const [capability,ids] of Object.entries(groups)){
   for(const id of ids){
    const button=$(id)
@@ -2191,6 +2406,8 @@ function configurePermissions(){
   $('sourceStart').querySelector('[value=unread]').disabled=true
  }
  $('publishFields').inert=!permitted('delivery')
+ $('shadowCuts').inert=!permitted('delivery')
+ $('automationSettings').inert=!permitted('delivery')
  $('mode').disabled=$('model').disabled=$('autoThreshold').disabled=!permitted('delivery')
 }
 if(remote){

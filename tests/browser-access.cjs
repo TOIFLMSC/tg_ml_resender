@@ -144,6 +144,18 @@ async function run() {
     await page.waitForSelector('#viewer [data-ready=true]')
     await page.waitForSelector('[data-vote="1"]:enabled')
     assert(await page.isEnabled('[data-vote="1"]'))
+    // The fixture has no collection controls. Check the authenticated transport without closing a round.
+    let shrink
+    await page.route('**/api/panel/control', async route => {
+      const request = route.request()
+      shrink = {url: request.url(), method: request.method(), body: request.postDataJSON(),
+        window: Boolean(request.headers()['x-agent-window'])}
+      await route.fulfill({status: 403})
+    }, {times: 1})
+    const denied = await page.evaluate(async () => (await window.AgentHub.request('shrink', {round: 7})).status)
+    assert.equal(denied, 403)
+    assert.deepEqual(shrink, {url: origin + '/api/panel/control', method: 'POST',
+      body: {op: 'shrink', round: 7}, window: true})
     await page.click('#lock')
     await page.waitForSelector('input[name=pin]')
     await pin.focus()

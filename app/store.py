@@ -9,6 +9,8 @@ from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from . import selection_modes as modes
+
 MOSCOW = ZoneInfo("Europe/Moscow")
 
 
@@ -143,6 +145,9 @@ class Store:
 
     def get(self, k, default=None):
         row = self.db.execute("SELECT value FROM settings WHERE key=?", (k,)).fetchone()
+        # Keep hybrid distinct on disk. A rollback must not interpret it as full auto.
+        if k == "mode" and row and row[0] == '"hybrid"':
+            return "auto"
         return json.loads(row[0]) if row else default
 
     def put(self, k, v):
@@ -170,6 +175,15 @@ class Store:
         return True
 
     def reset_learning(self):
+        self.put("previous_policy", None)
+        self.put("automation", {})
+        self.put("last_audit", None)
+        number = self.get("round", 1)
+        self.put("active_learning", False)
+        self.put(f"active:{number}", {})
+        self.put(f"active_pool:{number}", {})
+        self.put("selection", {})
+        self.put("shadow_last", None)
         self.put("supports", [])
         self.put("parallel", False)
         self.put("lineup", [])
@@ -351,6 +365,13 @@ class Store:
         return {**row, **{k: json.loads(row[k]) for k in ["items", "entities", "review"] if row[k]}}
 
     def ready(self, p):
+        if self.get("mode") == "auto" and self.get("automation", {}).get("hybrid"):
+            from .parallel import available
+
+            post = self.post(p)
+            if any(item["kind"] != "photo" for item in post["items"]):
+                return (modes.eligible(self, post) and self.get("audit:" + p, False)
+                        and available(self, post["items"]))
         panel = self.get("panel", [])
         versions = {
             r[0]
@@ -369,20 +390,27 @@ class Store:
     def finish_round(self, *, early=False):
         """Archive the panel in the caller's transaction, after recording the last vote."""
         count = self.reviewed()
-        if not count or (not early and count < self.flow.limits["round_posts"]):
+        if not count or (not early and count < modes.round_limit(self)):
             return False
         number = self.get("round", 1)
         if not self.publish_labels():
             return False
         self.put("lineup", [])
         self.put(f"panel:{number}", self.get("panel", []))
+        if self.get("mode") == "auto":
+            self.put(f"audit_round:{number}", {**modes.policy(self), "epoch": self.get("epoch", 0)})
+            self.put("last_audit", number)
+        elif self.get("selection", {}).get("shadow") or self.get(f"active:{number}"):
+            from .selection import capture
+
+            capture(self, number)
         self.put("panel", [])
         self.put("round", number + 1)
         return True
 
     def review(self, p, revision, votes, groups, *, pending=False):
         with self.db:
-            if self.reviewed() >= self.flow.limits["round_posts"]:
+            if self.reviewed() >= modes.round_limit(self):
                 raise Conflict("Раунд заполнен. Обновите сверку.")
             r = self.post(p)
             if (
@@ -473,9 +501,32 @@ class Store:
         )
         return True
 
+    def targeted_rounds(self):
+        """Separate operational review data from independent model admission."""
+        ranked = self.get(f"ranked:{self.get('epoch', 0)}", {})
+        result = {}
+        for post, number, audit in self.db.execute(
+            """SELECT p.id,p.round,t.value FROM posts p
+            LEFT JOIN settings t ON t.key='audit:'||p.id
+            WHERE p.invalid=0 AND p.history=0 AND p.review IS NOT NULL AND p.round<?""",
+            (self.get("round", 1),),
+        ):
+            if audit == "true":
+                result[number] = "audit"
+            elif ranked.get(post, number) < number:
+                result.setdefault(number, "dependent")
+        for key, raw in self.db.execute(
+            "SELECT key,value FROM settings WHERE key GLOB 'active:*' OR key GLOB 'audit_round:*'"
+        ):
+            prefix, _, number = key.partition(":")
+            if number.isdigit() and json.loads(raw):
+                result[int(number)] = "audit" if prefix == "audit_round" else "active"
+        return result
+
     def metrics(self, *, latest=False):
         results = {}
         used = set()
+        excluded = {} if latest else self.targeted_rounds()
         current = self.get("round", 1)
         for r in self.db.execute(
             """SELECT version,scores,items,review,round FROM predictions JOIN posts ON post=id
@@ -483,6 +534,8 @@ class Store:
             AND review IS NOT NULL ORDER BY round,post""",
             (current - 1 if latest else 1, current),
         ):
+            if r["round"] in excluded:
+                continue
             panel = self.get("panel:" + str(r["round"]), [])
             if panel and r["version"] not in panel:
                 continue
@@ -496,10 +549,24 @@ class Store:
         return results
 
     def preview(self, version, threshold, recheck=False, auto=False):
+        if not auto and self.get("mode") == "auto" and self.get("automation", {}).get("hybrid"):
+            raise Conflict("В гибридном режиме для видео нужна ручная оценка")
+        if self.get("selection", {}).get("shadow"):
+            raise Conflict("В теневом режиме доступна только выдача из архива")
         if not isinstance(threshold, int) or not 0 <= threshold <= 100:
             raise Conflict("Порог 0–100")
-        rows = []
+        rows, channels = [], {}
         seen = self.reserved_keys()
+        policy = {**modes.policy(self), "threshold": threshold}
+        if auto and self.get("automation"):
+            from .publishing import archive
+
+            for choice in archive(self):
+                if self.get(f"audit_round:{choice['round']}"):
+                    rows.append(choice)
+                    for item in choice["items"]:
+                        self.photos.reserve(seen, item["key"])
+                    channels[choice["post"]] = self.post(choice["post"])["source"]
         for row in self.db.execute(
             """SELECT p.id,scores,series FROM posts p JOIN predictions m ON m.post=p.id
           WHERE p.history=0 AND p.invalid=0 AND m.version=? AND
@@ -512,25 +579,31 @@ class Store:
                 continue
             if not auto and (not r["review"] or r["round"] >= self.get("round", 1)):
                 continue
-            if auto and (
-                r["created"] <= self.get("auto_since", 0)
-                or r["review"]
-                or (
-                    r["source"] in self.get("source_starts", {})
-                    and r["stamp"]
-                    < max(self.get("auto_since", 0), self.get("sources")[r["source"]])
-                )
-            ):
+            if auto and (r["review"] or not modes.eligible(self, r)):
                 continue
+            channels[r["id"]] = r["source"]
             votes = r["review"]["votes"] if r["review"] else [0] * len(r["items"])
+            scores = json.loads(row["scores"])
+            mask = modes.gate(r["items"], scores, policy) if auto else [
+                score * 100 >= threshold for score in scores
+            ]
+            if mask is None:
+                continue
             items = [
                 i
-                for i, s, v in zip(r["items"], json.loads(row["scores"]), votes)
-                if (v == 1 or (v == 0 and s * 100 >= threshold)) and i["key"] not in seen
+                for i, keep, v in zip(r["items"], mask, votes, strict=True)
+                if (v == 1 or (v == 0 and keep)) and i["key"] not in seen
             ]
             items = self.photos.unique(items, seen)
             if items:
                 rows.extend(series_rows(r, items, json.loads(row["series"])))
+        if auto:
+            rows = list(modes.remaining(self, rows))
+        if auto and policy["diverse"]:
+            last = self.db.execute(
+                "SELECT p.source FROM offers o JOIN posts p ON p.id=o.post ORDER BY o.rowid DESC LIMIT 1"
+            ).fetchone()
+            return list(modes.rotate(rows, channels, last[0] if last else None))
         return rows
 
     def batch(self, version, threshold, recheck=False, auto=False):
