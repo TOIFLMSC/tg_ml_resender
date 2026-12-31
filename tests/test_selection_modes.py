@@ -271,6 +271,38 @@ async def test_public_shrink_via_existing_caddy_route(monkeypatch, tmp_path, acc
             await post("control", data, 409)
 
 
+async def test_legacy_auto_audit_only_can_pause_but_not_resume(tmp_path):
+    s = trial(tmp_path, shadow=False)
+    version = s.get("panel:1")[0]
+    with s.db:
+        s.put("mode", "auto")
+        s.put("model", version)
+        s.put("audit:p", True)
+    add(s, "second", [0.1])
+    s.review("second", 0, [1], ["-"])
+    cfg = {**CFG}
+    headers = {"Authorization": "Bearer " + CFG["ui_key"]}
+    schedule = publishing.config(s)
+    s.db.close()
+    async with TestClient(TestServer(make_app(tmp_path, cfg))) as c:
+        cfg["delivery_enabled"] = True
+        data = {
+            "mode": "auto",
+            "model": version,
+            "threshold": 70,
+            "publication": {**schedule, "pause": True},
+        }
+        assert (await c.post("/api/settings", headers=headers, json=data)).status == 200
+        assert (
+            await c.post("/api/settings", headers=headers, json={**data, "threshold": 30})
+        ).status == 409
+        data["publication"]["pause"] = False
+        assert (await c.post("/api/settings", headers=headers, json=data)).status == 409
+        state = await (await c.get("/api/state", headers=headers)).json()
+        assert state["publication"]["config"]["pause"]
+        assert state["reviewed"] == 1 and state["model"] == version
+
+
 async def test_active_sync_updates_owner_deck_without_another_worker_poll(tmp_path):
     s = setup(tmp_path)
     with s.db:

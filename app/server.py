@@ -647,6 +647,15 @@ def make_app(root, cfg):
             if db.reviewed() and ((mode=="auto") != was_auto or (was_auto and updated != previous)):
                 raise Conflict("Сначала закончите параллельную сверку")
             if mode == "auto" and model not in db.metrics():
+                # A legacy policy may have been admitted exclusively on audit votes.
+                # Preserve the emergency stop without reauthorizing that policy.
+                paused = {**publishing.config(db), "pause": True}
+                if (was_auto and updated == previous and not change
+                        and data.get("publication") == paused
+                        and data.get("publication", {}).get("pause") is True):
+                    with sql:
+                        publishing.schedule(db, paused)
+                    return web.json_response({"ok": True, "paused": True})
                 raise Conflict("Нет независимой сверки этой версии")
             with sql:
                 db.put("selection", cfg_selection)
