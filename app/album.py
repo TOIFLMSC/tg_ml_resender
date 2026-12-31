@@ -117,14 +117,23 @@ async def display(msg, oid, post, original, payload, preview, reader, *, permit,
     return True
 
 
-def reaction_pages(icons):
-    """Reserve the first row for numbered samples, keeping callback IDs stable."""
+def reaction_pages(icons, top3=None):
+    """Pin recommendations, or the original numbered samples on older cards."""
     metadata = getattr(icons, "metadata", {})
     special = sorted((v for v in icons if v.startswith("custom:")),
                      key=lambda v: metadata.get(v, {}).get("number", 0))
     standard = [v for v in icons if not v.startswith("custom:")]
     # Bound keyboard size even if a channel enables many more custom reactions.
-    pinned, rest = special[:5], special[5:] + standard
+    pinned = []
+    if isinstance(top3, list):
+        for value in top3:
+            if value in icons and value not in pinned:
+                pinned.append(value)
+                if len(pinned) == 3:
+                    break
+    if not pinned:
+        pinned = special[:5]
+    rest = [value for value in special + standard if value not in pinned]
     return [([pinned] if pinned else []) +
             [rest[j:j+5] for j in range(i, min(i+25, len(rest)), 5)]
             for i in range(0, max(1, len(rest)), 25)]
@@ -149,7 +158,7 @@ def publication_buttons(mark,oid,payload,icons,scheduled):
         title=" ".join(reaction_caption(v, icons) for v in selected) or "Без реакции"
         mark.inline_keyboard.append([button("Реакции · "+title,"openrx",oid,rev)])
         if payload.get("palette"):
-            pages = reaction_pages(icons)
+            pages = reaction_pages(icons, choice.get("top3"))
             page = min(payload.get("rx_page", 0), len(pages)-1)
             for values in pages[page]:
                 mark.inline_keyboard.append([

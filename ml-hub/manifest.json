@@ -1,7 +1,7 @@
 {
  "schema_version": 1,
  "project_id": "tg-ml-resender",
- "revision": 4,
+ "revision": 5,
  "models": [
   {
    "family_id": "clip-b32",
@@ -65,6 +65,7 @@
    "title": "reaction-preference",
    "versions": [
     "reaction-v1",
+    "reaction-v2",
     "color-v1",
     "clip-v1",
     "siglip-v1",
@@ -819,7 +820,7 @@
    "profile_id": "tg-ml-resender.reaction-fit",
    "family_id": "reaction-preference",
    "operation": "train",
-   "version": "reaction-v1",
+   "version": "reaction-v2",
    "route": {
     "execution": "host",
     "host_ref": "owned-pc",
@@ -872,7 +873,7 @@
    "profile_id": "tg-ml-resender.reaction-rank",
    "family_id": "reaction-preference",
    "operation": "rank",
-   "version": "reaction-v1",
+   "version": "reaction-v2",
    "route": {
     "execution": "host",
     "host_ref": "owned-pc",

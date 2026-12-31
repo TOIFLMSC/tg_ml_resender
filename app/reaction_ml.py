@@ -1,13 +1,16 @@
 """Personal reaction heads. Called only under the local Hub CPU admissions."""
 
+import importlib
 import json
 import time
 
 import numpy as np
 
+from . import reaction_learning as learning
 from .publishing import fingerprint
 from .store import dump
 
+RECIPE = "reaction-v2"
 FEATURES = {
     "Color": ["color"],
     "CLIP": ["clip-cpu"],
@@ -16,10 +19,36 @@ FEATURES = {
 }
 
 
-def build(db, records, colors):
+def gpu_hooks():
+    try:
+        return importlib.import_module(".gpu_resident", __package__)
+    except ModuleNotFoundError as exc:
+        if exc.name != f"{__package__}.gpu_resident":
+            raise
+        return None
+
+
+def blocked_heads(db, cfg):
+    gpu = gpu_hooks()
+    blocked = set()
+    if gpu is not None:
+        for name in gpu.GPU_EMBED.intersection(FEATURES["Hybrid"]):
+            try:
+                gpu.cache_pin(db, cfg, name)
+            except gpu.CacheConflict:
+                blocked.update(head for head, inputs in FEATURES.items() if name in inputs)
+    return blocked
+
+
+def build(db, records, colors, cfg=None, *, names=None):
+    gpu = gpu_hooks()
     keys = {k for r in records for k in r["keys"]}
     blocks = {"color": {k: np.array(v, dtype="f") for k, v in colors.items() if k in keys and v}}
     for name in FEATURES["Hybrid"][1:]:
+        if names is not None and name not in names:
+            continue
+        if gpu is not None and name in gpu.GPU_EMBED:
+            gpu.cache_pin(db, cfg or {}, name)
         blocks[name] = {
             k: np.frombuffer(v, dtype="<f4")
             for k, v in db.execute("SELECT key,vec FROM features WHERE encoder=?", (name,))
@@ -34,7 +63,7 @@ def vector(blocks, keys, layout):
         have = [blocks[name][k] for k in keys if k in blocks[name] and len(blocks[name][k]) == dim]
         if have:
             a = np.mean(have, axis=0)
-            if not np.isfinite(a).all():
+            if not np.isfinite(a).all() or not a.size:
                 return None
             if name != "color":
                 a = a / max(float(np.linalg.norm(a)), 1e-6)
@@ -46,121 +75,108 @@ def vector(blocks, keys, layout):
     return np.concatenate(parts) if parts else None
 
 
-def fit(x, y):
-    # Multi-label linear heads with a separate target for selecting a pair.
-    x = np.asarray(x, dtype=np.float32)
-    y = np.asarray(y, dtype=np.float32)
-    mean = x.mean(axis=0)
-    z = x - mean
-    scale = max(0.01, float(np.mean((z * z).sum(axis=1))))
-    # Solve in the smaller space. Centering keeps the intercept unpenalized.
-    bias = y.mean(axis=0)
-    if len(x) < x.shape[1]:
-        kernel = z @ z.T
-        kernel.flat[:: len(kernel) + 1] += scale * 0.35
-        w = z.T @ np.linalg.solve(kernel, y - bias)
-    else:
-        kernel = z.T @ z
-        kernel.flat[:: len(kernel) + 1] += scale * 0.35
-        w = np.linalg.solve(kernel, z.T @ (y - bias))
-    return {"w": w.tolist(), "b": (bias - mean @ w).tolist(), "pairs": int(y[:, -1].sum()) >= 5}
+def examples(blocks, rows, names):
+    keys = {k for r in rows for k in r["keys"]}
+    layout = {}
+    for name in names:
+        dim = next((len(v) for k, v in blocks[name].items() if k in keys and v.size), None)
+        if dim:
+            layout[name] = dim
+        elif name in ("clip-cpu", "siglip-gpu"):
+            return {}, []
+    return layout, samples(blocks, rows, layout)
 
 
-def predict(head, x, vocab, cap=2):
-    if x is None or not head:
-        return []
-    scores = x @ np.asarray(head["w"], dtype="f") + head["b"]
-    idx = np.argsort(-scores[:-1])
-    if scores[idx[0]] < 0.15:
-        return []
-    count = 2 if cap == 2 and head["pairs"] and scores[-1] >= 0.55 else 1
-    return [vocab[i] for i in idx[:count] if scores[i] >= 0.15]
+def samples(blocks, rows, layout):
+    result = []
+    for row in rows:
+        x = vector(blocks, row["keys"], layout)
+        if x is not None:
+            result.append((x, row))
+    return result
 
 
-def metrics(pairs, vocab):
-    n = len(pairs)
-
-    def f1(k):
-        den = sum((k in a) + (k in b) for a, b in pairs)
-        return 2 * sum(k in a and k in b for a, b in pairs) / den if den else 0
-
-    def percent(num, den):
-        return round(100 * num / den, 1) if den else None
-
-    return {
-        "n": n,
-        "top1": percent(sum(bool(b) and b[0] in a for a, b in pairs), n),
-        "exact": percent(sum(set(a) == set(b) for a, b in pairs), n),
-        "coverage": percent(sum(bool(b) for _, b in pairs), n),
-        "recall": percent(
-            sum(len(set(a) & set(b)) for a, b in pairs), sum(len(a) for a, _ in pairs)
-        ),
-        "macro": percent(sum(f1(k) for k in vocab), len(vocab)),
-        "second": percent(
-            sum(len(b) > 1 and b[1] in a for a, b in pairs), sum(len(b) > 1 for a, b in pairs)
-        ),
-    }
-
-
-def split(records):
-    # A post corrected later belongs wholly to the newer period.
-    latest = {tuple(r["keys"]): r for r in records}
-    ordered = sorted(latest.values(), key=lambda r: r["stamp"])
-    test = ordered[int(0.8 * len(ordered)) :]
-    keys = {k for r in test for k in r["keys"]}
-    posts = {r["post"] for r in test}
-    train = [
-        r
-        for r in ordered[: len(ordered) - len(test)]
-        if r["post"] not in posts and not keys.intersection(r["keys"])
-    ]
-    return train, test
-
-
-def train(rep, work, check):
-    train_rows, test = split(work["labels"])
-    blocks = build(rep.db, train_rows + test, work["colors"])
+def train(rep, work, check, blocked=None):
+    cfg = getattr(rep, "cfg", {})
+    if blocked is None:
+        blocked = blocked_heads(rep.db, cfg)
+    inputs = {n for head, names in FEATURES.items() if head not in blocked for n in names}
     vocab = work["icons"]
-    heads = {}
-    report = {}
+    rows = [r for r in work["labels"] if r.get("keys") and "stamp" in r and "post" in r]
+    train_rows, test = learning.split(rows)
+    train_rows = [r for r in train_rows if set(r["icons"]).issubset(vocab)]
+    test = [r for r in test if set(r["icons"]).issubset(vocab)]
+    past, validation = learning.split(train_rows)
+    blocks = build(rep.db, train_rows + test, work["colors"], cfg, names=inputs)
+    heads, report = {}, {}
     for index, (name, names) in enumerate(FEATURES.items()):
         check(index)
-        layout = {n: len(next(iter(blocks[n].values()))) for n in names if blocks[n]}
-        if any(n not in layout for n in names if n in ("clip-cpu", "siglip-gpu")):
+        if name in blocked:
             continue
-
-        def examples(rows, layout=layout):
-            for r in rows:
-                a = vector(blocks, r["keys"], layout)
-                if a is not None and set(r["icons"]) <= set(vocab):
-                    yield a, r["icons"]
-
-        samples = list(examples(train_rows))
-        if len(samples) < 10 or len({tuple(a) for _, a in samples}) < 2:
-            report[name] = {"n": 0, "train": len(samples)}
+        layout, training = examples(blocks, train_rows, names)
+        stats = report[name] = {"train": len(training), **learning.metrics([], vocab)}
+        if len(training) < learning.MIN_TRAIN:
             continue
-        head = fit(
-            [x for x, _ in samples], [[k in a for k in vocab] + [len(a) > 1] for _, a in samples]
+        inner_layout, inner = examples(blocks, past, names)
+        days, comparison = learning.choose_decay(
+            inner,
+            samples(blocks, validation, inner_layout),
+            vocab,
+            work["cap"],
+            lambda index=index: check(index),
         )
-        pairs = [(a, predict(head, x, vocab, work["cap"])) for x, a in examples(test)]
-        report[name] = {"train": len(samples), **metrics(pairs, vocab)}
-        samples.extend(examples(test))
-        final = fit(
-            [x for x, _ in samples], [[k in a for k in vocab] + [len(a) > 1] for _, a in samples]
+        check(index)
+        head = learning.learn(training, vocab, days)
+        held_out = samples(blocks, test, layout)
+        stats.update(
+            learning.evaluate(head, held_out, vocab, work["cap"]),
+            decay_days=days,
+            validation=comparison,
+            support=dict(zip(vocab, head["support"], strict=True)),
         )
-        heads[name] = {**final, "layout": layout}
-    return {"heads": heads, "report": report}
+        check(index)
+        final_layout, final = examples(blocks, train_rows + test, names)
+        fitted = learning.learn(final, vocab, days)
+        heads[name] = {
+            **fitted,
+            "w": fitted["w"].tolist(),
+            "b": fitted["b"].tolist(),
+            "layout": final_layout,
+        }
+    return {"recipe": RECIPE, "heads": heads, "report": report}
 
 
 def rank(rep, work, head, check):
-    blocks = build(rep.db, work["work"], work["colors"])
+    blocks = build(
+        rep.db, work["work"], work["colors"], getattr(rep, "cfg", {}), names=head["layout"]
+    )
     results = []
+    weights = np.asarray(head["w"])
     for i, r in enumerate(work["work"]):
         check(i)
         x = vector(blocks, r["keys"], head["layout"])
-        values = predict(head, x, work["icons"], work["cap"])
-        results.append({"keys": r["keys"], "rev": r["rev"], "icons": values})
+        if x is None:
+            # v1 ignores the cursor and only advances after saving a stamp.
+            # Omit top3 so a missing vector cannot count as a confirmed forecast.
+            if work.get("protocol", 1) == 1:
+                results.append({"keys": r["keys"], "rev": r["rev"], "icons": []})
+            continue
+        values, top = learning.recommend(head, x @ weights + head["b"], work["icons"], work["cap"])
+        results.append({"keys": r["keys"], "rev": r["rev"], "icons": values, "top3": top})
     return results
+
+
+def revision_for(db, work):
+    # A label can arrive before its local embeddings. Only changes to features
+    # used by this dataset should invalidate the cached fit.
+    keys = {k for row in work["labels"] for k in row["keys"]}
+    features = [
+        (key, name, rowid)
+        for rowid, key, name in db.execute("SELECT rowid,key,encoder FROM features ORDER BY rowid")
+        if key in keys and name in FEATURES["Hybrid"]
+    ]
+    colors = {k: value for k, value in work["colors"].items() if k in keys}
+    return fingerprint([RECIPE, work["dataset"], work["icons"], work["cap"], colors, features])
 
 
 def cycle(rep, gate, hub):
@@ -173,41 +189,75 @@ def cycle(rep, gate, hub):
     cache = getattr(rep, "reaction_data", {})
 
     def exchange(body):
-        with rep.fetch("reactions", body) as response:
+        with rep.fetch("reactions", {"protocol": 2, **body}) as response:
             return json.load(response)
 
-    work = exchange({"dataset": cache.get("dataset")})
-    if not work or not work.get("icons"):
+    after, version = getattr(rep, "reaction_cursor", (None, None))
+    work = exchange({"dataset": cache.get("dataset"), "after": after, "version": version})
+    if not work or "icons" not in work:
         return
+    changed = cache.get("dataset") != work["dataset"]
+    if changed:
+        rep.reaction_cursor = (None, None)
     if "labels" in work:
-        cache = rep.reaction_data = {k: work[k] for k in ("dataset", "labels", "colors")}
+        cache = rep.reaction_data = {
+            "dataset": work["dataset"],
+            "labels": work["labels"],
+            "colors": work.get("colors", {}),
+        }
+    if not cache or cache["dataset"] != work["dataset"]:
+        rep.reaction_data = {}
+        return
     work = {**cache, **work}
-    work["colors"] = {**cache["colors"], **work.get("recent_colors", {})}
-    revision = fingerprint(["reaction-v1", work["dataset"], work["icons"], work["cap"]])
     db = rep.db
+    blocked = blocked_heads(db, getattr(rep, "cfg", {}))
+    revision = revision_for(db, work)
+    signature = (revision, frozenset(blocked))
+    partial = getattr(rep, "partial_reactions", None)
+    if partial is not None and (not blocked or partial[0] != signature):
+        rep.partial_reactions = partial = None
     db.execute("CREATE TABLE IF NOT EXISTS reaction_runs(rev TEXT PRIMARY KEY,weights TEXT)")
     row = db.execute("SELECT weights FROM reaction_runs WHERE rev=?", (revision,)).fetchone()
-    if not row:
+    result = json.loads(row[0]) if row else None
+    if partial is not None:
+        result = partial[1]
+    elif not result or result.get("recipe") != RECIPE:
         with gate.job("reaction-fit", 4) as check:
-            result = train(rep, work, check)
+            result = train(rep, work, check, blocked)
             check(4)
-            with db:
-                db.execute(
-                    "INSERT OR REPLACE INTO reaction_runs VALUES(?,?)", (revision, dump(result))
-                )
-    else:
-        result = json.loads(row[0])
+            if blocked:
+                rep.partial_reactions = (signature, result)
+            else:
+                with db:
+                    db.execute(
+                        "INSERT OR REPLACE INTO reaction_runs VALUES(?,?)", (revision, dump(result))
+                    )
+    for name in blocked:
+        result["heads"].pop(name, None)
+        result["report"].pop(name, None)
     head = result["heads"].get(work["model"])
     publish = {
         "save": True,
         "stamp": work["stamp"],
         "report": {**result["report"], "version": revision[:12]},
     }
+    cursor = None
     if head and work["work"]:
+        work["colors"] = {**cache["colors"], **work.get("recent_colors", {})}
         with gate.job("reaction-rank", len(work["work"])) as check:
-            publish["results"] = rank(rep, work, head, check)
+            results = rank(rep, work, head, check)
             check(len(work["work"]))
+        # Advance past missing vectors as well. An empty batch keeps the normal
+        # poll delay. Restart an old cursor on a new set of decisions.
+        if not changed or after is None:
+            cursor = work["work"][-1]["keys"]
+        if results:
+            publish["results"] = results
+    if "results" in publish or getattr(rep, "reported", None) != signature:
+        reply = exchange(publish)
+        if not reply.get("ok"):
+            return
+        rep.reported = signature
+    rep.reaction_cursor = (cursor, revision[:12] if head else None)
+    if "results" in publish:
         rep.next_reaction = time.monotonic() + 1
-    if "results" in publish or getattr(rep, "reported", None) != revision:
-        exchange(publish)
-        rep.reported = revision

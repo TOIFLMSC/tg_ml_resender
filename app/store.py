@@ -134,6 +134,9 @@ class Store:
                     self.reset_learning()
                 self.put("history_done", False)
 
+            from .reaction_feedback import recover
+            recover(self)
+
         from .flow import Flow
 
         self.flow = Flow(self)
@@ -688,8 +691,11 @@ class Store:
                     payload["choice"]=payload.pop("before_edit")
                 if action=="edit":
                     payload["before_edit"]=payload.get("choice",{})
-                if action.startswith("pick") or (action == "edit" and payload["draft"] != original):
-                    payload["choice"]=publishing.choices(self,[x for x in items if x["key"] in payload["draft"]])
+                if action.startswith("pick") and payload["draft"] == original and "before_edit" in payload:
+                    payload["choice"] = payload["before_edit"]
+                elif action.startswith("pick") or (action == "edit" and payload["draft"] != original):
+                    selection = [x for x in items if x["key"] in payload["draft"]]
+                    payload["choice"] = publishing.choices(self, selection)
                 payload["edit_rev"] = current + 1
                 payload["needs_caption"] = True
                 card_actions.reset_choices(payload)
@@ -701,13 +707,14 @@ class Store:
                 from .dedup import conflicts
                 if oid in conflicts(self, override=(oid, chosen)):
                     raise Conflict("Есть повтор. Уберите его из состава перед публикацией.")
+            final_items = [i for i in items if i["key"] in chosen]
             self.db.execute(
                 "UPDATE offers SET vote=?,state=?,updated=?,items=?,payload=?,error=NULL WHERE id=?",
                 (vote, "approved" if vote == 1 else "rejected", int(time.time()),
-                 dump([x for x in items if x["key"] in chosen]), dump(payload), oid),
+                 dump(final_items), dump(payload), oid),
             )
-            if vote==1:
-                publishing.label(self,post["id"],[i for i in items if i["key"] in chosen],payload.get("choice",{}))
+            if vote == 1:
+                publishing.label(self, post["id"], final_items, payload.get("choice", {}))
             if payload.get("origin")=="archive" and action!="publish":
                 self.event(post["id"],"publication",{"vote":vote,"offer":oid})
             else:

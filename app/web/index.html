@@ -116,7 +116,24 @@
  <h2>Сравнение прогнозов</h2>
  <small>Учитываются только прогнозы до вашей оценки. Пропуски исключены.</small>
  <div id="scores"></div>
-<h2>Персональные реакции</h2><p id="historyInfo" role="status"></p><p id="customReport"></p><div id="reactionReport"></div>
+<h2>Персональные реакции</h2>
+<p id="historyInfo" role="status"></p><p id="customReport"></p>
+<div id="feedback" hidden>
+ <div class="row">
+  <b>Последние решения</b>
+  <div id="feedbackWindow" class="scope" role="group" aria-label="Число решений">
+   <button data-window="25" aria-pressed="false">25</button>
+   <button data-window="50" aria-pressed="true">50</button>
+   <button data-window="100" aria-pressed="false">100</button>
+   <button data-window="all" aria-pressed="false">Все</button>
+  </div>
+ </div>
+ <p id="feedbackTotal" role="status"></p>
+ <div id="feedbackRates"></div>
+ <details id="feedbackIcons"><summary>По реакциям</summary><div></div></details>
+ <details id="feedbackMatrix"><summary>Матрица замен</summary><div></div></details>
+</div>
+<div id="reactionReport"></div>
 <button id="collectReactions">Собрать мои реакции с 16 июля 2026</button>
 </section>
 <section id="batch" hidden>

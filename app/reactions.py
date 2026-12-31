@@ -10,6 +10,7 @@ from telethon import functions, types, utils
 from telethon.errors import FloodWaitError, RPCError
 
 from . import publishing as pub
+from . import reaction_feedback
 from .store import Conflict
 
 VIEW_INTERVAL = 20 * 60
@@ -222,8 +223,7 @@ def save(s, items, rev, values, origin="manual"):
     choice = {"rev": rev + 1, "origin": origin, "icons": values}
     ref = pub.signature(items)
     if origin == "manual":
-        choice["prediction"] = before.get("prediction", before["icons"])
-        choice["predicted"] = before.get("predicted",before["origin"]=="model")
+        choice.update(reaction_feedback.manual(before, values))
     s.put("choice:" + ref, choice)
     return choice
 
@@ -240,14 +240,25 @@ def catalog_ids(s):
     return KeyboardIcons(s)
 
 
-def samples(s):
+def samples(s, *, legacy=False):
     history = s.get("reaction_history", [])
-    corrections = [
-        json.loads(r[0])
-        for r in s.db.execute("""SELECT data FROM events e JOIN posts p
-        ON e.post=p.id WHERE kind='reaction-label' AND invalid=0 ORDER BY e.id""")
-    ]
-    return history + corrections
+    if legacy:
+        # Preserve the exact v1 snapshot, including the original sequence of edits.
+        corrections = [
+            json.loads(raw)
+            for (raw,) in s.db.execute(
+                """SELECT e.data FROM events e JOIN posts p ON e.post=p.id
+                WHERE e.kind='reaction-label' AND p.invalid=0 ORDER BY e.id"""
+            )
+        ]
+        return history + [
+            {k: v for k, v in row.items() if k not in ("origin", "model", "version", "top3")}
+            for row in corrections
+        ]
+    rows = {frozenset(r["keys"]): {**r, "origin": "history"} for r in history}
+    for row in reaction_feedback.decisions(s):
+        rows[frozenset(row["keys"])] = row
+    return list(rows.values())
 
 
 def tasks(s):
@@ -258,42 +269,116 @@ def tasks(s):
             yield row["items"]
 
 
+def label_colors(s, labels):
+    """Decision attachments can leave the work queue before the worker reads them."""
+    colors = s.get("reaction_colors", {})
+    by_post = {}
+    for row in labels:
+        if row["origin"] != "history":
+            by_post.setdefault(row["post"], set()).update(row["keys"])
+    if not by_post:
+        return colors
+    for post, raw in s.db.execute(
+        """SELECT id,items FROM posts WHERE invalid=0
+        AND id IN (SELECT value FROM json_each(?))""",
+        (json.dumps(list(by_post)),),
+    ):
+        for item in json.loads(raw):
+            rgb = item.get("rgb")
+            if (
+                item["key"] in by_post[post] and isinstance(rgb, list) and len(rgb) == 6
+                and all(type(v) in (int, float) for v in rgb)
+            ):
+                colors[item["key"]] = rgb
+    return colors
+
+
+def result_metadata(row, report, model, v2, vocab):
+    metadata = {"model": model}
+    version = report.get("version")
+    if isinstance(version, str) and version:
+        metadata["version"] = version
+    top3 = row.get("top3")
+    if (
+        v2 and isinstance(top3, list) and 1 <= len(top3) <= 3
+        and all(isinstance(v, str) and v in vocab for v in top3)
+        and len(set(top3)) == len(top3)
+        and top3[:len(row["icons"])] == row["icons"]
+    ):
+        metadata["top3"] = top3
+    return metadata
+
+
+def pending_work(s, after, version, stamp):
+    """Scan each current composition once, including a cursor just ranked."""
+    first, following = [], []
+    page = first
+    for items in tasks(s):
+        keys = [i["key"] for i in items]
+        if keys == after:
+            page = following
+            continue
+        prev = pub.choices(s, items)
+        if prev["origin"] not in ("empty", "model"):
+            continue
+        if prev.get("stamp") == stamp and (not version or prev.get("version") == version):
+            continue
+        if len(page) < 5:
+            page.append((items, {"keys": keys, "rev": prev["rev"]}))
+        if len(following) == 5 or (after is None and len(first) == 5):
+            break
+    return following or first
+
+
 def exchange(s, data):
+    v2 = type(data.get("protocol")) is int and data["protocol"] == 2
+    protocol = {"protocol": 2} if v2 else {}
     if s.get("reaction_inventory", {}).get("state") != "done":
-        return {}
-    labels = samples(s)
+        return protocol
+    labels = samples(s, legacy=not v2)
     model = s.get("reaction_model", "Hybrid")
-    dataset = pub.fingerprint(labels)
+    colors = label_colors(s, labels) if v2 else s.get("reaction_colors", {})
+    dataset = pub.fingerprint([labels, colors] if v2 else labels)
     active = catalog_ids(s)
     observed = {v for row in labels if set(row["icons"]).issubset(active) for v in row["icons"]}
     vocab = [v for v in active if v in observed]
-    stamp = pub.fingerprint([dataset, model, vocab, s.get("reaction_cap")])
+    inputs = [dataset, model, vocab, s.get("reaction_cap")]
+    stamp = pub.fingerprint([*inputs, 2] if v2 else inputs)
     if data.get("save"):
         if data.get("stamp") != stamp:
             raise Conflict("Изменилась разметка реакций")
         with s.db:
+            report = data.get("report", {})
             if "report" in data:
-                s.put("reaction_report", data["report"])
-            for row in data.get("results", []):
-                items = [{"key": k} for k in row["keys"]]
+                s.put("reaction_report", report)
+            results = data.get("results", [])
+            eligible = {tuple(i["key"] for i in items): items for items in tasks(s)} if results else {}
+            for row in results:
+                keys = row.get("keys")
+                if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
+                    continue
+                items = eligible.get(tuple(keys))
+                if items is None:
+                    continue
                 before = pub.choices(s, items)
-                if (before["origin"] in ("empty", "model") and before["rev"] == row["rev"]
-                        and set(row["icons"]).issubset(vocab)):
-                    value = save(s, items, row["rev"], row["icons"], "model")
-                    value["stamp"] = stamp
-                    s.put("choice:" + pub.signature(items), value)
-        return {"ok": True}
+                if (
+                    before["origin"] not in ("empty", "model") or before["rev"] != row["rev"]
+                    or not set(row["icons"]).issubset(vocab)
+                ):
+                    continue
+                value = save(s, items, row["rev"], row["icons"], "model")
+                value.update(stamp=stamp, **result_metadata(row, report, model, v2, vocab))
+                s.put("choice:" + pub.signature(items), value)
+        return {"ok": True, **protocol}
     work = []
     recent_colors = {}
-    for items in tasks(s):
-        prev = pub.choices(s, items)
-        if prev["origin"] not in ("empty", "model") or prev.get("stamp") == stamp:
-            continue
+    after = data.get("after") if v2 else None
+    version = data.get("version") if v2 else None
+    for items, task in pending_work(s, after, version, stamp):
         recent_colors.update({it["key"]: it["rgb"] for it in items if it.get("rgb")})
-        work.append({"keys": [i["key"] for i in items], "rev": prev["rev"]})
-        if len(work) >= 5:
-            break
+        work.append(task)
     return dict(
+        **protocol,
         stamp=stamp,
         dataset=dataset,
         recent_colors=recent_colors,
@@ -302,7 +387,7 @@ def exchange(s, data):
         icons=vocab,
         cap=s.get("reaction_cap", 1),
         **(
-            {"labels": labels, "colors": s.get("reaction_colors", {})}
+            {"labels": labels, "colors": colors}
             if data.get("dataset") != dataset
             else {}
         ),
