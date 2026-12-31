@@ -207,7 +207,7 @@ const reads = {
   "state?scope=round": "panel/round", "state?scope=palette": "panel/palette",
   "state?scope=catalog": "panel/catalog", "publication-queue": "panel/queue", pipeline: "panel/pipeline"
 };
-const writes = new Set(["sources", "training", "telegram", "refresh", "settings", "shrink",
+const writes = new Set(["sources", "training", "telegram", "refresh", "settings",
   "inventory-reactions", "refresh-reactions", "choose-reaction", "release",
   "restore-offer", "cancel-send", "preview", "restore-preview"]);
 
@@ -235,6 +235,10 @@ async function openPanel() {
       request(path, data, signal, version) {
         if (path === "publication-queue") data = undefined;
         if (path === "settings") data = {...data, version};
+        if (path === "shrink") {
+          path = "pipeline";
+          data = {op: "shrink", round: data.round};
+        }
         const route = path === "pipeline" && data ? "panel/control" :
           writes.has(path) ? "panel/" + path : reads[path] || path;
         return this.fetch(route, {method: data ? "POST" : "GET", body: data && JSON.stringify(data), signal});

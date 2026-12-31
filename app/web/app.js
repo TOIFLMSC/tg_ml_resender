@@ -810,9 +810,20 @@ document.addEventListener('visibilitychange',()=>{
  if(document.hidden)stopWaiting()
  else if(waitingHere())pollRound()
 })
+const waitingForAudit=p=>p?.audit||(p?.can_shrink&&p.total==null)
 function renderPreparation(w){
  const remaining=state.round_limit-state.reviewed
  const prog=state.progress
+ if(waitingForAudit(prog)){
+  $('prepTitle').textContent='Мини-сверка · доступные посты оценены'
+  $('prepNote').textContent='Можно завершить раунд сейчас или дождаться новых постов.'
+  for(const id of ['modelMeter','fitList','forecastCaption','forecastBar','prepWhy','previousRound'])$(id).hidden=true
+  $('queueCount').parentElement.hidden=true
+  $('fitNote').textContent=$('prepError').textContent=''
+  $('prepTime').textContent='Автообновление каждые 5 с'
+  $('prepRetry').disabled=false
+  return
+ }
  const confirmed=state.panel.length>0
  const missing=!w.sources&&!w.queued
  const paused=w.mode==='paused'
@@ -1098,11 +1109,11 @@ function countVotes(){
  $('roundBar').max=state.round_limit
  $('roundBar').value=state.reviewed
  const p=state.progress
- $('roundStats').hidden=!p||(!state.current&&!p.active)
- if(p)$('roundStats').textContent='Прогнозы '+p.done+' из '+p.total+' · В запасе '+p.ahead+' из '+p.target+' постов'+
+ $('roundStats').hidden=!p||waitingForAudit(p)||(!state.current&&!p.active)
+ if(!$('roundStats').hidden)$('roundStats').textContent='Прогнозы '+p.done+' из '+p.total+' · В запасе '+p.ahead+' из '+p.target+' постов'+
   (p.active?' · Активный выбор · Готово кандидатов '+p.pool_ready+' из '+p.pool:'')
  $('shrink').hidden=!p?.can_shrink||!permitted('collection')
- $('activeLearning').disabled=!permitted('delivery')||!p||state.reviewed>0
+ $('activeLearning').disabled=!permitted('delivery')||!p||waitingForAudit(p)||state.reviewed>0
 }
 action('shrink',async()=>{
  const number=state.round
@@ -1459,8 +1470,8 @@ function showResults(fresh,origin){
 }
 function resultProgress(){
  const p=state.progress,w=state.waiting,ready=!!state.panel?.length
- $('nextFit').hidden=!p
- if(!p)return
+ $('nextFit').hidden=!p||waitingForAudit(p)
+ if($('nextFit').hidden)return
  const n=ready?state.panel.length:w?.models||0
  const count=ready?n:w?.trained||0
  $('nextFit').classList.toggle('ready',ready)
@@ -1506,6 +1517,7 @@ function metrics(){
  let kind=''
  function draw(){
   const latest=summary&&$('resultScope').value==='last'
+  const sample=latest&&({active:'Активный выбор',audit:'Мини-сверка',dependent:'Повторная выборка после активного отбора'})[summary.sample]
   $('resultTitle').textContent=latest?'Итоги раунда '+summary.round:'Сравнение моделей'
   $('resultVotes').hidden=!latest
   if(latest){
@@ -1513,6 +1525,11 @@ function metrics(){
     'Понравилось · '+summary.yes,'Не понравилось · '+summary.no,'Пропущено · '+summary.skip].map(label=>{
     const span=document.createElement('span');span.textContent=label;return span
    }))
+   if(sample){
+    const note=document.createElement('small')
+    note.textContent=sample+' · раунд не входит в независимые метрики.'
+    $('resultVotes').append(note)
+   }
   }
   const data=latest?last.metrics:state.metrics
   for(const b of $('filters').children)b.setAttribute('aria-pressed',b.value===kind)
@@ -1524,7 +1541,8 @@ function metrics(){
    const pct=(a,b)=>b?Math.round(100*a/b)+'%':'—'
    return '<div class="line"><b>'+safe(version)+'<small>Порог '+state.threshold+' · Полнота '+pct(hits,total)+' · Точность '+pct(hits,picked.length)+'</small></b><span>В топ-'+k+' найдено '+found+' из '+total+' понравившихся</span><span>Вне топа · '+(total-found)+'<small>Размечено вложений · '+all.length+'</small></span></div>'
   })
-  $('scores').innerHTML=scores.join('')||(kind?'Нет оценок для этого типа медиа.':'Для сравнения нужны прогнозы до сверки и завершённый раунд.')
+  $('scores').innerHTML=sample?'Независимые метрики доступны в разделе «Все раунды».':
+   scores.join('')||(kind?'Нет оценок для этого типа медиа.':'Для сравнения нужны прогнозы до сверки и завершённый раунд.')
  }
  for(const [k,label] of [['','Все'],['photo','Фото'],['video','Видео'],['animation','GIF']]){
   const b=document.createElement('button')
@@ -1909,7 +1927,7 @@ function publication(){
   $('versionLine').hidden=$('thresholdLine').hidden=!automatic
   $('shadowSettings').hidden=mode!=='shadow'
   $('activeSettings').hidden=typeof state.active_learning!=='boolean'||!['review','shadow'].includes(mode)
-  $('activeLearning').disabled=!permitted('delivery')||!state.progress||state.reviewed>0
+  $('activeLearning').disabled=!permitted('delivery')||!state.progress||waitingForAudit(state.progress)||state.reviewed>0
   $('automationSettings').hidden=!automatic||!state.automation
   $('videoThreshold').disabled=mode==='hybrid'||!permitted('delivery')
   $('autoHint').textContent=mode==='hybrid'?'Фото отбирает модель. Посты с видео и GIF целиком идут на ручную сверку.':

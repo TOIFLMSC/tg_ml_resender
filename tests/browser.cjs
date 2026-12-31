@@ -1308,6 +1308,12 @@ await nav('round')
 await page.evaluate(x=>{applyRound(x);round()},shortRound)
 assert.match(await text('#roundStats'),/Готово кандидатов 0 из 3/)
 assert(await page.locator('#shrink').isVisible())
+const partialAudit={...shortRound,round_limit:15,active_learning:false,progress:{audit:true,can_shrink:true}}
+await page.evaluate(x=>{applyRound(x);round();resultProgress()},partialAudit)
+assert.match(await text('#prepTitle'),/Мини-сверка/)
+assert.doesNotMatch(await text('#round'),/undefined|NaN/)
+for(const id of ['roundStats','forecastBar','modelMeter','nextFit'])assert(await page.locator('#'+id).isHidden())
+assert(await page.locator('#shrink').isVisible())
 let shrinks=0
 await page.route('**/api/shrink',r=>{
  assert.deepEqual(r.request().postDataJSON(),{round:shortRound.round})
@@ -1331,11 +1337,21 @@ const quality={sources:[{source:unsafePost,posts:10,useful:3,useful_pct:30,contr
   models:[{family:'DINO',version:'fixture-cpu',forecasts:10,items:25,compute_ms:null}]}}
 await page.route('**/api/state',async r=>{
  const data=await (await r.fetch()).json()
- await r.fulfill({json:{...data,round:shortRound.round+1,quality,automation:{...data.automation,audit}}})
+ const last_result={metrics:{},summary:{round:shortRound.round,posts:7,yes:2,no:5,skip:0,sample:'audit'}}
+ await r.fulfill({json:{...data,round:shortRound.round+1,quality,last_result,automation:{...data.automation,audit}}})
 },{times:1})
 await click('#shrink')
 await page.waitForSelector('#quality:visible')
 assert.equal(shrinks,2)
+for(const [sample,label] of [['audit','Мини-сверка'],['active','Активный выбор'],['dependent','Повторная выборка']]){
+ if(sample!=='audit')await page.evaluate(s=>{state.last_result.summary.sample=s;metrics()},sample)
+ assert((await text('#resultVotes')).includes(label))
+ assert.match(await text('#resultVotes'),/не входит в независимые метрики/)
+ assert.match(await text('#scores'),/Все раунды/)
+}
+await page.selectOption('#resultScope','all')
+assert(await page.locator('#resultVotes').isHidden())
+await page.selectOption('#resultScope','last')
 assert.match(await text('#auditSummary'),/Проверено пропусков 4 .*вручную 3/)
 await click('#auditMisses summary')
 assert((await text('#auditMisses')).includes(unsafePost+' · позиции 2, 4'))

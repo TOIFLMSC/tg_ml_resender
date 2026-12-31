@@ -501,9 +501,32 @@ class Store:
         )
         return True
 
+    def targeted_rounds(self):
+        """Separate operational review data from independent model admission."""
+        ranked = self.get(f"ranked:{self.get('epoch', 0)}", {})
+        result = {}
+        for post, number, audit in self.db.execute(
+            """SELECT p.id,p.round,t.value FROM posts p
+            LEFT JOIN settings t ON t.key='audit:'||p.id
+            WHERE p.invalid=0 AND p.history=0 AND p.review IS NOT NULL AND p.round<?""",
+            (self.get("round", 1),),
+        ):
+            if audit == "true":
+                result[number] = "audit"
+            elif ranked.get(post, number) < number:
+                result.setdefault(number, "dependent")
+        for key, raw in self.db.execute(
+            "SELECT key,value FROM settings WHERE key GLOB 'active:*' OR key GLOB 'audit_round:*'"
+        ):
+            prefix, _, number = key.partition(":")
+            if number.isdigit() and json.loads(raw):
+                result[int(number)] = "audit" if prefix == "audit_round" else "active"
+        return result
+
     def metrics(self, *, latest=False):
         results = {}
         used = set()
+        excluded = {} if latest else self.targeted_rounds()
         current = self.get("round", 1)
         for r in self.db.execute(
             """SELECT version,scores,items,review,round FROM predictions JOIN posts ON post=id
@@ -511,6 +534,8 @@ class Store:
             AND review IS NOT NULL ORDER BY round,post""",
             (current - 1 if latest else 1, current),
         ):
+            if r["round"] in excluded:
+                continue
             panel = self.get("panel:" + str(r["round"]), [])
             if panel and r["version"] not in panel:
                 continue
@@ -539,7 +564,8 @@ class Store:
             for choice in archive(self):
                 if self.get(f"audit_round:{choice['round']}"):
                     rows.append(choice)
-                    seen.update(item["key"] for item in choice["items"])
+                    for item in choice["items"]:
+                        self.photos.reserve(seen, item["key"])
                     channels[choice["post"]] = self.post(choice["post"])["source"]
         for row in self.db.execute(
             """SELECT p.id,scores,series FROM posts p JOIN predictions m ON m.post=p.id

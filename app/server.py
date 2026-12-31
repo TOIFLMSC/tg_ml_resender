@@ -231,6 +231,8 @@ def make_app(root, cfg):
         previous = None
         if number > 1:
             previous = {"round": number - 1, "posts": 0, "yes": 0, "no": 0, "skip": 0}
+            if sample := db.targeted_rounds().get(number - 1):
+                previous["sample"] = sample
             for row in sql.execute(
                 "SELECT review FROM posts WHERE round=? AND review IS NOT NULL AND invalid=0",
                 (number - 1,),
@@ -379,8 +381,7 @@ def make_app(root, cfg):
         if parallel.enabled(db):
             result["progress"] = parallel.progress(db)
         elif db.get("mode") == "auto" and reviewed and not current:
-            result["progress"] = {"can_shrink": True}
-        result["active_learning"] = db.get("active_learning", False)
+            result["progress"] = {"audit": True, "can_shrink": True}
         if not current and (reviewed < round_limit or parallel.enabled(db)):
             result["waiting"] = round_wait(panel, round_limit - reviewed)
         return result
@@ -429,6 +430,7 @@ def make_app(root, cfg):
         catalog = db.get("catalog", {"channels": [], "folders": []})
         return {
             **round_state(),
+            "active_learning": db.get("active_learning", False),
             "catalog": catalog,
             "sources": list(db.get("sources", {})),
             "source_starts": db.get("source_starts", {}),
@@ -557,7 +559,7 @@ def make_app(root, cfg):
         elif name == "review":
             submit_review(data)
             return web.json_response({"ok": True, "review_state": round_state()})
-        elif name == "shrink":
+        elif name == "shrink" or (name == "close" and db.get("mode") == "auto"):
             with sql:
                 if type(data["round"]) is not int or data["round"] != db.get("round", 1):
                     raise Conflict("Сверка изменилась")
@@ -930,7 +932,6 @@ def make_app(root, cfg):
         allow("settings", "delivery", tuple(settings_fields | extra | other for extra in (
             set(), {"cuts"}, {"active_learning"}, {"cuts", "active_learning"}
         ) for other in (set(), {"automation"})))
-        allow("shrink", "collection", ({"round"},))
         allow("inventory-reactions", "delivery", (set(),))
         allow("refresh-reactions", "delivery", (set(),))
         allow("choose-reaction", "delivery", ({"ref", "rev", "icons"},))
@@ -939,6 +940,12 @@ def make_app(root, cfg):
         allow("cancel-send", "delivery", ({"id"},))
 
         async def flow_action(data, permit):
+            if data["op"] == "shrink":
+                if "collection" not in permissions:
+                    raise web.HTTPForbidden()
+                if set(data) != {"op", "round"} or type(data["round"]) is not int:
+                    raise ValueError()
+                return await perform("shrink", {"round": data["round"]}, permit)
             allowed = {"inventory": {"op"}, "running": {"op"}, "paused": {"op"},
                        "retrain": {"op"}, "retry": {"op", "id"}, "limits": {"op", "values"}}
             if set(data) != allowed.get(data["op"]):

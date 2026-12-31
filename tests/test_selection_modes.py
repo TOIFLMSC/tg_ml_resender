@@ -8,7 +8,11 @@ from app.server import make_app
 from app.store import Conflict, Store
 
 from .test_flow import CFG, items
+from .test_panel_controls import account as account_fixture
+from .test_panel_controls import remote
 from .test_selection import trial
+
+account = account_fixture
 
 
 def add(s, pid, scores, *, video=False, source="a"):
@@ -87,6 +91,21 @@ def test_single_slot_refills_turn_through_all_sources():
     assert taken == ["x0", "y0", "z0", "x1", "y1", "z1", "x2"]
 
 
+@pytest.mark.parametrize("slots", [1, 10])
+def test_mini_review_precedes_similar_model_pick_even_with_rotation(tmp_path, slots):
+    s = setup(tmp_path)
+    manual = add(s, "manual", [0.1], source="b")
+    other = add(s, "model", [0.99])
+    s.review("manual", 0, [1], ["-"])
+    with s.db:
+        assert s.finish_round(early=True)
+    s.photos.link(manual[0]["key"], other[0]["key"])
+    batch = publishing.batch(s, slots, auto=True)
+    assert [row["post"] for row in batch["rows"]] == ["manual"]
+    assert publishing.release(s, slots, batch["tag"], auto=True) == 1
+    assert not publishing.batch(s, slots, auto=True)["rows"]
+
+
 def test_refill_after_lower_cut_keeps_issued_album_intact(tmp_path):
     s = setup(tmp_path)
     add(s, "old", [0.91, 0.34])
@@ -116,18 +135,36 @@ async def test_hybrid_gif_without_any_model_or_panel_respects_manual_skip(tmp_pa
     async with TestClient(TestServer(make_app(tmp_path, {**CFG, "processing_enabled": True}))) as c:
         state = await (await c.get("/api/state", headers=headers)).json()
         assert state["current"]["id"] == "gif"
-        assert (await c.post("/api/shrink", headers=headers, json={"round":1})).status == 409
+        assert (await c.post("/api/shrink", headers=headers, json={"round": 1})).status == 409
         data = {"round": 1, "id": "gif", "revision": 0, "votes": [0], "groups": ["-"]}
         assert (await c.post("/api/review", headers=headers, json=data)).status == 200
         state = await (await c.get("/api/state", headers=headers)).json()
         assert state["progress"]["can_shrink"]
-        assert (await c.post("/api/shrink", headers=headers, json={"round":1})).status == 200
-        assert (await c.post("/api/shrink", headers=headers, json={"round":1})).status == 409
+        assert (await c.post("/api/shrink", headers=headers, json={"round": 1})).status == 200
+        assert (await c.post("/api/shrink", headers=headers, json={"round": 1})).status == 409
     s = Store(tmp_path, [23, -1001, -1002])
     assert s.get("round") == 2
     with pytest.raises(Conflict):
         s.batch("cpu", 47)
     assert not s.preview("cpu", 47, auto=True)
+
+
+async def test_legacy_close_does_not_skip_waiting_hybrid_cards(tmp_path):
+    s = setup(tmp_path)
+    for i in ("1", "2"):
+        gif = {**items(1)[0], "key": i * 64, "kind": "animation"}
+        s.add(i, "a", s.get("sources")["a"] + 1, False, [gif])
+        (s.flow.preview / gif["key"]).write_bytes(b"RIFF")
+    s.flow.audit()
+    s.review("1", 0, [1], ["-"])
+    s.db.close()
+    headers = {"Authorization": "Bearer " + CFG["ui_key"]}
+    async with TestClient(TestServer(make_app(tmp_path, CFG))) as c:
+        for path in ("close", "shrink"):
+            r = await c.post("/api/" + path, headers=headers, json={"round": 1})
+            assert r.status == 409
+        state = await (await c.get("/api/state", headers=headers)).json()
+        assert state["round"] == 1 and state["current"]["id"] == "2"
 
 
 def test_shadow_blocks_old_tag_and_skipped_attachment(tmp_path):
@@ -193,6 +230,45 @@ def test_ranked_pool_not_control_or_calibration(tmp_path):
         report = selection.capture(s, 1)
     assert report["dependent"] == 1
     assert not report["complete"] and not report["calibration"]
+    assert s.metrics(latest=True) and not s.metrics()
+
+
+@pytest.mark.parametrize("sample", ["active", "audit"])
+async def test_targeted_round_is_not_auto_admission(tmp_path, sample):
+    s = trial(tmp_path, shadow=False, active=sample == "active")
+    if sample == "audit":
+        with s.db:
+            s.put("audit_round:1", {"epoch": 0, "model": "v"})
+    version = s.get("panel:1")[0]
+    assert s.metrics(latest=True) and not s.metrics()
+    s.db.close()
+    headers = {"Authorization": "Bearer " + CFG["ui_key"]}
+    cfg = {**CFG}
+    async with TestClient(TestServer(make_app(tmp_path, cfg))) as c:
+        cfg["delivery_enabled"] = True
+        state = await (await c.get("/api/state", headers=headers)).json()
+        assert state["last_result"]["summary"]["sample"] == sample
+        data = {"mode": "auto", "model": version, "threshold": 47}
+        assert (await c.post("/api/settings", headers=headers, json=data)).status == 409
+
+
+@pytest.mark.parametrize("rights", ["basic", "collection"])
+async def test_public_shrink_via_existing_caddy_route(monkeypatch, tmp_path, account, rights):
+    async with remote(monkeypatch, tmp_path, account, rights) as (post, _, _, conn):
+        s = conn.s
+        with s.db:
+            s.put("mode", "auto")
+            s.put("automation", {"mini": 15, "video": 70, "diverse": False, "hybrid": False})
+        add(s, "audited", [0.3])
+        s.review("audited", 0, [1], ["-"])
+        data = {"op": "shrink", "round": 2}
+        if rights == "basic":
+            await post("control", data, 403)
+            assert s.get("round") == 2
+        else:
+            await post("control", data)
+            assert s.get("round") == 3 and s.get("last_audit") == 2
+            await post("control", data, 409)
 
 
 async def test_active_sync_updates_owner_deck_without_another_worker_poll(tmp_path):
