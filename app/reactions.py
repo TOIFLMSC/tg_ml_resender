@@ -13,6 +13,7 @@ from . import publishing as pub
 from . import reaction_feedback
 from .store import Conflict
 
+MAX_REACTIONS = 3
 VIEW_INTERVAL = 20 * 60
 REACTION_TTL = 24 * 60 * 60
 
@@ -82,7 +83,7 @@ async def max_choices(client, me):
     config = await client(functions.help.GetAppConfigRequest(hash=0))
     for entry in config.config.value:
         if entry.key == "reactions_user_max_premium":
-            return min(2, int(entry.value.value))
+            return max(1, min(MAX_REACTIONS, int(entry.value.value)))
     return 1
 
 
@@ -154,7 +155,7 @@ async def inventory(s, reader, cfg):
                 if rgb:
                     colors[it["key"]] = rgb
             sets = {tuple(own(m)) for m in part if own(m)}
-            if len(sets) != 1 or len(next(iter(sets))) > 2:
+            if len(sets) != 1 or len(next(iter(sets))) > MAX_REACTIONS:
                 skipped += 1
                 continue
             samples.append(
@@ -208,7 +209,7 @@ async def inventory(s, reader, cfg):
 def allowed(s, values):
     if (
         not isinstance(values, list)
-        or len(values) > min(2, s.get("reaction_cap", 1))
+        or len(values) > min(MAX_REACTIONS, s.get("reaction_cap", 1))
         or any(v not in [i["id"] for i in s.get("reaction_icons", [])] for v in values)
         or len(values) != len(set(values))
     ):
@@ -420,6 +421,7 @@ def exchange(s, data):
                 if (
                     before["origin"] not in ("empty", "model") or before["rev"] != row.get("rev")
                     or not isinstance(row.get("icons"), list)
+                    or len(row["icons"]) > 2  # Only the owner can select a third reaction.
                     or not all(isinstance(v, str) and v in vocab for v in row["icons"])
                 ):
                     continue

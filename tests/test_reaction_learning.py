@@ -79,6 +79,25 @@ def test_replacement_and_class_balance():
     assert y[13, 0] == 1 and y[13, -1] == 1
 
 
+def test_three_reactions_share_one_companion_and_still_recommend_a_pair():
+    row = label(1, ["a", "b", "custom:1"], prediction=["a", "b"], predicted=True)
+    y, support = learning.targets([row], VOCAB)
+    assert y[0].tolist() == [1, 0, 0, 0, 0, 0.5, 0.5, 0, 0, 1]
+    assert support.tolist() == [1, 1, 1, 0]
+
+    head = learning.learn([(np.ones(1), row)], VOCAB, 0)
+    assert head["w"].shape == (1, 2 * len(VOCAB) + 2)
+    assert head["b"].tolist() == y[0].tolist()
+    compatibility = np.asarray(head["compatibility"])
+    # A manual decision weighs 1.5, split equally before row-wise shrinkage.
+    assert compatibility[0].tolist() == pytest.approx([0, 0.75 / 2.5, 0.75 / 2.5, 0])
+    assert compatibility[:, 0].tolist() == pytest.approx([0, 0.75 / 1.75, 0.75 / 1.75, 0])
+    assert compatibility[1, 2] == compatibility[2, 1] == 0
+    selected, top = learning.recommend(head, head["b"], VOCAB, 3)
+    assert selected == ["a", "b"]
+    assert top == ["a", "b", "custom:1"]
+
+
 def test_preference_changes_ranking_and_rejected_companion():
     rows = [label(i, ["a"]) for i in range(20)]
     rows += [label(i, ["b"], prediction=["a"], predicted=True) for i in range(20, 23)]
@@ -181,6 +200,58 @@ class Gate:
                 raise InterruptedError()
 
         yield check
+
+
+def test_cached_reaction_v2_refits_only_for_triples(rep):
+    work = fixture_work()
+    work["cap"] = 3
+    add_features(rep, work)
+    features = rep.db.execute("SELECT key,encoder,rowid FROM features ORDER BY rowid").fetchall()
+
+    def old_revision():
+        return fingerprint(
+            ["reaction-v2", work["dataset"], work["icons"], work["cap"], work["colors"], features]
+        )
+
+    assert ml.revision_for(rep.db, work) == old_revision()
+    for row in work["labels"]:
+        row.update(icons=["a", "b", "custom:1"], origin="manual")
+    work["dataset"] = fingerprint([work["labels"], work["colors"]])
+    old = old_revision()
+    # The previous worker fitted only the primary score for these triples.
+    head = {
+        "layout": {"color": 4},
+        "w": np.zeros((4, 10)).tolist(),
+        "b": [1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        "support": [40, 40, 40, 0],
+        "compatibility": np.zeros((4, 4)).tolist(),
+    }
+    cached = json.dumps({"recipe": "reaction-v2", "heads": {"Color": head}, "report": {}})
+    rep.db.execute("CREATE TABLE reaction_runs(rev TEXT PRIMARY KEY, weights TEXT)")
+    rep.db.execute("INSERT INTO reaction_runs VALUES(?,?)", (old, cached))
+    saved = []
+
+    def fetch(path, body):
+        if body.get("save"):
+            saved.append(body)
+            return io.BytesIO(b'{"ok":true}')
+        return io.BytesIO(json.dumps(work).encode())
+
+    rep.fetch = fetch
+    gate = Gate()
+    ml.cycle(rep, gate, {})
+    assert gate.jobs == ["reaction-fit", "reaction-rank"]
+    new = ml.revision_for(rep.db, work)
+    assert new != old and saved[0]["report"]["version"] == new[:12]
+    assert saved[0]["results"][0]["icons"] == ["a", "b"]
+    assert rep.db.execute("SELECT rev FROM reaction_runs ORDER BY rowid").fetchall() == [
+        (old,),
+        (new,),
+    ]
+    restarted = SimpleNamespace(db=rep.db, fetch=fetch)
+    ml.cycle(restarted, gate, {})
+    assert gate.jobs == ["reaction-fit", "reaction-rank", "reaction-rank"]
+    assert saved[1] == saved[0]
 
 
 def test_exchange_and_recovery(rep):

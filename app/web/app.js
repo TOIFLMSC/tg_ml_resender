@@ -1609,7 +1609,8 @@ function paletteInfo(p){
   if(icon.number)sample.tabIndex=0
   $('paletteSwatches').append(sample)
  }
- const hint=p.maximum===1?'Можно выбрать одну реакцию.':'Можно выбрать до двух реакций.'
+ const hint=p.maximum===1?'Можно выбрать одну реакцию.':
+  p.maximum===3?'Можно выбрать до трёх реакций.':'Можно выбрать до двух реакций.'
  $('paletteHint').textContent=info.pending&&!p.icons.length?'Получаем список из Telegram.':!p.icons.length?'В канале нет доступных реакций.':hint+
   (info.custom?' Номера особых эмодзи совпадают с номерами в Resend.':'')+
   (info.fallback?' У части эмодзи временно упрощённое превью.':'')+
@@ -1667,7 +1668,7 @@ function editIcons(block,row){
      else if(picked.includes(id))picked=picked.filter(x=>x!==id)
      else if(p.maximum===1)picked=[id]
      else if(picked.length<p.maximum)picked.push(id)
-     else throw Error('Сначала снимите одну из двух реакций')
+     else throw Error('Сначала снимите одну из выбранных реакций')
      render(id)
     })
     swatch(b,available.get(id));b.setAttribute('aria-pressed',picked.includes(id))

@@ -128,7 +128,7 @@ def revision(icons, cap):
 
 
 def install(s, icons, cap):
-    if not 1 <= cap <= 2:
+    if type(cap) is not int or not 1 <= cap <= reactions.MAX_REACTIONS:
         raise Conflict("Неизвестный лимит реакций")
     old = s.get("reaction_icons", [])
     old_cap = s.get("reaction_cap", 1)

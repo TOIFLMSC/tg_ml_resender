@@ -954,12 +954,12 @@ for(const period of ['25','100','all','50']){
 await page.evaluate(data=>{state.publication=data;publication()},previousPublication)
 assert.equal(await page.locator('#feedback').isVisible(),Boolean(previousPublication.feedback))
 await page.route('**/api/refresh-reactions',r=>r.fulfill({json:{
- palette:{version:'demo',custom:2,manual:customIds,stamp:1771111111},maximum:2,icons
+ palette:{version:'demo',custom:2,manual:customIds,stamp:1771111111},maximum:3,icons
 }}))
 await nav('batch')
 await page.waitForFunction(()=>document.querySelector('#paletteTitle').textContent.includes('Особых 2'))
 await click('#reactionPalette summary')
-assert.match(await text('#paletteHint'),/№1, №2/)
+assert.match(await text('#paletteHint'),/до трёх реакций.*№1, №2/)
 await click('#previewBtn');await page.waitForSelector('.entry')
 assert.match(await text('#preview'),/1, 3, 4/);assert(await page.locator('#release').isDisabled())
 const parts=['Серия A','Серия B','Отдельные'].map((series,i)=>({
@@ -1023,6 +1023,11 @@ await page.keyboard.press('Escape')
 await editors.nth(2).getByText('Заменить').click()
 assert.equal(await editors.nth(2).locator('.reactionLabel').count(),0)
 assert.equal(await editors.nth(2).locator('[aria-pressed]').count(),icons.length)
+for(const icon of ['👍','❤️','✨'])await editors.nth(2).getByTitle(icon,{exact:true}).click()
+assert.equal(await editors.nth(2).locator('[aria-pressed=true]').count(),3)
+await editors.nth(2).getByText('Подтвердить').click()
+await page.waitForFunction(()=>document.querySelectorAll('.entry .iconChoices')[2]?.innerText.includes('Ваш выбор'))
+assert.deepEqual(chosen.icons,['🔥','👍','❤️'])
 await page.keyboard.press('Escape')
 const mockFeedback=async (next,hold,received)=>page.route('**/api/state',async r=>{
  received?.(r.request())

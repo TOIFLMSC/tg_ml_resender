@@ -51,11 +51,12 @@ def targets(rows, vocab):
     for i, row in enumerate(rows):
         icons = row["icons"]
         y[i, -2] = not icons
-        y[i, -1] = len(icons) == 2
+        y[i, -1] = len(icons) >= 2
         if icons:
             y[i, ids[icons[0]]] = 1
-        if len(icons) == 2:
-            y[i, size + ids[icons[1]]] = 1
+        # A manual triple shares the single companion slot before class balancing.
+        for icon in icons[1:]:
+            y[i, size + ids[icon]] = 1 / (len(icons) - 1)
 
     # A replacement constrains the difference between the two scores. Apply
     # equal and opposite adjustments only to the changed positions.
@@ -111,10 +112,15 @@ def learn(samples, vocab, days):
     ids = {icon: i for i, icon in enumerate(vocab)}
     pairs = np.zeros((len(vocab), len(vocab)))
     for row, value in zip(rows, weight, strict=True):
-        if len(row["icons"]) == 2:
-            a, b = (ids[k] for k in row["icons"])
-            pairs[a, b] += value
-            pairs[b, a] += value
+        icons = row["icons"]
+        if len(icons) < 2:
+            continue
+        a = ids[icons[0]]
+        share = value / (len(icons) - 1)
+        for icon in icons[1:]:
+            b = ids[icon]
+            pairs[a, b] += share
+            pairs[b, a] += share
     # Shrink compatibility estimates for pairs seen only once.
     compatibility = pairs / (1 + pairs.sum(axis=1, keepdims=True))
     return {
