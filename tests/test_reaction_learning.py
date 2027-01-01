@@ -202,6 +202,58 @@ class Gate:
         yield check
 
 
+def test_cached_reaction_v2_refits_only_for_triples(rep):
+    work = fixture_work()
+    work["cap"] = 3
+    add_features(rep, work)
+    features = rep.db.execute("SELECT key,encoder,rowid FROM features ORDER BY rowid").fetchall()
+
+    def old_revision():
+        return fingerprint(
+            ["reaction-v2", work["dataset"], work["icons"], work["cap"], work["colors"], features]
+        )
+
+    assert ml.revision_for(rep.db, work) == old_revision()
+    for row in work["labels"]:
+        row.update(icons=["a", "b", "custom:1"], origin="manual")
+    work["dataset"] = fingerprint([work["labels"], work["colors"]])
+    old = old_revision()
+    # The previous worker fitted only the primary score for these triples.
+    head = {
+        "layout": {"color": 4},
+        "w": np.zeros((4, 10)).tolist(),
+        "b": [1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        "support": [40, 40, 40, 0],
+        "compatibility": np.zeros((4, 4)).tolist(),
+    }
+    cached = json.dumps({"recipe": "reaction-v2", "heads": {"Color": head}, "report": {}})
+    rep.db.execute("CREATE TABLE reaction_runs(rev TEXT PRIMARY KEY, weights TEXT)")
+    rep.db.execute("INSERT INTO reaction_runs VALUES(?,?)", (old, cached))
+    saved = []
+
+    def fetch(path, body):
+        if body.get("save"):
+            saved.append(body)
+            return io.BytesIO(b'{"ok":true}')
+        return io.BytesIO(json.dumps(work).encode())
+
+    rep.fetch = fetch
+    gate = Gate()
+    ml.cycle(rep, gate, {})
+    assert gate.jobs == ["reaction-fit", "reaction-rank"]
+    new = ml.revision_for(rep.db, work)
+    assert new != old and saved[0]["report"]["version"] == new[:12]
+    assert saved[0]["results"][0]["icons"] == ["a", "b"]
+    assert rep.db.execute("SELECT rev FROM reaction_runs ORDER BY rowid").fetchall() == [
+        (old,),
+        (new,),
+    ]
+    restarted = SimpleNamespace(db=rep.db, fetch=fetch)
+    ml.cycle(restarted, gate, {})
+    assert gate.jobs == ["reaction-fit", "reaction-rank", "reaction-rank"]
+    assert saved[1] == saved[0]
+
+
 def test_exchange_and_recovery(rep):
     work = fixture_work()
     calls = []

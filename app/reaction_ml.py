@@ -176,7 +176,11 @@ def revision_for(db, work):
         if key in keys and name in FEATURES["Hybrid"]
     ]
     colors = {k: value for k, value in work["colors"].items() if k in keys}
-    return fingerprint([RECIPE, work["dataset"], work["icons"], work["cap"], colors, features])
+    inputs = [RECIPE, work["dataset"], work["icons"], work["cap"], colors, features]
+    # Older reaction-v2 fits ignored both companions on triples.
+    if any(len(row.get("icons", ())) == 3 for row in work["labels"]):
+        inputs.append("triple-companions-v1")
+    return fingerprint(inputs)
 
 
 def cycle(rep, gate, hub):
