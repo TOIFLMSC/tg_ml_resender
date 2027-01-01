@@ -148,10 +148,29 @@ def test_failed_transaction_does_not_publish_link():
     db.close()
 
 
+@pytest.mark.parametrize("tool", ["ffprobe", "ffmpeg"])
+def test_unavailable_tool_is_retryable(tmp_path, monkeypatch, tool):
+    path = tmp_path / "input"
+    path.touch()
+
+    def run(args, **kwargs):
+        if args[0] == tool:
+            raise FileNotFoundError(tool)
+        return b'{"streams":[{"width":320,"height":240,"duration":"2.4"}]}'
+
+    monkeypatch.setattr(subprocess, "check_output", run)
+    with pytest.raises(FileNotFoundError, match=tool):
+        video.describe(path)
+
+
+def test_missing_file_is_retryable(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        video.describe(tmp_path / "missing")
+
+
 def test_bad_input_and_resource_limits(tmp_path, monkeypatch):
     path = tmp_path / "broken"
     path.write_bytes(b"bad")
-    assert video.describe(tmp_path / "missing") is None
     calls = []
 
     def run(args, *, timeout, stderr):
@@ -166,8 +185,16 @@ def test_bad_input_and_resource_limits(tmp_path, monkeypatch):
         raise subprocess.TimeoutExpired(args, timeout)
 
     monkeypatch.setattr(subprocess, "check_output", run)
-    assert video.describe(path) is None
+    with pytest.raises(OSError) as err:
+        video.describe(path)
+    assert isinstance(err.value.__cause__, subprocess.TimeoutExpired)
     assert [a[0] for a in calls] == ["ffprobe", "ffmpeg"]
+
+    def invalid(args, **kwargs):
+        raise subprocess.CalledProcessError(1, args)
+
+    monkeypatch.setattr(subprocess, "check_output", invalid)
+    assert video.describe(path) is None
     monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: b'{"streams":[]}')
     assert video.describe(path) is None
     monkeypatch.setattr(video, "_probe", lambda _: (2.4, 4 / 3))

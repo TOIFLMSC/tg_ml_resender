@@ -3,6 +3,7 @@ import numpy as np
 import pytest
 
 from app import worker
+from app.store import dump
 
 from .test_content_preferences import album
 from .test_prediction_batches import replica, run
@@ -105,4 +106,77 @@ def test_late_pairs_refit_without_new_labels_and_preserve_cursors(tmp_path, monk
     rep.sync()
     assert run(rep) == old and len(labels) == 5
     assert rep.db.execute("SELECT count(*) FROM runs").fetchone()[0] == 2
+    rep.db.close()
+
+
+@pytest.mark.parametrize("hidden,expected", [
+    ([1, 2, 3], True), ([1], False), (None, False),
+])
+@pytest.mark.parametrize("complete", [False, True])
+def test_partial_assignment_requires_all_missing_heads_hidden(
+    tmp_path, monkeypatch, hidden, expected, complete
+):
+    rep, sent, _, reply = replica(tmp_path, monkeypatch, count=2)
+    version = run(rep)
+    post = rep.snapshot()[4]
+    post["items"] += [
+        {"key": key * 64, "kind": kind, "transfer": True}
+        for key, kind in [("a", "video"), ("b", "photo"), ("c", "animation"), ("d", "photo")]
+    ]
+    with rep.db:
+        rep.db.execute("UPDATE posts SET content=? WHERE post='4'", (dump(post),))
+        for item in post["items"][1:]:
+            if complete or item["kind"] == "photo":
+                rep.db.execute("INSERT INTO features VALUES(?,?,?)", (
+                    item["key"], "test", np.array([1], dtype="float32").tobytes()
+                ))
+    reply.update(work={"4": [version]}, panel=[version])
+    if hidden is not None:
+        reply["work_hidden"] = {"4": hidden}
+    requests = []
+    fetch = rep.fetch
+
+    def capture(path, data):
+        requests.append(data)
+        return fetch(path, data)
+
+    rep.fetch = capture
+    rep.sync()
+    sent.clear()
+    ranked = []
+    original = worker.rank_post
+
+    def rank(p, *args):
+        ranked.append([item["kind"] for item in p["items"]])
+        return original(p, *args)
+
+    monkeypatch.setattr(worker, "rank_post", rank)
+    assert run(rep) == version
+    assert all(data["masked_review"] == 1 for data in requests)
+    if expected:
+        assert ranked == [["photo", "photo", "photo"]]
+        assert sent == [[{
+            "post": "4", "version": version, "masked": [1, 3],
+            "scores": [0.75, 0, 0.75, 0, 0.75], "groups": ["-", "?", "-", "?", "-"],
+        }]]
+        assert rep.snapshot()[4]["items"] == post["items"]
+    else:
+        assert not sent
+    reply.pop("work_hidden", None)
+    rep.sync()
+    assert rep.work_hidden == {}
+    rep.db.close()
+
+
+def test_complete_heads_and_outside_assignments_never_insert_placeholders(tmp_path, monkeypatch):
+    rep, sent, _, reply = replica(tmp_path, monkeypatch, count=1)
+    version = run(rep)
+    reply.update(work={"4": [version]}, panel=[version], work_hidden={"4": [0]})
+    rep.sync()
+    sent.clear()
+    run(rep)
+    assert sent == [[{"post": "4", "version": version, "groups": ["-"], "scores": [0.75]}]]
+    reply.update(work=None)
+    rep.sync()
+    assert rep.work_hidden == {}
     rep.db.close()

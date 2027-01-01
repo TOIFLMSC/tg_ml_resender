@@ -1143,6 +1143,37 @@ def format_post(post, items, footer, only):
     return result.text, domain_entities_to_aiogram(result.entities)
 
 
+async def backfill_clips(s, connection):
+    """Old videos may only have a review excerpt. Fingerprint verified originals only."""
+    while True:
+        for source, history, item in list(dedup.unindexed_clips(s)):
+            while (s.flow.mode != "running" or not connection.ready
+                   or s.get("reader_retry_at", 0) > time.time()
+                   or connection.reader.download_lock.locked()):
+                await asyncio.sleep(5)
+            key = item["key"]
+            reader = connection.reader
+            if (key in s.photos.video.known or s.get("video_exact:" + key)
+                    or source not in s.get("training" if history else "sources", {})):
+                continue
+            try:
+                path = s.media / key
+                if path.is_file():
+                    await dedup.index_media(s, key, item["kind"], path)
+                elif (item.get("origin") and source in reader.allowed
+                      and item.get("bytes", 0) <= s.flow.limits["file"]):
+                    await reader.materialize(source, item, key, index_only=True)
+                else:
+                    continue
+            except FloodWaitError as exc:
+                reader.note_flood(exc)
+            except (RPCError, BufferError, OSError, ValueError, IndexError, KeyError) as exc:
+                with s.db:
+                    s.put("video_index_error", type(exc).__name__)
+            await asyncio.sleep(15)
+        await asyncio.sleep(3600)
+
+
 class Publisher:
     def __init__(self, s, cfg, bot=None, reader=None):
         self.reader = reader
@@ -2041,37 +2072,6 @@ class Publisher:
                     s.put("photo_index_error", type(exc).__name__)
                 await asyncio.sleep(60)
 
-    async def backfill_clips(self):
-        """Old videos may only have a review excerpt. Fingerprint verified originals only."""
-        s = self.s
-        while True:
-            for source, history, item in list(dedup.unindexed_clips(s)):
-                while (s.flow.mode != "running" or not self.reader.ready
-                       or s.get("reader_retry_at", 0) > time.time()
-                       or self.reader.reader.download_lock.locked()):
-                    await asyncio.sleep(5)
-                key = item["key"]
-                reader = self.reader.reader
-                if (key in s.photos.video.known or s.get("video_exact:" + key)
-                        or source not in s.get("training" if history else "sources", {})):
-                    continue
-                try:
-                    path = s.media / key
-                    if path.is_file():
-                        await dedup.index_media(s, key, item["kind"], path)
-                    elif (item.get("origin") and source in reader.allowed
-                          and item.get("bytes", 0) <= s.flow.limits["file"]):
-                        await reader.materialize(source, item, key, index_only=True)
-                    else:
-                        continue
-                except FloodWaitError as exc:
-                    reader.note_flood(exc)
-                except (RPCError, BufferError, OSError, ValueError, IndexError, KeyError) as exc:
-                    with s.db:
-                        s.put("video_index_error", type(exc).__name__)
-                await asyncio.sleep(15)
-            await asyncio.sleep(3600)
-
     async def replenish(self):
         """Plan the next cards even while the ordered sender is uploading a previous album."""
         while True:
@@ -2092,7 +2092,7 @@ class Publisher:
     async def run(self):
         await self.index_local()
         tasks = [asyncio.create_task(job()) for job in
-                 (self.backfill_photos, self.backfill_clips, self.poll, self.maintenance, self.replenish)]
+                 (self.backfill_photos, self.poll, self.maintenance, self.replenish)]
         try:
             while True:
                 for task in tasks:

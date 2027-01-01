@@ -33,6 +33,7 @@ def window(store):
     learning = active(store)
     used = dedup.review_used(store)
     supports = store.get("supports", ["photo", "video"])
+    masked = store.get("masked_review", False)
     channels = {}
     by_id = {}
     media = {}
@@ -58,7 +59,8 @@ def window(store):
         keys = {items[i]["key"] for i in indices}
         if post in excluded:
             continue
-        if any(("photo" if i["kind"] == "photo" else "video") not in supports for i in items):
+        required = [items[i] for i in indices] if masked else items
+        if any(("photo" if i["kind"] == "photo" else "video") not in supports for i in required):
             excluded.add(post)
             continue
         if not keys:
@@ -154,6 +156,28 @@ def jobs(store):
         if missing:
             work[post] = missing
     return work
+
+
+def work_hidden(store, requested):
+    """Only already hidden positions may be omitted by a partial model."""
+    if not requested or not store.get("masked_review"):
+        return {}
+    used = dedup.review_used(store)
+    omitted = {}
+    for post, raw, review in store.db.execute(
+        """SELECT id,items,review FROM posts WHERE invalid=0
+           AND id IN (SELECT value FROM json_each(?))""", (json.dumps(list(requested)),)
+    ):
+        if review:
+            # Keep the sealed mask even if another copy arrived after the vote.
+            hidden = json.loads(review).get("hidden", [])
+        else:
+            items = json.loads(raw)
+            visible = dedup.visible(store, items, used)
+            hidden = [i for i in range(len(items)) if i not in visible] if visible else []
+        if hidden:
+            omitted[post] = hidden
+    return omitted
 
 
 def progress(store):

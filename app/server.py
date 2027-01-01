@@ -27,7 +27,7 @@ from . import (
 from .clips import Playback
 from .connection import TelegramConnection
 from .store import MOSCOW, Conflict, Store
-from .telegram import Publisher
+from .telegram import Publisher, backfill_clips
 
 STATIC = Path(__file__).with_name("web")
 VERSION = re.compile(r"[a-zA-Z0-9._-]{1,85}")
@@ -769,6 +769,12 @@ def make_app(root, cfg):
             and [trained[r] for r in recipes] == versions
         )
 
+    def worker_review(review):
+        # Legacy train_series ignores "?" only. Keep the archive grouping intact.
+        for i in review.get("hidden", ()):
+            review["groups"][i] = "?"
+        return review
+
     async def sync(req):
         data = await req.json()
         if not isinstance(data, dict):
@@ -783,6 +789,8 @@ def make_app(root, cfg):
         rated = []
         with sql:
             db.put("worker", int(time.time()))
+            if current and bool(db.get("masked_review")) != (data.get("masked_review") == 1):
+                db.put("masked_review", data.get("masked_review") == 1)
             if (current and data.get("parallel") == 1 and db.get("history_done")
                     and db.get("mode", "closed") != "auto" and not parallel.enabled(db)):
                 db.put("parallel", True)
@@ -824,9 +832,21 @@ def make_app(root, cfg):
                         ready = []
                 if ready and (not initial or first_panel_matches(ready)):
                     db.put("panel", ready)
+            masked = any(isinstance(p, dict) and "masked" in p for p in predictions)
+            if masked and current:
+                assigned = parallel.jobs(db) if parallel.enabled(db) else {}
+                masks = parallel.work_hidden(db, assigned)
             for pred in predictions if current else ():
                 if not isinstance(pred, dict) or not VERSION.fullmatch(pred["version"]):
                     raise ValueError()
+                if "masked" in pred:
+                    slots = pred["masked"]
+                    if (pred["version"] not in assigned.get(pred["post"], ())
+                            or not isinstance(slots, list) or not slots
+                            or any(type(i) is not int or i not in masks.get(pred["post"], ())
+                                   or pred["scores"][i] != 0 or pred["groups"][i] != "?"
+                                   for i in slots)):
+                        raise Conflict("Изменились скрытые позиции прогноза")
                 if db.record_prediction(
                     pred["post"], pred["version"], pred["scores"], pred["groups"]
                 ):
@@ -868,6 +888,8 @@ def make_app(root, cfg):
         for post in posts:
             if (post.get("review") or {}).get("pending"):
                 post["review"] = None
+            elif post.get("review"):
+                worker_review(post["review"])
         events = [
             dict(x)
             for x in sql.execute(
@@ -875,13 +897,18 @@ def make_app(root, cfg):
                 (int(data.get("event", 0)),),
             )
         ]
+        for event in events:
+            if event["kind"] == "review" and '"hidden"' in event["data"]:
+                event["data"] = json.dumps(worker_review(json.loads(event["data"])))
+        work = parallel.jobs(db) if parallel.enabled(db) else None
         return web.json_response(
             {
                 "posts": posts,
                 "events": events,
                 "visual_pairs": db.photos.pairs(),
                 "rated": rated,
-                "work": parallel.jobs(db) if parallel.enabled(db) else None,
+                "work": work,
+                "work_hidden": parallel.work_hidden(db, work),
                 "round": db.get("round", 1),
                 "model": db.get("model"),
                 "epoch": db.get("epoch", 0),
@@ -903,8 +930,10 @@ def make_app(root, cfg):
         tasks = []
         connection.restore()
         tasks.append(asyncio.create_task(reactions.run(db,connection,cfg)))
-        if cfg.get("delivery_enabled"):
+        if cfg.get("processing_enabled"):
             tasks.append(asyncio.create_task(target_history.run(db, connection, cfg)))
+            tasks.append(asyncio.create_task(backfill_clips(db, connection)))
+        if cfg.get("delivery_enabled"):
             tasks.append(asyncio.create_task(palette.run(db,connection,cfg)))
             tasks.append(asyncio.create_task(Publisher(db, cfg, reader=connection).run()))
         try:

@@ -5,7 +5,7 @@ import json
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
-from app import dedup, parallel, publishing, target_history
+from app import dedup, parallel, publishing, selection_quality, target_history
 from app.server import make_app
 from app.store import Store
 
@@ -108,7 +108,13 @@ async def test_partial_album_review_keeps_positions_and_closes_round(tmp_path, e
         assert len((await res.json())["visual_pairs"]) == 1
         body.pop("predictions")
         res = await client.post("/api/worker/sync", headers=WORKER, json=body)
-        assert (await res.json())["round"] == 2
+        archived = await res.json()
+        assert archived["round"] == 2
+        # The legacy PC recognises "?" as the only unknown series label.
+        event = next(e for e in archived["events"] if e["kind"] == "review")
+        assert json.loads(event["data"])["groups"] == ["A", "?", "A"]
+        saved = next(p for p in archived["posts"] if p["id"] == "album")
+        assert saved["review"]["groups"] == ["A", "?", "A"]
     s = Store(tmp_path, [23, -1001, -1002])
     assert s.get("round") == 2
     row = s.post("album")
@@ -116,6 +122,8 @@ async def test_partial_album_review_keeps_positions_and_closes_round(tmp_path, e
     assert row["review"]["hidden"] == [1]
     assert row["review"]["groups"] == ["A", "-", "A"]
     assert len(s.metrics()["cpu"]) == 2
+    drift = selection_quality.status(s)["drift"]
+    assert drift[0]["recent"] == {"rounds": [1], "hits": 1, "likes": 1, "recall_pct": 100}
     assert [i["key"] for r in publishing.archive(s) for i in r["items"]] == [c["key"]]
 
 
@@ -159,3 +167,59 @@ def test_target_update_removes_approved_duplicate_without_changing_vote(tmp_path
     assert row["state"] == "duplicate" and row["vote"] == 1
     assert json.loads(row["items"])[0]["key"] == a["key"]
     assert not publishing.due(s)
+
+
+async def test_review_only_supported_positions_and_sealed_mask(tmp_path):
+    s = prepare(tmp_path)
+    photo, _, video = items(3)
+    published(s, video)
+    add(s, "mixed", photo, video)
+    with s.db:
+        s.put("supports", ["photo"])
+        parallel.refresh(s)
+    assert not s.get("lineup")
+    s.db.close()
+    async with TestClient(TestServer(make_app(tmp_path, CFG))) as client:
+        req = {"round": 1, "epoch": 0, "parallel": 1, "masked_review": 1}
+
+        async def sync(**payload):
+            return await client.post("/api/worker/sync", headers=WORKER, json=req | payload)
+
+        assert (await (await sync()).json())["work_hidden"] == {"mixed": [1]}
+        state = await (await client.get("/api/state", headers=UI)).json()
+        card = state["current"]
+        assert [item["key"] for item in card["items"]] == [photo["key"]]
+        vote = {"round": 1, "id": "mixed", "revision": card["revision"], "votes": [1], "groups": ["-"]}
+        assert (await client.post("/api/review", headers=UI, json=vote)).status == 200
+        assert (await (await sync()).json())["work_hidden"] == {"mixed": [1]}
+        pred = {"post": "mixed", "version": "cpu", "scores": [.91, 0], "groups": ["-", "?"], "masked": [1]}
+        assert (await sync(predictions=[dict(pred, masked=[0])])).status == 409
+        assert (await sync(predictions=[pred])).status == 200
+        assert (await (await sync()).json())["round"] == 2
+
+
+async def test_transient_video_failure_retries_after_restart(tmp_path, monkeypatch):
+    from app import video_dedup
+
+    from .test_video_dedup import descriptor
+
+    s = prepare(tmp_path)
+    clip = items(3)[2]
+    add(s, "clip", clip)
+    now = [1000]
+    monkeypatch.setattr(dedup.time, "time", lambda: now[0])
+    key = clip["key"]
+
+    def missing(_):
+        raise FileNotFoundError("ffmpeg")
+
+    monkeypatch.setattr(video_dedup, "describe", missing)
+    assert await dedup.index_media(s, key, "video", tmp_path) is None
+    s.db.close()
+    s = Store(tmp_path, [23, -1001, -1002])
+    assert not list(dedup.unindexed_clips(s))
+    now[0] += 3600
+    assert len(list(dedup.unindexed_clips(s))) == 1
+    monkeypatch.setattr(video_dedup, "describe", lambda _: descriptor())
+    assert await dedup.index_media(s, key, "video", tmp_path)
+    assert not list(dedup.unindexed_clips(s))

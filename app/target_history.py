@@ -15,6 +15,7 @@ from .telegram import digest, inbox_media, kind
 PAGE = 50
 OVERLAP = 12
 RETRY = 120
+DECODER_RETRY = 3600
 INTERVAL = 30
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS target_media (
@@ -51,16 +52,21 @@ def keys(s):
 def status(s):
     route = _route(s)
     counts = {}
+    registered = exact_only = 0
     if _registered(s):
-        counts = dict(s.db.execute(
-            """SELECT state,count(*) FROM target_media
+        for name, count, keyed in s.db.execute(
+            """SELECT state,count(*),count(key) FROM target_media
             WHERE owner=? AND target=? GROUP BY state""", route
-        ))
+        ):
+            counts[name] = count
+            registered += keyed
+            if name in ("pending", "exact"):
+                exact_only += keyed
     state = s.get(_setting(route), {}) if route else {}
     return {
         "checked_at": state.get("checked_at", 0),
-        "registered": sum(counts.get(name, 0) for name in ("indexed", "exact", "sent")),
-        "exact_only": counts.get("exact", 0),
+        "registered": registered,
+        "exact_only": exact_only,
         "pending": counts.get("pending", 0),
         "skipped": counts.get("skipped", 0),
         "error": state.get("error"),
@@ -168,6 +174,8 @@ async def _download(s, reader, message, active):
             except (OSError, ValueError):
                 # A decoder error does not invalidate an otherwise complete file.
                 indexed = False
+            if indexed is None:
+                return key, "pending"
             return key, "indexed" if indexed else "exact"
         finally:
             flow.active.discard("target-history")
@@ -212,6 +220,13 @@ async def poll(s, connection, cfg):
                     continue
                 media = _media(message, target)
                 if media is not None:
+                    # A pre-existing receipt may have been matched by message ID alone.
+                    if getattr(message, "edit_date", None) is not None:
+                        s.db.execute(
+                            """UPDATE target_media SET state='pending',key=NULL
+                            WHERE owner=? AND target=? AND message=? AND media=? AND state='sent'""",
+                            (*route, mid, media),
+                        )
                     s.db.execute(
                         """INSERT OR IGNORE INTO target_media(owner,target,message,media,state)
                         VALUES(?,?,?,?,'pending')""", (*route, mid, media)
@@ -219,45 +234,48 @@ async def poll(s, connection, cfg):
             state.update(cursor=max([cursor, *messages]), checked_at=int(time.time()), error=None)
             s.put(setting, state)
         pending = s.db.execute(
-            """SELECT message,media FROM target_media WHERE owner=? AND target=?
+            """SELECT message,media,key,EXISTS (
+                SELECT 1 FROM target_media old
+                WHERE old.owner=p.owner AND old.target=p.target AND old.message=p.message
+                AND old.media<>p.media
+            ) AS replaced FROM target_media p WHERE owner=? AND target=?
             AND state='pending' AND retry<=? ORDER BY retry,message LIMIT 8""",
             (*route, int(time.time())),
         ).fetchall()
         ids = {r[0] for r in pending}
-        known = _sent(s, ids) if ids else {}
-        if known:
-            # A later edit can replace the media under the same Telegram message ID.
-            for mid, _ in pending:
-                if mid in known and s.db.execute(
-                    """SELECT 1 FROM target_media WHERE owner=? AND target=? AND message=?
-                    AND state='sent'""", (*route, mid)
-                ).fetchone():
-                    del known[mid]
-        missing = sorted(ids - messages.keys() - known.keys())
+        missing = sorted(ids - messages.keys())
         if missing:
             fetched = await reader.client.get_messages(target, ids=missing)
             messages.update({m.id: m for m in fetched if m})
-        for mid, media in pending:
+        known = _sent(s, ids) if ids else {}
+        for mid, media, previous, replaced in pending:
             if not active():
                 return False
-            if mid in known:
+            message = messages.get(mid)
+            if _media(message, target) != media:
+                _record(s, route, mid, media, previous, "exact" if previous else "skipped")
+                continue
+            # A receipt has no media identity. Even a caption edit requires checking
+            # the actual file, since the owner could have replaced it before the first poll.
+            if (not previous and mid in known and not replaced
+                    and getattr(message, "edit_date", False) is None):
                 _record(s, route, mid, media, known[mid], "sent")
                 continue
-            message = messages.get(mid)
-            if (_media(message, target) != media or s.flow.size_issue(message.file.size)
+            if (s.flow.size_issue(message.file.size)
                     or (reader.cfg.get("max_bytes") and message.file.size > reader.cfg["max_bytes"])):
-                _record(s, route, mid, media, None, "skipped")
+                _record(s, route, mid, media, previous, "exact" if previous else "skipped")
                 continue
             try:
                 key, result = await _download(s, reader, message, active)
             except FloodWaitError:
                 raise
             except (RPCError, OSError, ValueError, BufferError):
-                _record(s, route, mid, media, None, "pending", int(time.time()) + RETRY)
+                _record(s, route, mid, media, previous, "pending", int(time.time()) + RETRY)
                 continue
             if not active():
                 return False
-            _record(s, route, mid, media, key, result)
+            retry = int(time.time()) + DECODER_RETRY if result == "pending" else 0
+            _record(s, route, mid, media, key, result, retry)
         return len(page) == PAGE or len(pending) == 8
     except FloodWaitError as exc:
         reader.note_flood(exc)

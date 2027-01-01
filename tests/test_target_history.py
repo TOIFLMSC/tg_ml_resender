@@ -33,7 +33,7 @@ def media(mid, kind="photo", stamp=END + 1):
 
     return NS(
         id=mid, peer_id=PeerChannel(77), date=datetime.fromtimestamp(stamp, UTC),
-        message="private", photo=NS(id=mid) if kind == "photo" else None,
+        message="private", edit_date=None, photo=NS(id=mid) if kind == "photo" else None,
         document=NS(id=mid) if kind != "photo" else None,
         file=NS(size=len(content)), video=kind == "video", gif=kind == "animation",
         download_media=AsyncMock(side_effect=download),
@@ -133,7 +133,8 @@ async def test_pagination_interrupted_files_and_deleted_messages(tmp_path, monke
     assert not list(s.media.iterdir())
 
 
-async def test_only_matching_final_receipts_are_reused(tmp_path, index):
+@pytest.mark.parametrize("edited_before_poll", [True, False])
+async def test_only_matching_final_receipts_are_reused(tmp_path, index, edited_before_poll):
     pages = [media(i) for i in range(1, 6)]
     s, conn = setup(tmp_path, pages)
     album = items(3)
@@ -144,14 +145,61 @@ async def test_only_matching_final_receipts_are_reused(tmp_path, index):
             """INSERT INTO offers(id,post,items,state,payload,log)
             VALUES('o','p',?,'sent',?,?)""", (dump(album), dump({"route": s.route}), dump(log))
         )
+    if not edited_before_poll:
+        await sync.poll(s, conn, CONFIG)
+        assert sync.keys(s) == {it["key"] for it in album} | {key(4), key(5)}
+        assert index.await_count == 2
+        assert all(not m.download_media.called for m in pages[:3])
+    pages[0] = media(100)
+    pages[0].id = 1
+    if edited_before_poll:
+        pages[0].edit_date = datetime.fromtimestamp(END + 10, UTC)
     await sync.poll(s, conn, CONFIG)
-    assert sync.keys(s) == {it["key"] for it in album} | {key(4), key(5)}
-    assert index.await_count == 2
-    assert all(not m.download_media.called for m in pages[:3])
-    pages[0].photo.id = 100
+    assert key(100) in sync.keys(s)
+    assert key(100) in {call.args[1] for call in index.await_args_list}
+    assert all(not m.download_media.called for m in pages[1:3])
     await sync.poll(s, conn, CONFIG)
-    assert key(1) in sync.keys(s)
     pages[0].download_media.assert_awaited_once()
+
+
+async def test_transient_decoder_retry_keeps_exact_key(tmp_path, monkeypatch, index):
+    clock = END
+    monkeypatch.setattr(sync, "time", NS(time=lambda: clock))
+    index.side_effect = [None, False, True]
+    pages = [media(1, "video"), media(2, "animation")]
+    s, conn = setup(tmp_path, pages)
+    await sync.poll(s, conn, CONFIG)
+    assert sync.keys(s) == {key(1), key(2)}
+    assert sync.status(s)["pending"] == 1
+    assert sync.status(s)["registered"] == 2
+    s.db.close()
+    s, conn = setup(tmp_path, pages)
+    clock += 3599
+    await sync.poll(s, conn, CONFIG)
+    assert index.await_count == 2
+    clock += 1
+    await sync.poll(s, conn, CONFIG)
+    assert index.await_count == 3
+    assert sync.keys(s) == {key(1), key(2)}
+    assert sync.status(s)["exact_only"] == 1 and not sync.status(s)["pending"]
+    assert pages[0].download_media.await_count == 2
+    pages[1].download_media.assert_awaited_once()
+    assert not list(s.media.iterdir())
+
+
+async def test_retry_download_error_does_not_forget_key(tmp_path, monkeypatch, index):
+    clock = END
+    monkeypatch.setattr(sync, "time", NS(time=lambda: clock))
+    index.return_value = None
+    pages = [media(1, "video")]
+    s, conn = setup(tmp_path, pages)
+    await sync.poll(s, conn, CONFIG)
+    clock += 3600
+    pages[0].download_media.side_effect = OSError("temporary")
+    await sync.poll(s, conn, CONFIG)
+    assert sync.keys(s) == {key(1)}
+    assert sync.status(s)["pending"] == 1
+    assert not list(s.media.iterdir())
 
 
 async def test_only_real_target_media_and_safe_decoder_failure(tmp_path, index):

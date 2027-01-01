@@ -67,7 +67,7 @@ def _frames(path, seconds):
 
 
 def describe(path):
-    """Return (seconds, display aspect, compact frame sequence) or None on uncertain input."""
+    """Return a fingerprint or None for unsuitable content. Raise OSError for retryable failures."""
     try:
         path = Path(path).resolve(strict=True)
         if not path.is_file():
@@ -92,7 +92,9 @@ def describe(path):
         if moving < 3 or textured < FRAMES // 2:
             return None
         return seconds, aspect, bytes(detail)
-    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError,
+    except subprocess.TimeoutExpired as exc:
+        raise OSError("Video fingerprint timed out") from exc
+    except (subprocess.SubprocessError, ValueError, TypeError, KeyError,
             IndexError, ZeroDivisionError, OverflowError):
         return None
 

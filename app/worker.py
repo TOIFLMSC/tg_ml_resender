@@ -57,6 +57,7 @@ class Replica:
         self.epoch = None
         self.rated = set()
         self.work = None
+        self.work_hidden = {}
         self.failed_history = set()
         self.model = None
         self.history_done = False
@@ -109,6 +110,7 @@ class Replica:
                 "predictions": predictions,
                 "ready": ready,
                 "parallel": 1,
+                "masked_review": 1,
                 "supports": self.supported(ready or getattr(self, "panel", [])),
                 "pinned": ready or getattr(self, "panel", []),
                 "epoch": self.epoch,
@@ -165,6 +167,10 @@ class Replica:
         self.rated.update(e["post"] for e in res["events"] if e["kind"] in ("review", "telegram"))
         self.panel = res.get("panel", [])
         self.work = res.get("work")
+        self.work_hidden = {
+            post: indices for post, indices in res.get("work_hidden", {}).items()
+            if self.work and post in self.work
+        }
         self.failed_history = set(res.get("failed_history", []))
         self.round = res["round"]
         self.model = res.get("model")
@@ -581,10 +587,16 @@ def cycle(rep, gate, recipe, extract):
             if it["kind"] != "photo" or not name.startswith(("motion", "audio"))
         )
 
-    posts = [p for p in posts if all(complete(i) for i in p["items"])]
+    # Missing features on a hidden repeat must not block the other members of
+    # an assigned album. Incomplete albums remain outside the training snapshot.
+    rankable = [
+        p for p in posts
+        if p["id"] in rep.work_hidden or all(complete(i) for i in p["items"])
+    ]
+    posts = [p for p in rankable if all(complete(i) for i in p["items"])]
     if not posts:
         return
-    items = {i["key"]: i for p in posts for i in p["items"]}
+    items = {i["key"]: i for p in rankable for i in p["items"] if complete(i)}
     base = vec[recipe["encoders"][0]]
     features = {k: np.concatenate([d[k] for d in vec.values() if k in d]) for k in items}
     for k, v in features.items():
@@ -677,7 +689,7 @@ def cycle(rep, gate, recipe, extract):
             continue
         weights = json.loads(raw)
         pending = []
-        for p in posts:
+        for p in rankable:
             if p["history"] or p["id"] in rep.rated:
                 continue
             if rep.work is not None:
@@ -688,7 +700,9 @@ def cycle(rep, gate, recipe, extract):
             ).fetchone():
                 continue
             try:
-                prediction = rank_post(p, ver, weights, base, features, device, gate)
+                prediction = rank_assignment(
+                    p, ver, weights, base, features, device, gate, rep.work_hidden.get(p["id"])
+                )
             except Exception:
                 # Keep completed posts if the next ML Hub grant is deferred.
                 if pending:
@@ -707,6 +721,31 @@ def cycle(rep, gate, recipe, extract):
                 return
 
     return version
+
+
+def rank_assignment(p, ver, weights, base, features, device, gate, hidden):
+    """Only a server-assigned hidden slot may stand in for a missing head."""
+    items = p["items"]
+    masked = [
+        i for i, item in enumerate(items)
+        if not weights["heads"].get("photo" if item["kind"] == "photo" else "video")
+    ]
+    if not masked:
+        if any(item["key"] not in features for item in items):
+            return None
+        return rank_post(p, ver, weights, base, features, device, gate)
+    if not hidden or not set(masked).issubset(hidden) or len(masked) == len(items):
+        return None
+    visible = [item for i, item in enumerate(items) if i not in masked]
+    if any(item["key"] not in features for item in visible):
+        return None
+    prediction = rank_post({**p, "items": visible}, ver, weights, base, features, device, gate)
+    if prediction:
+        for index in masked:
+            prediction["scores"].insert(index, 0)
+            prediction["groups"].insert(index, "?")
+        prediction["masked"] = masked
+    return prediction
 
 
 def rank_post(p, ver, weights, base, features, device, gate):

@@ -107,7 +107,16 @@ async def index_media(s, key, kind, path):
     else:
         return False
     if key not in index.known:
-        descriptor = await asyncio.to_thread(decode, path)
+        if kind != "photo" and s.get("video_retry:" + key, 0) > time.time():
+            return None
+        try:
+            descriptor = await asyncio.to_thread(decode, path)
+        except OSError:
+            if kind == "photo":
+                raise
+            with s.db:
+                s.put("video_retry:" + key, int(time.time()) + 3600)
+            return None
         if descriptor is not None:
             index.add(key, descriptor)
             if key in s.photos.links:
@@ -130,7 +139,8 @@ def unindexed_clips(s):
         for item in json.loads(raw):
             key = item["key"]
             if (item["kind"] in ("video", "animation") and key not in todo
-                    and key not in s.photos.video.known and not s.get("video_exact:" + key)):
+                    and key not in s.photos.video.known and not s.get("video_exact:" + key)
+                    and s.get("video_retry:" + key, 0) <= time.time()):
                 todo.add(key)
                 yield source, history, item
 
