@@ -94,7 +94,7 @@ async def test_missing_boundary_never_advances_or_blocks_other_sources(tmp_path,
     assert order(rd.s) == ["-2", "-1"] and not rd.s.get("issue:-1")
 
 
-@pytest.mark.parametrize("change", ["mode", "flag", "source", "flood"])
+@pytest.mark.parametrize("change", ["mode", "flag", "source", "flood", "cursor"])
 async def test_state_changes_during_boundary_request(tmp_path, change):
     rd = live_reader(tmp_path, {"-1": [message(1)]})
     s = rd.s
@@ -107,6 +107,9 @@ async def test_state_changes_during_boundary_request(tmp_path, change):
             s.sources(["-1"], 2, rd.allowed, "date", "2026-07-16")
         elif change == "flood":
             rd.note_flood(FloodWaitError(request=None, capture=60))
+        elif change == "cursor":
+            with s.db:
+                s.put("cursor:-1", 2)
         else:
             with s.db:
                 s.put("live_unread", False)
@@ -115,7 +118,7 @@ async def test_state_changes_during_boundary_request(tmp_path, change):
 
     rd.client.side_effect = request
     await rd.collect_sources()
-    assert not order(s) and s.get("cursor:-1") is None
+    assert not order(s) and s.get("cursor:-1") == (2 if change == "cursor" else None)
 
 
 async def test_boundary_flood_wait_propagates_without_advancing(tmp_path):

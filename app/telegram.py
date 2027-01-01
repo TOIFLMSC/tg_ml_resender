@@ -640,6 +640,12 @@ class Reader:
                 if live and (cycle != self._collection_key() or self.flood_delay()
                              or s.get("sources", {}).get(source) != version):
                     return
+                if live and part[0].id <= (s.get(cursor_key) or 0):
+                    # A stale page cannot replay a post or rewind the saved position.
+                    if part[-1].id > s.get(cursor_key):
+                        with s.db:
+                            s.put(cursor_key, part[-1].id)
+                    continue
                 if history and part[0].date.timestamp() > end:
                     s.complete_history(source, version)
                     return
@@ -654,7 +660,7 @@ class Reader:
                     part[0].date.timestamp() >= since
                     and (not history or part[-1].date.timestamp() <= end)
                     and not any(getattr(m, "noforwards", False) for m in part)
-                    and (not live or (part[0].id > (cursor or 0) and part[0].id > read_through))
+                    and (not live or part[0].id > read_through)
                 ):
                     if live and part[0] is batch[0] and part[0].grouped_id:
                         # The saved cursor may fall inside an album with nonconsecutive IDs.
@@ -664,12 +670,15 @@ class Reader:
                         if (self.flood_delay() or cycle != self._collection_key()
                                 or s.get("sources", {}).get(source) != version):
                             return
+                        if previous and not previous[0]:
+                            raise FetchError("Нет предыдущего сообщения для проверки альбома")
                         if previous and previous[0].grouped_id == part[0].grouped_id:
                             read_through = part[-1].id
                     if live and part[0].id > read_through and any(kind(m) for m in part):
                         read_through = await self.unread_boundary(source, part[-1].id)
                         if (self.flood_delay() or cycle != self._collection_key()
                                 or s.get("sources", {}).get(source) != version
+                                or part[0].id <= (s.get(cursor_key) or 0)
                                 or source not in self.allowed or s.flow.round_room() == 0):
                             return
                     if not live or part[0].id > read_through:
