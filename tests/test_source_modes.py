@@ -108,7 +108,17 @@ async def test_live_unread_switch_keeps_existing_subscriptions_and_progress(tmp_
     assert s.get("sources") == sources and s.get("source_starts") == starts
     assert s.get("cursor:" + ids[0]) == 99 and s.get("cursor:" + ids[1]) == 11
     assert s.get("source_reads")[ids[0]]["upto"] == 91
+    # A temporary catalog gap must not force an unsubscribe to change just the filter.
+    with s.db:
+        s.put("catalog", {"channels": [], "folders": []})
     s.db.close()
+    async with TestClient(TestServer(make_app(tmp_path, CFG)), headers=HEADERS) as c:
+        disable = {**request, "rev": 2, "live_unread": False}
+        for other in (ids + ["-100999"], ids[:-1], ids + ["-10099"]):
+            assert (await c.post("/api/sources", json={**disable, "ids": other})).status == 409
+        assert (await c.post("/api/sources", json=disable)).status == 200
+        state = await (await c.get("/api/state")).json()
+        assert state["live_unread"] is False and set(state["sources"]) == set(ids)
 
 
 async def test_windows_and_round_budget(tmp_path):

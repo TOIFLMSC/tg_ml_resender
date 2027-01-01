@@ -569,17 +569,20 @@ def make_app(root, cfg):
                 data["ids"], data["rev"], allowed, data.get("dates"), cfg.get("history_since")
             )
         elif name == "sources":
-            allowed = {x["id"] for x in inbox_channel.catalog(db)["channels"]} - {
-                str(cfg.get(k)) for k in ["target", "review"]
-            }
+            excluded = {str(cfg.get(k)) for k in ("target", "review")}
+            allowed = {x["id"] for x in inbox_channel.catalog(db)["channels"]} - excluded
             start = data.get("start", "connected")
             live_unread = data.get("live_unread", db.get("live_unread", False))
             if type(live_unread) is not bool:
                 raise Conflict("Проверьте режим сбора непрочитанных")
             ids = data["ids"]
-            if not isinstance(ids, list) or not all(
-                isinstance(i, str) and i in allowed for i in ids
-            ):
+            if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+                raise Conflict("Источник недоступен")
+            # Changing only the filter must also work during a catalog refresh.
+            current = inbox_channel.visible(db, db.get("sources", {}))
+            if "live_unread" in data and set(ids) == current.keys():
+                allowed |= current.keys() - excluded
+            if not set(ids) <= allowed:
                 raise Conflict("Источник недоступен")
             if data["rev"] != db.get("rev", 0):
                 raise Conflict("Список изменился. Обновите страницу.")

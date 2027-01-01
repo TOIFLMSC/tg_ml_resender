@@ -142,6 +142,26 @@ async def test_saved_cursor_inside_album_with_sparse_ids(tmp_path):
     assert rd.client.await_count == 1
 
 
+async def test_cursor_advanced_during_previous_album_lookup_never_rewinds(tmp_path):
+    rd = live_reader(tmp_path, {"-1": [message(1, 4), message(30, 4)]})
+    s = rd.s
+    with s.db:
+        s.put("cursor:-1", 15)
+    fetch = rd.client.get_messages.side_effect
+
+    async def advance(peer, **options):
+        page = await fetch(peer, **options)
+        if "max_id" in options:
+            with s.db:
+                s.put("cursor:-1", 40)
+        return page
+
+    rd.client.get_messages.side_effect = advance
+    await rd.collect_sources()
+    assert s.get("cursor:-1") == 40
+    assert not order(s) and not rd.client.called
+
+
 async def test_page_boundary_and_live_boundary_skip_whole_album(tmp_path):
     page = [message(i) for i in range(1, 110)] + [message(110, 22), message(111, 22), message(112)]
     rd = live_reader(tmp_path, {"-1": page})

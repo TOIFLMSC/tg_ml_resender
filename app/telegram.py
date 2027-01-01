@@ -668,7 +668,8 @@ class Reader:
                             int(source), limit=1, max_id=part[0].id, reverse=False
                         )
                         if (self.flood_delay() or cycle != self._collection_key()
-                                or s.get("sources", {}).get(source) != version):
+                                or s.get("sources", {}).get(source) != version
+                                or part[0].id <= (s.get(cursor_key) or 0)):
                             return
                         if previous and not previous[0]:
                             raise FetchError("Нет предыдущего сообщения для проверки альбома")
