@@ -113,6 +113,8 @@ class Store:
         CREATE TABLE IF NOT EXISTS predictions(
             post TEXT REFERENCES posts(id), version TEXT, scores TEXT, series TEXT,
             created INTEGER, blind INTEGER, PRIMARY KEY(post,version));
+        CREATE TABLE IF NOT EXISTS prediction_masks(
+            post TEXT, version TEXT, slots TEXT NOT NULL, PRIMARY KEY(post,version));
         CREATE TABLE IF NOT EXISTS events(
             id INTEGER PRIMARY KEY, post TEXT, kind TEXT, data TEXT, stamp INTEGER);
         CREATE INDEX IF NOT EXISTS posts_order ON posts(history,stamp);
@@ -203,6 +205,7 @@ class Store:
         self.put("panel", [])
         self.put("mode", "closed")
         self.db.execute("DELETE FROM predictions")
+        self.db.execute("DELETE FROM prediction_masks")
         self.db.execute(
             "UPDATE offers SET state='revoked' WHERE state IN ('queued','pending','approved')"
         )
@@ -484,7 +487,7 @@ class Store:
         with self.db:
             return self.record_prediction(p, version, scores, groups)
 
-    def record_prediction(self, p, version, scores, groups):
+    def record_prediction(self, p, version, scores, groups, masked=None):
         """Part of the caller's transaction. A vote may have arrived during inference."""
         r = self.post(p)
         if (
@@ -526,7 +529,7 @@ class Store:
         fresh = [item["key"] not in seen for i, item in enumerate(r["items"]) if i not in hidden]
         blind = all(fresh) if sealed else any(fresh)
         offered = self.db.execute("SELECT 1 FROM offers WHERE post=?", (p,)).fetchone()
-        self.db.execute(
+        inserted = self.db.execute(
             "INSERT OR IGNORE INTO predictions VALUES(?,?,?,?,?,?)",
             (
                 p,
@@ -537,6 +540,9 @@ class Store:
                 int((sealed or not r["review"]) and blind and not offered),
             ),
         )
+        if inserted.rowcount and masked and not sealed:
+            self.db.execute("INSERT OR REPLACE INTO prediction_masks VALUES(?,?,?)",
+                            (p, version, dump(masked)))
         return True
 
     def targeted_rounds(self):

@@ -38,6 +38,9 @@ def window(store):
     by_id = {}
     media = {}
     positions = {}
+    failed = {}
+    for post, key in store.db.execute("SELECT post,key FROM parts WHERE stage='failed'"):
+        failed.setdefault(post, set()).add(key)
     excluded = {r[0] for r in store.db.execute("""
         SELECT post FROM predictions WHERE blind=0 AND version IN (SELECT value FROM json_each(?))
     """, (json.dumps(store.get("panel", [])),))}
@@ -51,13 +54,15 @@ def window(store):
     for post, source, raw in store.db.execute("""
         SELECT id,source,items FROM posts p WHERE history=0 AND invalid=0 AND review IS NULL
         AND NOT EXISTS(SELECT 1 FROM offers WHERE post=p.id)
-        AND NOT EXISTS(SELECT 1 FROM parts WHERE post=p.id AND stage='failed')
         ORDER BY source,stamp,rowid
     """):
         items = json.loads(raw)
         indices = dedup.visible(store, items, used)
         keys = {items[i]["key"] for i in indices}
         if post in excluded:
+            continue
+        if post in failed and (not masked or not failed[post].issubset(
+                {item["key"] for i, item in enumerate(items) if i not in indices})):
             continue
         required = [items[i] for i in indices] if masked else items
         if any(("photo" if i["kind"] == "photo" else "video") not in supports for i in required):
@@ -117,6 +122,7 @@ def window(store):
 
 
 def refresh(store):
+    invalidate_masks(store)
     if not enabled(store):
         return
     lineup, count, excluded = window(store)
@@ -124,6 +130,21 @@ def refresh(store):
     for name, value in values.items():
         if store.get(name) != value:
             store.put(name, value)
+
+
+def invalidate_masks(store, post=None):
+    """A newly visible position needs a real score, not the old placeholder."""
+    rows = store.db.execute("""
+        SELECT m.post,m.version,m.slots,p.items FROM prediction_masks m JOIN posts p ON p.id=m.post
+        WHERE p.invalid=0 AND p.review IS NULL AND (? IS NULL OR p.id=?)
+    """, (post, post)).fetchall()
+    if not rows:
+        return
+    used = dedup.review_used(store)
+    for pid, version, slots, raw in rows:
+        if not set(json.loads(slots)).isdisjoint(dedup.visible(store, json.loads(raw), used)):
+            for table in ("predictions", "prediction_masks"):
+                store.db.execute(f"DELETE FROM {table} WHERE post=? AND version=?", (pid, version))
 
 
 def jobs(store):

@@ -408,6 +408,8 @@ def make_app(root, cfg):
         if data["round"] != db.get("round", 1):
             raise Conflict("Раунд закрыт")
         concurrent = parallel.enabled(db)
+        with sql:
+            parallel.invalidate_masks(db, data["id"])
         post = db.post(data["id"])
         indices = dedup.visible(db, post["items"], dedup.review_used(db))
         if not indices or data["revision"] != dedup.card_revision(post, indices):
@@ -848,7 +850,7 @@ def make_app(root, cfg):
                                    for i in slots)):
                         raise Conflict("Изменились скрытые позиции прогноза")
                 if db.record_prediction(
-                    pred["post"], pred["version"], pred["scores"], pred["groups"]
+                    pred["post"], pred["version"], pred["scores"], pred["groups"], pred.get("masked")
                 ):
                     decided[pred["post"]] = None
                 else:

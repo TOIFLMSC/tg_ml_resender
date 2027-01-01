@@ -113,8 +113,9 @@ def test_late_pairs_refit_without_new_labels_and_preserve_cursors(tmp_path, monk
     ([1, 2, 3], True), ([1], False), (None, False),
 ])
 @pytest.mark.parametrize("complete", [False, True])
+@pytest.mark.parametrize("video_head", [False, True])
 def test_partial_assignment_requires_all_missing_heads_hidden(
-    tmp_path, monkeypatch, hidden, expected, complete
+    tmp_path, monkeypatch, hidden, expected, complete, video_head
 ):
     rep, sent, _, reply = replica(tmp_path, monkeypatch, count=2)
     version = run(rep)
@@ -124,6 +125,11 @@ def test_partial_assignment_requires_all_missing_heads_hidden(
         for key, kind in [("a", "video"), ("b", "photo"), ("c", "animation"), ("d", "photo")]
     ]
     with rep.db:
+        if video_head:
+            rep.db.execute(
+                "UPDATE runs SET weights=json_set(weights,'$.heads.video',json(?))",
+                (dump({"fake": True}),),
+            )
         rep.db.execute("UPDATE posts SET content=? WHERE post='4'", (dump(post),))
         for item in post["items"][1:]:
             if complete or item["kind"] == "photo":
@@ -153,7 +159,12 @@ def test_partial_assignment_requires_all_missing_heads_hidden(
     monkeypatch.setattr(worker, "rank_post", rank)
     assert run(rep) == version
     assert all(data["masked_review"] == 1 for data in requests)
-    if expected:
+    if video_head and complete:
+        assert ranked == [["photo", "video", "photo", "animation", "photo"]]
+        assert sent == [[{
+            "post": "4", "version": version, "scores": [0.75] * 5, "groups": ["-"] * 5,
+        }]]
+    elif expected:
         assert ranked == [["photo", "photo", "photo"]]
         assert sent == [[{
             "post": "4", "version": version, "masked": [1, 3],
@@ -165,6 +176,42 @@ def test_partial_assignment_requires_all_missing_heads_hidden(
     reply.pop("work_hidden", None)
     rep.sync()
     assert rep.work_hidden == {}
+    if expected and not complete:
+        fitted = []
+
+        def fit(x, y, *args, **kwargs):
+            fitted.append(y)
+            return {"fake": True}
+
+        monkeypatch.setattr(worker, "fit_head", fit)
+        reply.update(round=3, work={}, panel=[], events=[{
+            "id": 4, "post": "4", "kind": "review",
+            "data": dump({"round": 2, "votes": [1, 0, 0, 0, -1],
+                          "groups": list("A???A"), "hidden": [1, 2, 3]}),
+        }])
+        rep.sync()
+        closed = run(rep)
+        assert closed != version
+        assert fitted == [[1, 0, 1, 1, 1, 0]]
+        assert rep.db.execute("SELECT labels FROM milestones").fetchone()[0] == 4
+        key = post["items"][1]["key"]
+        reply.update(events=[{
+            "id": 5, "post": "4", "kind": "telegram", "data": dump({"votes": {key: 1}}),
+        }])
+        rep.sync()
+        pending = run(rep)
+        assert pending != closed
+        assert rep.db.execute("SELECT labels FROM milestones").fetchone()[0] == 5
+        assert fitted[-1] == fitted[0]
+        with rep.db:
+            rep.db.execute("INSERT INTO features VALUES(?,?,?)", (
+                key, "test", np.array([1], dtype="float32").tobytes()
+            ))
+        restored = run(rep)
+        assert restored != pending
+        assert fitted[-1] == [1]
+        assert run(rep) == restored
+        assert rep.db.execute("SELECT labels FROM milestones").fetchone()[0] == 5
     rep.db.close()
 
 

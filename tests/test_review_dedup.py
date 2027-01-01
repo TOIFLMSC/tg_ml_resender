@@ -176,6 +176,8 @@ async def test_review_only_supported_positions_and_sealed_mask(tmp_path):
     add(s, "mixed", photo, video)
     with s.db:
         s.put("supports", ["photo"])
+        s.db.execute("INSERT INTO parts(post,slot,key,stage) VALUES('mixed',2,?,'failed')",
+                     (video["key"],))
         parallel.refresh(s)
     assert not s.get("lineup")
     s.db.close()
@@ -196,6 +198,41 @@ async def test_review_only_supported_positions_and_sealed_mask(tmp_path):
         assert (await sync(predictions=[dict(pred, masked=[0])])).status == 409
         assert (await sync(predictions=[pred])).status == 200
         assert (await (await sync()).json())["round"] == 2
+
+
+def test_failed_visible_position_still_blocks_review(tmp_path):
+    s = prepare(tmp_path)
+    photo, _, video = items(3)
+    published(s, video)
+    add(s, "mixed", photo, video)
+    with s.db:
+        s.put("masked_review", True)
+        s.db.execute("INSERT INTO parts(post,slot,key,stage) VALUES('mixed',1,?,'failed')",
+                     (photo["key"],))
+        parallel.refresh(s)
+    assert not s.get("lineup")
+    assert not parallel.jobs(s)
+
+
+def test_revealed_position_requests_real_forecast(tmp_path):
+    s = prepare(tmp_path)
+    a, b, _, c = items(4)
+    link(s, a, b)
+    link(s, a, c)
+    add(s, "album", a, b)
+    with s.db:
+        s.put("masked_review", True)
+        parallel.refresh(s)
+        assert parallel.work_hidden(s, parallel.jobs(s)) == {"album": [1]}
+        assert s.record_prediction("album", "cpu", [.9, 0], ["-", "?"], [1])
+        assert s.ready("album")
+    published(s, c)
+    with s.db:
+        parallel.refresh(s)
+    assert not s.ready("album")
+    assert parallel.work_hidden(s, parallel.jobs(s)) == {"album": [0]}
+    assert s.predict("album", "cpu", [.9, .8], ["A", "A"])
+    assert s.ready("album")
 
 
 async def test_transient_video_failure_retries_after_restart(tmp_path, monkeypatch):

@@ -478,7 +478,7 @@ def samples(posts, features, kind, *, pairs=None, visual_pairs=()):
                 label = tg["vote"]
                 weight /= len(tg["keys"])
                 priority = 3 if len(tg["keys"]) == 1 else 1
-            if not label:
+            if not label or key not in features:
                 continue
             target = int(label > 0)
             if key in rows and (key not in linked or priority <= rows[key][0]):
@@ -587,13 +587,18 @@ def cycle(rep, gate, recipe, extract):
             if it["kind"] != "photo" or not name.startswith(("motion", "audio"))
         )
 
-    # Missing features on a hidden repeat must not block the other members of
-    # an assigned album. Incomplete albums remain outside the training snapshot.
-    rankable = [
-        p for p in posts
-        if p["id"] in rep.work_hidden or all(complete(i) for i in p["items"])
-    ]
-    posts = [p for p in rankable if all(complete(i) for i in p["items"])]
+    # The live mask expires when the round closes. The recorded review then
+    # identifies the only positions that may lack features during training.
+    rankable = []
+    eligible = []
+    for post in posts:
+        hidden = set((post.get("review") or {}).get("hidden", ()))
+        if all(complete(item) for i, item in enumerate(post["items"]) if i not in hidden):
+            eligible.append(post)
+            rankable.append(post)
+        elif post["id"] in rep.work_hidden:
+            rankable.append(post)
+    posts = eligible
     if not posts:
         return
     items = {i["key"]: i for p in rankable for i in p["items"] if complete(i)}
@@ -609,8 +614,18 @@ def cycle(rep, gate, recipe, extract):
     ]
     if not snapshot:
         return
-    visual_pairs = training_pairs(posts, rep.visual_pairs)
+    visual_pairs = [
+        (a, b) for a, b in training_pairs(posts, rep.visual_pairs)
+        if a in features and b in features
+    ]
     visual = hashlib.sha256(dump(visual_pairs).encode()).hexdigest() if visual_pairs else None
+    # An explicit Telegram vote can supersede a hidden review position.
+    # The event count stays fixed when its features finally arrive.
+    deferred = sorted({
+        key for _, _, _, tg in snapshot if tg
+        for key in tg.get("votes", tg.get("keys", ())) if key not in features
+    })
+    missing_votes = hashlib.sha256(dump(deferred).encode()).hexdigest() if deferred else None
     pairs = []
     photo = samples(posts, features, "photo", pairs=pairs, visual_pairs=visual_pairs)
     # Preserve the old recipe byte for byte when there is no usable comparison.
@@ -618,6 +633,8 @@ def cycle(rep, gate, recipe, extract):
     fit_recipe = {**recipe, "preference": PAIR_RECIPE} if pairs else recipe
     if visual:
         fit_recipe = {**fit_recipe, "visual": visual}
+    if missing_votes:
+        fit_recipe = {**fit_recipe, "missing_votes": missing_votes}
     version = (
         recipe["id"]
         + "-"
@@ -644,8 +661,9 @@ def cycle(rep, gate, recipe, extract):
         and db.execute(
             """SELECT 1 FROM runs WHERE version=? AND recipe=?
                AND json_extract(weights,'$.preference') IS ?
-               AND json_extract(weights,'$.visual') IS ?""",
-            (prev["version"], dump(recipe), PAIR_RECIPE if pairs else None, visual),
+               AND json_extract(weights,'$.visual') IS ?
+               AND json_extract(weights,'$.missing_votes') IS ?""",
+            (prev["version"], dump(recipe), PAIR_RECIPE if pairs else None, visual, missing_votes),
         ).fetchone()
     ):
         version = prev["version"]
@@ -670,6 +688,8 @@ def cycle(rep, gate, recipe, extract):
         weights = {"heads": heads, "threshold": threshold}
         if visual:
             weights["visual"] = visual
+        if missing_votes:
+            weights["missing_votes"] = missing_votes
         if pairs:
             # Keep the original recipe lookup for workers that can score this
             # coefficient vector but do not know the additional training loss.
@@ -724,21 +744,18 @@ def cycle(rep, gate, recipe, extract):
 
 
 def rank_assignment(p, ver, weights, base, features, device, gate, hidden):
-    """Only a server-assigned hidden slot may stand in for a missing head."""
+    """Only an assigned hidden slot may stand in for a missing head or vector."""
     items = p["items"]
     masked = [
         i for i, item in enumerate(items)
-        if not weights["heads"].get("photo" if item["kind"] == "photo" else "video")
+        if item["key"] not in features
+        or not weights["heads"].get("photo" if item["kind"] == "photo" else "video")
     ]
     if not masked:
-        if any(item["key"] not in features for item in items):
-            return None
         return rank_post(p, ver, weights, base, features, device, gate)
     if not hidden or not set(masked).issubset(hidden) or len(masked) == len(items):
         return None
     visible = [item for i, item in enumerate(items) if i not in masked]
-    if any(item["key"] not in features for item in visible):
-        return None
     prediction = rank_post({**p, "items": visible}, ver, weights, base, features, device, gate)
     if prediction:
         for index in masked:
