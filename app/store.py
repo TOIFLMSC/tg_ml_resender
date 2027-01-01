@@ -174,6 +174,7 @@ class Store:
         for post, raw, number in rows:
             data = json.loads(raw)
             del data["pending"]
+            data.pop("inbox_cutoff", None)
             self.db.execute("UPDATE posts SET review=? WHERE id=?", (dump(data), post))
             self.event(post, "review", {**data, "round": number})
         return True
@@ -457,6 +458,8 @@ class Store:
             data = {"votes": votes, "groups": ["-"] if n == 1 else groups}
             if pending:
                 data["pending"] = True
+                # A later Inbox copy cannot have influenced the already pinned panel.
+                data["inbox_cutoff"] = self.db.execute("SELECT max(rowid) FROM posts").fetchone()[0]
             self.db.execute(
                 "UPDATE posts SET review=?,revision=revision+1,round=? WHERE id=?",
                 (dump(data), self.get("round", 1), p),
@@ -502,15 +505,17 @@ class Store:
         )
         if self.is_rated(p) and not sealed:
             return False
+        cutoff = r["review"].get("inbox_cutoff") if sealed else None
         seen = self.db.execute(
             """
             SELECT 1 FROM posts p, json_each(p.items) i
             WHERE p.invalid=0 AND p.id<>?
             AND (history OR review IS NOT NULL OR EXISTS (SELECT 1 FROM offers WHERE post=p.id))
+            AND (? IS NULL OR p.rowid<=? OR json_extract(p.review,'$.inbox') IS NOT 1)
             AND json_extract(i.value,'$.key') IN
             (SELECT json_extract(value,'$.key') FROM json_each(?)) LIMIT 1
         """,
-            (p, dump(r["items"])),
+            (p, cutoff, cutoff, dump(r["items"])),
         ).fetchone()
         offered = self.db.execute("SELECT 1 FROM offers WHERE post=?", (p,)).fetchone()
         self.db.execute(

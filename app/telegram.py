@@ -206,6 +206,12 @@ def web_document(m):
     return getattr(getattr(m, "web_preview", None), "document", None)
 
 
+def inbox_media(m):
+    return (getattr(m, "action", None) is None
+            and getattr(m, "web_preview", None) is None
+            and kind(m) and m.file)
+
+
 def kind(m):
     doc = web_document(m)
     if doc:
@@ -744,8 +750,8 @@ class Reader:
     def inventory(self, part, *, inbox=False):
         if len(part) > 10:
             raise MediaSkipped("Album too large")
-        if inbox and any(getattr(m, "web_preview", None) is not None for m in part):
-            raise MediaSkipped("Link preview")
+        if inbox and not all(inbox_media(m) for m in part):
+            raise MediaSkipped("Unsupported inbox media")
         if not all(kind(m) for m in part):
             raise MediaSkipped("Unsupported album item")
         files = [web_document(m) or m.file for m in part]
@@ -974,6 +980,9 @@ class Reader:
             except (RPCError, OSError, ValueError, IndexError) as exc:
                 if flow.current(r):
                     flow.failed(r, fetch_reason(exc, phase))
+                    if r["source"] == self.s.inbox_source:
+                        # The batch is a snapshot. Do not download later slots after a failure.
+                        replanned.add(r["post"])
 
     async def album_thumbs(self, post, positions):
         """Only small Telegram thumbnails for videos and expired photo previews."""
@@ -1009,7 +1018,7 @@ class Reader:
     @staticmethod
     def matches(part, item):
         if item.get("inbox"):
-            if any(getattr(m, "web_preview", None) is not None or not m.file for m in part):
+            if not all(inbox_media(m) for m in part):
                 return False
             return fingerprint(part, inbox=True) == item["fingerprint"]
         return fingerprint(part) == item["fingerprint"]

@@ -7,7 +7,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from telethon import functions, types, utils
+from telethon import TelegramClient, errors, functions, types, utils
+from telethon.sessions import MemorySession
 
 from app import inbox_channel as inbox
 from app import read_receipts
@@ -31,12 +32,14 @@ def setup(tmp_path):
         creator=True,
         broadcast=True,
     )
+    client = TelegramClient(MemorySession(), 12345, "fake", receive_updates=False)
+    client._sender.send = AsyncMock(return_value=NS(chats=[channel]))
     reader = NS(
         s=s,
         cfg=ENABLED,
         checked_owner=23,
         allowed={"ordinary"},
-        client=AsyncMock(return_value=NS(chats=[channel])),
+        client=client,
         flood_delay=lambda: 0,
     )
     return s, NS(reader=reader, ready=True), str(utils.get_peer_id(channel))
@@ -46,8 +49,10 @@ async def test_create_private_once_keep_out_of_catalog_and_normal_edits(tmp_path
     s, conn, source = setup(tmp_path)
     result = await inbox.provision(s, conn, ENABLED, CREATE)
     assert result["linked"] and result["ready"] and result["collected"] == 0
-    client = conn.reader.client
-    (request,) = client.await_args.args
+    sender = conn.reader.client._sender.send
+    (wrapped,) = sender.await_args.args
+    assert isinstance(wrapped, functions.InvokeWithoutUpdatesRequest)
+    request = wrapped.query
     assert isinstance(request, functions.channels.CreateChannelRequest)
     assert request.broadcast and not request.megagroup and request.title == inbox.TITLE
     assert not read_receipts.eligible(conn.reader, source, s.get("sources")[source])
@@ -60,7 +65,24 @@ async def test_create_private_once_keep_out_of_catalog_and_normal_edits(tmp_path
     s.db.close()
     s = Store(tmp_path, [23, -1001, -1002])
     assert await inbox.provision(s, conn, ENABLED, CREATE) == result
-    client.assert_awaited_once()
+    sender.assert_awaited_once()
+
+
+async def test_channel_activation_during_legacy_sealed_vote(tmp_path):
+    from .test_flow import items
+
+    s, conn, source = setup(tmp_path)
+    s.add("existing", "ordinary", 1, False, items(1))
+    with s.db:
+        s.put("mode", "review")
+        s.put("panel", ["pinned"])
+        s.db.execute(
+            """UPDATE posts SET round=1,review='{"votes":[1],"pending":true,"groups":["-"]}'"""
+        )
+    await inbox.provision(s, conn, ENABLED, CREATE)
+    s.add("later", source, 2, False, items(1))
+    assert s.predict("existing", "pinned", [0.85], ["-"])
+    assert s.db.execute("SELECT blind FROM predictions").fetchone()[0] == 1
 
 
 @pytest.mark.parametrize("case", ["offline", "disabled", "other", "existing", "override"])
@@ -78,7 +100,7 @@ async def test_invalid_request_never_creates_a_chat(tmp_path, case):
         data["target"] = -1009
     with pytest.raises(Conflict):
         await inbox.provision(s, conn, CFG if case == "disabled" else ENABLED, data)
-    conn.reader.client.assert_not_awaited()
+    conn.reader.client._sender.send.assert_not_awaited()
     assert not s.get("inbox")
 
 
@@ -92,7 +114,7 @@ async def test_concurrent_create_and_lost_response_never_repeat_rpc(tmp_path):
         await release.wait()
         raise TimeoutError()
 
-    conn.reader.client.side_effect = disconnect
+    conn.reader.client._sender.send.side_effect = disconnect
     task = asyncio.create_task(inbox.provision(s, conn, ENABLED, CREATE))
     await asyncio.wait_for(waiting.wait(), 2)
     with pytest.raises(Conflict):
@@ -104,8 +126,20 @@ async def test_concurrent_create_and_lost_response_never_repeat_rpc(tmp_path):
     s = Store(tmp_path, [23, -1001, -1002])
     with pytest.raises(Conflict):
         await inbox.provision(s, conn, ENABLED, CREATE)
-    conn.reader.client.assert_awaited_once()
+    conn.reader.client._sender.send.assert_awaited_once()
     assert inbox.status(s, conn)["pending"] and not s.get("inbox")
+
+
+async def test_telethon_server_error_cannot_retry_create(tmp_path):
+    s, conn, _ = setup(tmp_path)
+    client = conn.reader.client
+    retries = client._request_retries
+    client._sender.send.side_effect = errors.TimedOutError(request=None, message="TIMEOUT")
+    with pytest.raises(Conflict):
+        await inbox.provision(s, conn, ENABLED, CREATE)
+    assert client._request_retries == retries > 0
+    client._sender.send.assert_awaited_once()
+    assert s.get("inbox_creation") and not s.get("inbox")
 
 
 async def test_token_required_and_no_creation_on_startup(tmp_path):

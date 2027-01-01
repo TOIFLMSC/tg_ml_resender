@@ -261,11 +261,13 @@ def samples(s, *, legacy=False):
     return list(rows.values())
 
 
-def tasks(s):
+def tasks(s, *, priority=None):
     inbox = set()
     for row in pub.inbox_rows(s):
         if row["extracted"]:
             inbox.add(pub.signature(row["items"]))
+            if priority is not None:
+                priority[tuple(i["key"] for i in row["items"])] = row["inbox_ref"]
             yield row["items"]
     for row in pub.archive(s):
         if not inbox or pub.signature(row["items"]) not in inbox:
@@ -319,8 +321,11 @@ def result_metadata(row, report, model, v2, vocab):
 def pending_work(s, after, version, stamp):
     """Scan each current composition once, including a cursor just ranked."""
     first, following = [], []
+    priority = {}
+    issued = set(s.get("inbox_reaction_issued", [])) if s.inbox_source else set()
+    fresh = []
     page = first
-    for items in tasks(s):
+    for items in tasks(s, priority=priority):
         keys = [i["key"] for i in items]
         if keys == after:
             page = following
@@ -330,11 +335,26 @@ def pending_work(s, after, version, stamp):
             continue
         if prev.get("stamp") == stamp and (not version or prev.get("version") == version):
             continue
+        task = (items, {"keys": keys, "rev": prev["rev"]})
+        if tuple(keys) in priority and priority[tuple(keys)] not in issued and len(fresh) < 5:
+            fresh.append(task)
         if len(page) < 5:
-            page.append((items, {"keys": keys, "rev": prev["rev"]}))
+            page.append(task)
         if len(following) == 5 or (after is None and len(first) == 5):
             break
-    return following or first
+    work = following or first
+    if after is not None and tuple(after) not in priority and fresh:
+        # Interrupt an ordinary cursor once per new inbox composition. A worker
+        # missing vectors must still advance through ordinary pages on its next scan.
+        work = fresh
+    if priority or issued:
+        current = issued.intersection(priority.values())
+        current.update(priority[tuple(task["keys"])] for _, task in work
+                       if tuple(task["keys"]) in priority)
+        if issued != current:
+            with s.db:
+                s.put("inbox_reaction_issued", sorted(current))
+    return work
 
 
 def _inputs(s, v2):
@@ -414,6 +434,8 @@ def exchange(s, data):
     work = []
     recent_colors = {}
     after = data.get("after") if v2 else None
+    if not isinstance(after, list) or not all(isinstance(k, str) for k in after):
+        after = None
     version = data.get("version") if v2 else None
     for items, task in pending_work(s, after, version, stamp):
         recent_colors.update({it["key"]: it["rgb"] for it in items if it.get("rgb")})

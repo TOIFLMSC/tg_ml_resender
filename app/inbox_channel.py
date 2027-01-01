@@ -1,5 +1,6 @@
 """Owner-only provisioning of the private Telegram media inbox."""
 
+import asyncio
 import time
 
 from telethon import functions, utils
@@ -77,6 +78,13 @@ def attach(s, reader, channel, started):
     rev = s.get("rev", 0) + 1
     since = min(started, int(channel.date.timestamp()))
     with s.db:
+        # Votes sealed before the upgrade predate every possible Inbox post.
+        s.db.execute(
+            """UPDATE posts SET review=json_insert(review,'$.inbox_cutoff',
+                   (SELECT max(rowid) FROM posts))
+               WHERE invalid=0 AND round=? AND json_extract(review,'$.pending')=1""",
+            (s.get("round", 1),),
+        )
         s.put("inbox", {"source": source, "owner": reader.checked_owner})
         s.put("sources", {**sources, source: started})
         s.put(
@@ -118,9 +126,12 @@ async def provision(s, connection, cfg, data):
     with s.db:
         s.put("inbox_creation", {"started": started, "owner": owner})
     try:
-        result = await reader.client(
-            functions.channels.CreateChannelRequest(title=TITLE, about=ABOUT, broadcast=True)
-        )
+        # Telethon's normal client() retries server errors even for non-idempotent
+        # methods. Submit this RPC once on the existing no-updates connection.
+        request = functions.channels.CreateChannelRequest(title=TITLE, about=ABOUT, broadcast=True)
+        async with asyncio.timeout(30):
+            result = await reader.client._sender.send(functions.InvokeWithoutUpdatesRequest(request))
+        await utils.maybe_async(reader.client.session.process_entities(result))
     except FloodWaitError as exc:
         reader.note_flood(exc)
         with s.db:

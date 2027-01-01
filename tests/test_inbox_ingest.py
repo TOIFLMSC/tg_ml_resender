@@ -141,6 +141,9 @@ async def test_private_album_keeps_only_media_and_ignores_caption_edits(tmp_path
     album[1].document.id = 100
     assert not await rd.verify(post)
     album[1].document.id = 2
+    album[0].action = NS(photo=album[0].photo)
+    assert not await rd.verify(post)
+    album[0].action = None
     album[0].noforwards = True
     assert not await rd.verify(post)
 
@@ -153,19 +156,21 @@ async def test_text_previews_protected_posts_and_incomplete_albums(tmp_path, mon
     preview = link()
     protected = message(8)
     protected.noforwards = True
-    first = message(9, 123)
+    service = message(9)
+    service.action = NS(photo=service.photo)
+    first = message(10, 123)
     first.date = datetime.now(UTC)
-    pages = {INBOX: [plain, preview, protected, first]}
+    pages = {INBOX: [plain, preview, protected, service, first]}
     rd = reader(tmp_path, pages)
     await rd.collect_sources()
     assert not rd.s.flow.batch()
-    assert rd.s.get("cursor:" + INBOX) == 8
-    first.date = message(9).date
-    pages[INBOX].append(message(10, 123))
+    assert rd.s.get("cursor:" + INBOX) == 9
+    first.date = message(10).date
+    pages[INBOX].append(message(11, 123))
     clock = 25
     await rd.collect_sources()
     assert len(rd.s.flow.batch()) == 2
-    assert rd.s.get("cursor:" + INBOX) == 10
+    assert rd.s.get("cursor:" + INBOX) == 11
 
 
 async def test_refresh_oversize_never_assembles_a_partial_album(tmp_path):

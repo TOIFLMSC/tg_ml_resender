@@ -1,5 +1,5 @@
 import json
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import numpy as np
 import pytest
@@ -12,6 +12,64 @@ from app.worker import Replica, samples, train_series
 from .test_flow import CFG, items
 from .test_inbox_ingest import INBOX, reader
 from .test_source_modes import message
+
+
+def test_late_inbox_copy_cannot_block_a_sealed_vote(tmp_path):
+    s = reader(tmp_path, {INBOX: [], "-1": []}).s
+    with s.db:
+        s.put("parallel", True)
+        s.put("panel", ["pinned"])
+        s.put("limits", {"round_posts": 1})
+    media = items(1)
+    s.add("ordinary", "-1", 1, False, media)
+    s.review("ordinary", 0, [1], ["-"], pending=True)
+    s.add("copy", INBOX, 2, False, media)
+    assert not s.predict("ordinary", "new", [0.1], ["-"])
+    assert parallel.jobs(s) == {"ordinary": ["pinned"]}
+    assert s.predict("ordinary", "pinned", [0.8], ["-"])
+    assert not parallel.jobs(s)
+    with s.db:
+        assert s.finish_round()
+    assert s.get("round") == 2
+    assert s.metrics() == {"pinned": [(0.8, 1, "photo")]}
+    assert s.post("ordinary")["review"] == {"votes": [1], "groups": ["-"]}
+    s.add("later", "-1", 3, False, media)
+    assert s.predict("later", "new", [0.9], ["-"])
+    assert not s.ready("later")
+
+
+def test_existing_inbox_copy_still_prevents_blind_scoring(tmp_path):
+    s = reader(tmp_path, {INBOX: [], "-1": []}).s
+    with s.db:
+        s.put("parallel", True)
+        s.put("panel", ["pinned"])
+        s.put("limits", {"round_posts": 1})
+    media = items(1)
+    s.add("copy", INBOX, 1, False, media)
+    s.add("ordinary", "-1", 2, False, media)
+    s.review("ordinary", 0, [1], ["-"], pending=True)
+    assert s.predict("ordinary", "pinned", [0.8], ["-"])
+    assert not s.ready("ordinary")
+    assert not s.finish_round()
+
+
+async def test_drain_stops_album_after_first_fetch_failure(tmp_path):
+    rd = reader(tmp_path, {INBOX: [], "-1": []})
+    s = rd.s
+    s.flow.control("limits", {"values": {"attempts": 1}})
+    album = [message(1, 12), message(2, 12)]
+    other = [message(3)]
+    await rd.ingest(INBOX, album, False)
+    await rd.ingest("-1", other, False)
+    rd.client.get_messages = AsyncMock(side_effect=[album, other])
+    rd.materialize = AsyncMock(side_effect=[OSError("first"), "a" * 64, "b" * 64])
+    await rd.drain()
+    assert [call.args[0] for call in rd.materialize.await_args_list] == [INBOX, "-1"]
+    assert [tuple(r) for r in s.db.execute(
+        "SELECT stage,hold FROM parts WHERE source=? ORDER BY slot", (INBOX,)
+    )] == [("failed", 0), ("waiting", 0)]
+    assert not s.flow.batch()
+    assert [s.post(j["post"])["source"] for j in s.flow.jobs()] == ["-1"]
 
 
 async def test_priority_and_complete_album_transfer(tmp_path):

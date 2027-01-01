@@ -330,3 +330,20 @@ def test_queue_edit_does_not_relabel_inbox_or_reuse_old_selection(store):
     assert offers(s)[0]["choice"]["icons"] == []
     assert s.post("inbox")["review"]["votes"] == [1, 1, 1]
     assert not s.db.execute("SELECT 1 FROM events WHERE kind='telegram'").fetchone()
+
+
+def test_new_inbox_preempts_old_cursor_once_then_advances_past_missing_vectors(store):
+    s = store
+    ordinary = reactions.exchange(s, V2)["work"]
+    assert len(ordinary) >= 2
+    media = album(s)
+    first = reactions.exchange(s, {**V2, "after": ordinary[0]["keys"]})["work"]
+    assert first[0]["keys"] == [item["key"] for item in media]
+    # The PC skipped the album because it had no vectors. It still advances.
+    second = reactions.exchange(s, {**V2, "after": first[-1]["keys"]})["work"]
+    assert second == ordinary
+    third = reactions.exchange(s, {**V2, "after": second[0]["keys"]})["work"]
+    assert third == ordinary[1:]
+    media = album(s, "new")
+    fresh = reactions.exchange(s, {**V2, "after": third[0]["keys"]})["work"]
+    assert fresh[0]["keys"] == [item["key"] for item in media]
