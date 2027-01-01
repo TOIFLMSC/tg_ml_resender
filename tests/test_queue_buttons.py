@@ -5,11 +5,11 @@ from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock
 
 import pytest
-from aiogram.exceptions import TelegramRetryAfter
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 
 from app import publishing, reactions
 from app.outbound import Outbound
-from app.store import Store
+from app.store import Store, dump
 from app.telegram import Publisher
 
 from .test_card_actions import prepared
@@ -82,11 +82,18 @@ async def test_album_edit_on_text_control_and_stale_actions(tmp_path):
     assert pub.bot.send_media_group.await_count == 1
 
 
-async def test_numbered_sheet_caption_repaired_after_restart(tmp_path):
+@pytest.mark.parametrize("picker_approval", [True, False])
+async def test_numbered_sheet_caption_repaired_after_restart(tmp_path, picker_approval):
     pub, q, oid = await prepared(tmp_path)
     pub.bot.edit_message_caption = AsyncMock()
     await tap(pub, q, "edit")
-    await tap(pub, q, "queuepublish")
+    if picker_approval:
+        await tap(pub, q, "queuepublish")
+    else:
+        await tap(pub, q, "cancel")
+        await tap(pub, q, "queueyes")
+    assert "№ 1, 3, 6, 9" in q.mark.inline_keyboard[0][0].text
+    q.message.edit_media.side_effect = AssertionError("already a numbered sheet")
     await tap(pub, q, "qedit")
     await tap(pub, q, "qpick1")
     q.message.edit_caption.side_effect = OSError("lost receipt")
@@ -135,6 +142,87 @@ async def test_first_sheet_receipt_lost_and_empty_draft(tmp_path):
     assert "№ 1, 3, 6, 9" in q.mark.inline_keyboard[0][0].text
     q.message.edit_media.assert_not_awaited()
     pub.bot.edit_message_media.assert_awaited_once()
+
+
+@pytest.mark.parametrize("background", [True, False])
+async def test_refused_media_keeps_discard_available(tmp_path, background):
+    pub, q, oid = await prepared(tmp_path)
+    await tap(pub, q, "queueyes")
+    error = TelegramBadRequest(method=None, message="there is no media in the message to edit")
+    if background:
+        q.message.edit_media.side_effect = OSError("lost receipt")
+        with pytest.raises(OSError):
+            await tap(pub, q, "qedit")
+        pub.bot.edit_message_media = AsyncMock(side_effect=error)
+        pub.pace = Outbound()
+        assert await pub.sync_queue_card()
+        q.mark = pub.bot.edit_message_reply_markup.await_args.kwargs["reply_markup"]
+        q.message.edit_media.reset_mock()
+    else:
+        q.message.edit_media.side_effect = error
+        q.data = find(q, "qedit")
+        await pub.callback(q)
+        q.mark = q.message.edit_reply_markup.await_args.kwargs["reply_markup"]
+        q.message.edit_media.reset_mock()
+    assert not offer(pub.s, oid)["payload"]["queue_sheet"]
+    assert "qdiscard" in actions(q)
+    assert oid not in publishing.due(pub.s)
+    q.message.edit_media.side_effect = AssertionError("repeat media conversion")
+    await tap(pub, q, "qpick1")
+    await tap(pub, q, "qdiscard")
+    assert oid in publishing.due(pub.s)
+    assert q.message.photo is None
+
+
+async def test_media_control_with_original_caption_is_never_replaced(tmp_path):
+    pub, q, oid = await prepared(tmp_path)
+    s = pub.s
+    with s.db:
+        s.db.execute("""UPDATE offers SET log='{"sending0":[7]}',
+            items=json_array(json_extract(items,'$[0]')) WHERE id=?""", (oid,))
+    q.message.photo = True
+    q.message.caption = "Original caption"
+    q.message.edit_caption.side_effect = AssertionError("source caption")
+    q.message.edit_media.side_effect = AssertionError("source photo")
+    await tap(pub, q, "queueyes")
+    await tap(pub, q, "qedit")
+    assert "qdiscard" in actions(q)
+    await tap(pub, q, "qdiscard")
+    assert not offer(s, oid)["payload"]["queue_sheet"]
+
+
+async def test_missing_thumbnails_keep_original_album_link(tmp_path):
+    pub, q, _ = await prepared(tmp_path)
+    s = pub.s
+    items = s.post("p")["items"]
+    items[0]["origin"] = list(range(45, 54))
+    with s.db:
+        s.put("sources", {"-100123": 0})
+        s.db.execute("UPDATE posts SET source='-100123',items=? WHERE id='p'", (dump(items),))
+    pub.reader.album_thumbs.return_value = {}
+    await tap(pub, q, "queueyes")
+    await tap(pub, q, "qedit")
+    assert [b.url for row in q.mark.inline_keyboard for b in row if b.url] == ["https://t.me/c/123/45"]
+    await tap(pub, q, "qdiscard")
+
+
+async def test_retry_after_reservation_blocks_edit_but_keeps_cancel(tmp_path):
+    pub, q, oid = await prepared(tmp_path)
+    await tap(pub, q, "queueyes")
+    old = [find(q, action) for action in ("qreact", "qedit")]
+    with pub.s.db:
+        pub.s.db.execute("""UPDATE offers SET payload=json_set(payload,'$.reserved',1) WHERE id=?""", (oid,))
+    before = offer(pub.s, oid)
+    pub.pace = Outbound()
+    assert await pub.sync_queue_card()
+    q.mark = pub.bot.edit_message_reply_markup.await_args.kwargs["reply_markup"]
+    assert actions(q) == {"status", "unsend"}
+    for q.data in old:
+        await pub.callback(q)
+        assert offer(pub.s, oid) == before
+        assert q.answer.await_args.kwargs["show_alert"]
+    await tap(pub, q, "unsend")
+    assert offer(pub.s, oid)["state"] == "cancelled"
 
 
 async def test_fast_reaction_taps_keep_current_revision_and_never_reapprove(tmp_path):

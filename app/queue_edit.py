@@ -1,11 +1,13 @@
 """Edit one approved Telegram selection while its saved delivery remains on hold."""
+import json
+
 from . import card_actions, dedup, publishing, reactions
 from .store import Conflict, dump, upload_limit
 
 
 def view(s, oid, control):
     post, original, payload = s.controlled_offer(oid, control, "approved")
-    if payload.get("immediate") or not (
+    if "reserved" in payload or payload.get("immediate") or not (
         publishing.config(s)["scheduled"] or payload.get("hold_schedule")
     ):
         raise Conflict("Пост недоступен для изменения")
@@ -58,6 +60,27 @@ def _pick(s, oid, post, original, payload, edit, action):
     edit.pop("rx_page", None)
 
 
+def _feedback(s, post, payload, draft, removed, forced):
+    votes = dict.fromkeys(draft, 1)
+    votes.update({key: -1 for key in removed if key not in forced})
+    # A legacy PC cannot merge a vote/keys approval followed by a votes event.
+    # Keep its simple view and carry the complete per-item correction separately.
+    simple = not payload.get("series") and payload.get("origin") != "archive"
+    previous = {}
+    for raw, in s.db.execute(
+        "SELECT data FROM events WHERE post=? AND kind='telegram' ORDER BY id", (post,)
+    ):
+        data = json.loads(raw)
+        simple |= "vote" in data
+        previous.update(data.get("item_votes", data.get("votes", {})))
+    if not simple:
+        return {"votes": votes}
+    for key in payload.get("removed", []):
+        if previous.get(key) == -1 and key not in draft and key not in forced:
+            votes[key] = -1
+    return {"vote": 1, "keys": draft, "item_votes": votes}
+
+
 def _save(s, oid, post, original, payload, edit):
     draft = edit["draft"]
     if not draft:
@@ -76,9 +99,7 @@ def _save(s, oid, post, original, payload, edit):
                 _check_added(s, item, payload, reserved)
         removed = [key for key in original if key not in draft]
         forced = dedup.conflicts(s, override=(oid, original)).get(oid, ())
-        votes = {key: 1 for key in draft}
-        votes.update({key: -1 for key in removed if key not in forced})
-        s.event(post["id"], "telegram", {"votes": votes})
+        s.event(post["id"], "telegram", _feedback(s, post["id"], payload, draft, removed, forced))
         previous = payload.get("removed", [])
         payload["removed"] = [key for key in previous + removed if key not in draft]
         # A changed set has a partial selection on at least one side. Never introduce

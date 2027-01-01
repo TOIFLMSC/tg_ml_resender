@@ -5,8 +5,10 @@ import pytest
 
 from app import palette, publishing, queue_edit, reaction_feedback, reactions
 from app.store import Conflict, Store, dump
+from app.worker import Replica, samples
 
 from .test_reaction_feedback import CUSTOM, ICONS, fixture, pending, predict
+from .test_series_delivery import setup
 
 
 def approved(path, *, prediction=True):
@@ -33,6 +35,82 @@ def snapshot(s):
     return [tuple(r) for r in s.db.execute("SELECT * FROM offers")], [
         tuple(r) for r in s.db.execute("SELECT * FROM events")
     ]
+
+
+def auto_approval(path):
+    s = setup(path, auto=True, groups="-" * 10)
+    with s.db:
+        s.put("publication", dict(publishing.DEFAULT, scheduled=True))
+    batch = publishing.batch(s, 1, auto=True)
+    publishing.release(s, 1, batch["tag"], auto=True)
+    oid = s.claim()["id"]
+    with s.db:
+        s.db.execute("UPDATE offers SET state='pending',control=7 WHERE id=?", (oid,))
+    assert s.vote(oid, 7, True)
+    for item in s.post("p")["items"]:
+        (s.media / item["key"]).write_bytes(b"ok")
+    return s, oid
+
+
+def replica_snapshot(s, path):
+    replica = Replica(path, {})
+    with replica.db:
+        replica.db.execute("INSERT INTO posts VALUES(1,'p',?)", (dump(s.post("p")),))
+        for row in s.db.execute("SELECT id,post,kind,data FROM events WHERE kind='telegram'"):
+            replica.db.execute("INSERT INTO events VALUES(?,?,?,?)", tuple(row))
+    replica.round = 2
+    posts = replica.snapshot()
+    replica.db.close()
+    return posts
+
+
+def test_auto_composition_edits_replay_across_worker_versions(tmp_path):
+    s, oid = auto_approval(tmp_path / "server")
+    _, original, _ = queue_edit.view(s, oid, 7)
+    change(s, oid, "qedit", "qpick1", "qpick5", "qsave")
+    s.db.close()
+    s = Store(tmp_path / "server", s.route)
+    change(s, oid, "qedit", "qpick2", "qpick6", "qsave")
+    posts = replica_snapshot(s, tmp_path / "pc")
+    items = s.post("p")["items"]
+    final = [i["key"] for i in items if i["pos"] in (3, 4, 5, 6, 9, 10)]
+    votes = {**dict.fromkeys(final, 1), **dict.fromkeys(original[:2], -1)}
+    assert posts[0]["telegram"] == {"votes": votes, "decisions": 3}
+    features = {i["key"]: [i["pos"]] for i in items}
+    assert samples(posts, features, "photo")[1] == [0, 0, 1, 1, 1, 1, 1]
+    data = [json.loads(r[0]) for r in s.db.execute(
+        "SELECT data FROM events WHERE kind='telegram' ORDER BY id"
+    )]
+    assert data[0] == {"vote": 1, "keys": original}
+    assert data[-1] == {"vote": 1, "keys": final, "item_votes": votes}
+    assert all("votes" not in entry for entry in data)
+
+
+def test_auto_feedback_does_not_label_forced_removal_on_later_edits(tmp_path):
+    s, oid = auto_approval(tmp_path / "server")
+    first, second = s.post("p")["items"][:2]
+    s.add("history", "target", 1, True, [first])
+    change(s, oid, "qedit", "qpick1", "qsave")
+    change(s, oid, "qedit", "qpick2", "qsave")
+    result = replica_snapshot(s, tmp_path / "pc")[0]["telegram"]
+    assert result["decisions"] == 3
+    assert first["key"] not in result["votes"]
+    assert result["votes"][second["key"]] == -1
+    raw = s.db.execute("SELECT data FROM events WHERE kind='telegram' ORDER BY id DESC").fetchone()
+    assert json.loads(raw[0])["item_votes"] == result["votes"]
+
+
+@pytest.mark.parametrize("simple_first", [True, False])
+def test_legacy_mixed_events_merge_by_key_in_both_orders(tmp_path, simple_first):
+    s = setup(tmp_path / "server", auto=True, groups="-" * 10)
+    a, b, c = [item["key"] for item in s.post("p")["items"][:3]]
+    simple = {"vote": 1, "keys": [a, b]}
+    explicit = {"votes": {b: -1, c: 1}}
+    with s.db:
+        for data in (simple, explicit) if simple_first else (explicit, simple):
+            s.event("p", "telegram", data)
+    result = replica_snapshot(s, tmp_path / "pc")[0]["telegram"]
+    assert result == {"votes": {a: 1, b: -1 if simple_first else 1, c: 1}, "decisions": 2}
 
 
 def test_discard_after_restart_keeps_approval_and_decisions(tmp_path):
@@ -138,13 +216,15 @@ def test_adding_members_never_introduces_source_caption(tmp_path, start_full):
     assert queue_edit.view(s, oid, 7)[1] == [item["key"] for item in items]
 
 
-@pytest.mark.parametrize("reason", ["wrong_control", "pending", "publishing", "vote", "route",
+@pytest.mark.parametrize("reason", ["wrong_control", "pending", "publishing", "reserved", "vote", "route",
                                     "epoch", "source", "invalid", "immediate", "closed", "unscheduled"])
 def test_only_live_approved_scheduled_card_can_open(tmp_path, reason):
     s, oid = approved(tmp_path)
     with s.db:
         if reason in ("pending", "publishing"):
             s.db.execute("UPDATE offers SET state=?", (reason,))
+        elif reason == "reserved":
+            s.db.execute("UPDATE offers SET payload=json_set(payload,'$.reserved',123)")
         elif reason == "vote":
             s.db.execute("UPDATE offers SET vote=-1")
         elif reason == "route":

@@ -1068,6 +1068,29 @@ class Publisher:
         card = publishing.queue_cards(self.s, oid).get(oid)
         return card if card and card["control"] == control else None
 
+    async def edit_queue_sheet(self, oid, card, msg, media, mark):
+        legend.invalidate(self.s, oid)
+        try:
+            if msg is None:
+                await self.bot.edit_message_media(
+                    chat_id=self.cfg["review"], message_id=card["control"], media=media, reply_markup=mark
+                )
+            else:
+                await msg.edit_media(media=media, reply_markup=mark)
+            return True
+        except TelegramBadRequest as exc:
+            if "message is not modified" in str(exc).lower():
+                return True
+            # A rejected media conversion must still leave the owner a way to
+            # discard the draft. Retry the sheet only in a new editing session.
+            self.record_error(exc)
+            with self.s.db:
+                self.s.db.execute("""UPDATE offers
+                    SET payload=json_set(payload,'$.queue_edit.sheet_unavailable',json('true'))
+                    WHERE id=? AND control=? AND state='approved'
+                    AND json_extract(payload,'$.queue_edit.edit_rev')=?""", (oid, card["control"], card["rev"]))
+            return False
+
     async def update_card(self, oid, card, msg=None):
         if not await self.pace.acquire(Outbound.CARD if msg else Outbound.REPAIR):
             return
@@ -1076,6 +1099,7 @@ class Publisher:
         known = self.s.get("queue_cards", {})
         caption = None
         media = None
+        remember_sheet = False
         if card.get("duplicate"):
             overlap = card["duplicate"] == "overlap"
             mark = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
@@ -1084,13 +1108,21 @@ class Publisher:
             )]])
         else:
             post = edit = None
-            if card["editing"] or card["album"]:
+            if card["editable"] and (card["editing"] or card["album"]):
                 post, _, payload = queue_edit.view(self.s, oid, card["control"])
                 edit = payload.get("queue_edit")
                 # An earlier picker approval already has a numbered sheet. A plain
                 # control becomes one only when the owner opens the composition.
                 sheet = payload.get("queue_sheet", "removed" in payload)
-                show_sheet = edit and edit["composition"] and not sheet
+                # A picker cancelled before the initial approval also leaves a sheet,
+                # but unlike a picker approval it has no "removed" field.
+                photo = bool(getattr(msg, "photo", None))
+                if card["album"] and photo and not sheet:
+                    remember_sheet = bool(self.s.db.execute("""SELECT 1 FROM offers
+                        WHERE id=? AND json_extract(log,'$.sendingtext[0]')=control""", (oid,)).fetchone())
+                sheet = sheet or remember_sheet
+                show_sheet = (edit and edit["composition"] and not edit.get("sheet_unavailable")
+                              and not sheet and not photo)
                 if show_sheet or (sheet and known.get(oid, {}).get("selected") != card["selected"]):
                     heading = f"{payload['series']} · " if payload.get("series") else ""
                     caption = heading + "В очереди на публикацию · № " + ", ".join(map(str, card["selected"]))
@@ -1100,14 +1132,12 @@ class Publisher:
                             return
             mark = queued_buttons(oid, card, post=post, edit=edit, icons=reactions.catalog_ids(self.s))
         try:
+            if media is not None and not await self.edit_queue_sheet(oid, card, msg, media, mark):
+                media = caption = None
+                if self.queue_card(oid, card["control"]) != card:
+                    return
             if media is not None:
-                legend.invalidate(self.s, oid)
-                if msg is None:
-                    await self.bot.edit_message_media(
-                        chat_id=self.cfg["review"], message_id=card["control"], media=media, reply_markup=mark
-                    )
-                else:
-                    await msg.edit_media(media=media, reply_markup=mark)
+                remember_sheet = True
             elif caption is not None:
                 legend.invalidate(self.s, oid)
                 if msg is None:
@@ -1130,7 +1160,7 @@ class Publisher:
                 raise
         known = self.s.get("queue_cards", {})
         with self.s.db:
-            if media is not None:
+            if remember_sheet:
                 self.s.db.execute("""UPDATE offers SET payload=json_set(payload,'$.queue_sheet',json('true'))
                     WHERE id=? AND control=? AND state='approved'""", (oid, card["control"]))
             if known.get(oid) != card:
@@ -1403,7 +1433,7 @@ class Publisher:
                 return
             card = self.queue_card(oid, msg.message_id)
             if action == "unsend" or (action.startswith("q") and not action.startswith("queue")):
-                if not card or not card.get("editable"):
+                if not card or "editable" not in card:
                     raise Conflict("Карточка недоступна. Проверьте очередь.")
                 if action == "unsend":
                     if rev != str(card["rev"]):
@@ -1414,6 +1444,8 @@ class Publisher:
                     await q.answer("Публикация отменена")
                     await self.clear_buttons(oid, msg)
                 else:
+                    if not card["editable"]:
+                        raise Conflict("Отправка уже началась. Изменение недоступно.")
                     notice = queue_edit.apply(self.s, oid, msg.message_id, action, rev)
                     committed()
                     await self.answer_queue(q, oid, self.queue_card(oid, msg.message_id), notice)

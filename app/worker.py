@@ -31,6 +31,23 @@ def file_hash(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+def merge_telegram(previous, data):
+    """Keep the weak album vote for an unedited card and merge later decisions by key."""
+    if not previous and "votes" not in data and "item_votes" not in data:
+        return data
+    votes = previous.get("votes", {})
+    if "vote" in previous and "item_votes" not in data:
+        votes.update(dict.fromkeys(previous["keys"], previous["vote"]))
+    if "item_votes" in data:
+        votes.update(data["item_votes"])
+    elif "votes" in data:
+        votes.update(data["votes"])
+    else:
+        votes.update(dict.fromkeys(data["keys"], data["vote"]))
+    decisions = previous.get("decisions", int(bool(previous))) + 1
+    return {"votes": votes, "decisions": decisions}
+
+
 class Replica:
     def __init__(self, root, cfg):
         self.root = Path(root)
@@ -167,10 +184,8 @@ class Replica:
             p = posts.get(e["post"])
             if p and e["kind"] in ("review", "telegram"):
                 data = json.loads(e["data"])
-                if e["kind"] == "telegram" and "votes" in data:
-                    combined = p.setdefault("telegram", {"votes": {}, "decisions": 0})
-                    combined["votes"].update(data["votes"])
-                    combined["decisions"] += 1
+                if e["kind"] == "telegram":
+                    p["telegram"] = merge_telegram(p.get("telegram", {}), data)
                 else:
                     p[e["kind"]] = data
         for p in posts.values():
