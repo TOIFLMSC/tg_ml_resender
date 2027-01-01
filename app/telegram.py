@@ -38,7 +38,16 @@ from telethon.errors import (
 )
 from telethon.tl.types import ChannelForbidden, ChatForbidden, InputPeerEmpty, InputPeerSelf
 
-from app import card_actions, dedup, legend, publishing, queue_edit, reactions, read_receipts
+from app import (
+    card_actions,
+    dedup,
+    legend,
+    parallel,
+    publishing,
+    queue_edit,
+    reactions,
+    read_receipts,
+)
 from app.album import (
     display,
     keyboard,
@@ -873,7 +882,8 @@ class Reader:
     def download_lock(self):
         return asyncio.Lock()
 
-    async def materialize(self, source, item, expected=None, part=None, *, verified_at=None):
+    async def materialize(self, source, item, expected=None, part=None, *, verified_at=None,
+                          index_only=False):
         async with self.download_lock:
             if verified_at is None and self.flood_delay():
                 raise BufferError("Paused")
@@ -905,7 +915,7 @@ class Reader:
                     raise FetchError(f"Размер больше заявленного · получено {done} из {size} байт")
                 if shutil.disk_usage(tmp.parent).free < flow.limits["server_reserve"]:
                     raise BufferError("Reserve")
-                if not expected and flow.mode != "running":
+                if (not expected or index_only) and flow.mode != "running":
                     raise BufferError("Paused")
 
             try:
@@ -917,8 +927,9 @@ class Reader:
                 key = await asyncio.to_thread(digest, tmp)
                 if expected and key != expected:
                     raise FetchError("Контрольная сумма отличается от сохранённой")
-                if item.get("kind") == "photo" and key not in self.s.photos.known:
-                    self.s.photos.add(key, await asyncio.to_thread(dedup.describe, tmp))
+                await dedup.index_media(self.s, key, item.get("kind"), tmp)
+                if index_only:
+                    return key
                 tmp.replace(self.s.media / key)
                 with self.s.db:
                     self.s.put("server_speed", int(size / max(0.01, time.monotonic() - start)))
@@ -1885,6 +1896,11 @@ class Publisher:
         if missing:
             for key, sig in await asyncio.to_thread(dedup.index_files, self.s, missing):
                 self.s.photos.add(key, sig)
+        for item in items:
+            key = item["key"]
+            if (item["kind"] in ("animation", "video") and key not in self.s.photos.video.known
+                    and not self.s.get("video_exact:" + key) and (self.s.media / key).is_file()):
+                await dedup.index_media(self.s, key, item["kind"], self.s.media / key)
         if dedup.reconcile(self.s, oid):
             return
         parts = []
@@ -1909,6 +1925,8 @@ class Publisher:
 
         for i, group in enumerate(parts):
             await permit(len(group))
+            if not i and dedup.reconcile(self.s, oid):
+                return
 
             def media(x):
                 if x["key"] in ids:
@@ -1984,6 +2002,8 @@ class Publisher:
             for key, sig in await asyncio.to_thread(dedup.index_files, s, items):
                 s.photos.add(key, sig)
         dedup.reconcile(s)
+        with s.db:
+            parallel.refresh(s)
 
     async def backfill_photos(self):
         """Use cached previews first. Only fetch missing, authorized Telegram thumbnails."""
@@ -2008,10 +2028,11 @@ class Publisher:
                     if post["source"] not in reader.allowed:
                         continue
                     thumbs = await self.reader.album_thumbs(post, [i["pos"] for i in items])
-                    before = len(s.photos.links)
+                    before = len(s.photos.pairs())
                     for key, sig in await asyncio.to_thread(dedup.index_thumbs, items, thumbs):
                         s.photos.add(key, sig)
-                    if len(s.photos.links) != before:
+                    if len(s.photos.pairs()) != before:
+                        s.dedup_dirty = True
                         dedup.reconcile(s)
                     await asyncio.sleep(2)
                 await asyncio.sleep(3600)
@@ -2020,11 +2041,46 @@ class Publisher:
                     s.put("photo_index_error", type(exc).__name__)
                 await asyncio.sleep(60)
 
+    async def backfill_clips(self):
+        """Old videos may only have a review excerpt. Fingerprint verified originals only."""
+        s = self.s
+        while True:
+            for source, history, item in list(dedup.unindexed_clips(s)):
+                while (s.flow.mode != "running" or not self.reader.ready
+                       or s.get("reader_retry_at", 0) > time.time()
+                       or self.reader.reader.download_lock.locked()):
+                    await asyncio.sleep(5)
+                key = item["key"]
+                reader = self.reader.reader
+                if (key in s.photos.video.known or s.get("video_exact:" + key)
+                        or source not in s.get("training" if history else "sources", {})):
+                    continue
+                try:
+                    path = s.media / key
+                    if path.is_file():
+                        await dedup.index_media(s, key, item["kind"], path)
+                    elif (item.get("origin") and source in reader.allowed
+                          and item.get("bytes", 0) <= s.flow.limits["file"]):
+                        await reader.materialize(source, item, key, index_only=True)
+                    else:
+                        continue
+                except FloodWaitError as exc:
+                    reader.note_flood(exc)
+                except (RPCError, BufferError, OSError, ValueError, IndexError, KeyError) as exc:
+                    with s.db:
+                        s.put("video_index_error", type(exc).__name__)
+                await asyncio.sleep(15)
+            await asyncio.sleep(3600)
+
     async def replenish(self):
         """Plan the next cards even while the ordered sender is uploading a previous album."""
         while True:
             self.refill_requested.clear()
             if self.reader and self.reader.ready:
+                if getattr(self.s, "dedup_dirty", False):
+                    with self.s.db:
+                        parallel.refresh(self.s)
+                    self.s.dedup_dirty = False
                 dedup.reconcile(self.s)
                 publishing.refill(self.s)
                 self.send_requested.set()
@@ -2036,7 +2092,7 @@ class Publisher:
     async def run(self):
         await self.index_local()
         tasks = [asyncio.create_task(job()) for job in
-                 (self.backfill_photos, self.poll, self.maintenance, self.replenish)]
+                 (self.backfill_photos, self.backfill_clips, self.poll, self.maintenance, self.replenish)]
         try:
             while True:
                 for task in tasks:

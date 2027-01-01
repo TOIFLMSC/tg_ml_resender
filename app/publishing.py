@@ -476,7 +476,7 @@ def claim(s):
 
 
 def status(s, coverage=False):
-    from . import dedup, palette
+    from . import dedup, palette, target_history
     t = int(time.time())
     plan = due(s, t)
     counts = dict(s.db.execute("SELECT state,count(*) FROM offers GROUP BY state"))
@@ -488,7 +488,11 @@ def status(s, coverage=False):
         "buttons": {"last_poll": getattr(s, "last_bot_poll", None),
                     "retry_seconds": max(0, math.ceil(s.get("telegram_retry_until", 0) - time.time())),
                     "error": getattr(s, "last_button_error", None)},
-        "photo_index": {"indexed": len(s.photos.known), "pairs": sum(map(len, s.photos.links.values())) // 2,
+        "target_history": target_history.status(s),
+        "video_index": {"indexed": len(s.photos.video.known),
+                        "pairs": sum(len(s.photos.links.get(k, ())) for k in s.photos.video.known) // 2},
+        "photo_index": {"indexed": len(s.photos.known),
+                        "pairs": sum(len(s.photos.links.get(k, ())) for k in s.photos.known) // 2,
                         "missing": sum(len(todo) for _, todo in dedup.missing(s)) if coverage else None,
                         "live_missing": sum(len(todo) for _, todo in dedup.missing(s, True)),
                         "marked": sum(bool(v.get("duplicate")) for v in s.get("queue_cards", {}).values())},

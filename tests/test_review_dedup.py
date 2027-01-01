@@ -1,0 +1,161 @@
+"""Integration checks for filtering cards without rewriting Telegram originals."""
+
+import json
+
+import pytest
+from aiohttp.test_utils import TestClient, TestServer
+
+from app import dedup, parallel, publishing, target_history
+from app.server import make_app
+from app.store import Store
+
+from .test_flow import CFG, items
+
+UI = {"Authorization": "Bearer " + CFG["ui_key"]}
+WORKER = {"Authorization": "Bearer " + CFG["worker_key"]}
+
+
+def prepare(path):
+    s = Store(path, [23, -1001, -1002])
+    with s.db:
+        s.put("sources", {"1": 1})
+        s.put("history_done", True)
+        s.put("panel", ["cpu"])
+        s.put("parallel", True)
+        s.put("mode", "review")
+        s.put("limits", {"round_posts": 1})
+    return s
+
+
+def add(s, name, *media):
+    s.add(name, "1", 10, False, [dict(it, transfer=1) for it in media])
+    for it in media:
+        (s.flow.preview / it["key"]).write_bytes(b"RIFF")
+
+
+def link(s, a, b):
+    with s.db:
+        s.db.execute("INSERT INTO photo_pairs_v1 VALUES(?,?)", (a["key"], b["key"]))
+    s.photos.link(a["key"], b["key"])
+
+
+def published(s, media):
+    with s.db:
+        s.db.execute(target_history.SCHEMA)
+        s.db.execute("""INSERT INTO target_media(owner,target,message,media,key,state)
+                        VALUES(23,-1002,1,2,?,'indexed')""", (media["key"],))
+
+
+def test_direct_matches_only_and_fresh_album_members(tmp_path):
+    s = prepare(tmp_path)
+    a, b, _, c, d = items(5)
+    s.add("history", "channel", 1, True, [a])
+    link(s, a, b)
+    link(s, b, c)
+    add(s, "old", b)
+    add(s, "mixed", b, c, d)
+    with s.db:
+        parallel.refresh(s)
+    assert s.get("lineup") == ["mixed"]
+    assert "old" in s.get("duplicates")
+    assert dedup.visible(s, [b, c, d], dedup.review_used(s)) == [1, 2]
+    assert "old" not in s.flow.pending_posts()
+
+
+async def test_motion_pair_reaches_review_and_archive_after_restart(tmp_path, monkeypatch):
+    from app import video_dedup
+
+    from .test_video_dedup import descriptor
+
+    s = prepare(tmp_path)
+    a, b = items(2)
+    a["kind"], b["kind"] = "animation", "video"
+    s.add("history", "channel", 1, True, [a])
+    add(s, "copy", b)
+    monkeypatch.setattr(video_dedup, "describe", lambda _: descriptor())
+    for it in (a, b):
+        assert await dedup.index_media(s, it["key"], it["kind"], tmp_path)
+    s.db.close()
+    s = Store(tmp_path, [23, -1001, -1002])
+    assert b["key"] in s.reserved_keys()
+    assert "copy" in parallel.window(s)[2]
+    status = publishing.status(s)
+    assert status["video_index"]["pairs"] == 1
+    assert status["photo_index"]["pairs"] == 0
+
+
+@pytest.mark.parametrize("exact", [False, True])
+async def test_partial_album_review_keeps_positions_and_closes_round(tmp_path, exact):
+    s = prepare(tmp_path)
+    a, b, _, c, d = items(5)
+    s.add("old", "channel", 1, True, [a])
+    link(s, a, b)
+    add(s, "album", c, a if exact else b, d)
+    with s.db:
+        parallel.refresh(s)
+    s.db.close()
+    async with TestClient(TestServer(make_app(tmp_path, {**CFG, "processing_enabled": True}))) as client:
+        state = await (await client.get("/api/state", headers=UI)).json()
+        card = state["current"]
+        assert [i["key"] for i in card["items"]] == [c["key"], d["key"]]
+        data = {"round": 1, "id": "album", "revision": card["revision"], "votes": [1, -1], "groups": ["A", "A"]}
+        assert (await client.post("/api/review", headers=UI, json=dict(data, revision=0))).status == 409
+        assert (await client.post("/api/review", headers=UI, json=data)).status == 200
+        pred = {"post": "album", "scores": [.8, .99, .1], "groups": ["A"] * 3, "version": "cpu"}
+        body = {"round": 1, "epoch": 0, "parallel": 1, "predictions": [pred]}
+        res = await client.post("/api/worker/sync", headers=WORKER, json=body)
+        assert res.status == 200
+        assert len((await res.json())["visual_pairs"]) == 1
+        body.pop("predictions")
+        res = await client.post("/api/worker/sync", headers=WORKER, json=body)
+        assert (await res.json())["round"] == 2
+    s = Store(tmp_path, [23, -1001, -1002])
+    assert s.get("round") == 2
+    row = s.post("album")
+    assert len(row["items"]) == 3 and row["review"]["votes"] == [1, 0, -1]
+    assert row["review"]["hidden"] == [1]
+    assert row["review"]["groups"] == ["A", "-", "A"]
+    assert len(s.metrics()["cpu"]) == 2
+    assert [i["key"] for r in publishing.archive(s) for i in r["items"]] == [c["key"]]
+
+
+async def test_target_update_invalidates_open_card_without_a_vote(tmp_path):
+    s = prepare(tmp_path)
+    a, b = items(2)
+    add(s, "p", a)
+    link(s, a, b)
+    with s.db:
+        parallel.refresh(s)
+    s.db.close()
+    async with TestClient(TestServer(make_app(tmp_path, CFG))) as client:
+        card = (await (await client.get("/api/state", headers=UI)).json())["current"]
+        writer = Store(tmp_path, [23, -1001, -1002])
+        published(writer, b)
+        writer.db.close()
+        vote = {"round": 1, "id": "p", "revision": card["revision"], "votes": [1], "groups": ["-"]}
+        assert (await client.post("/api/review", headers=UI, json=vote)).status == 409
+        state = await (await client.get("/api/state", headers=UI)).json()
+        assert not state["reviewed"] and not state["current"]
+
+
+@pytest.mark.parametrize("exact", [False, True])
+def test_target_update_removes_approved_duplicate_without_changing_vote(tmp_path, exact):
+    s = prepare(tmp_path)
+    a, b = items(2)
+    add(s, "p", a)
+    s.review("p", 0, [1], ["-"])
+    with s.db:
+        s.put("round", 2)
+    batch = publishing.batch(s, 1)
+    publishing.release(s, 1, batch["tag"])
+    with s.db:
+        s.db.execute("UPDATE offers SET state='approved',vote=1")
+    if not exact:
+        link(s, a, b)
+    published(s, a if exact else b)
+    assert a["key"] in s.reserved_keys(s.db.execute("SELECT id FROM offers").fetchone()[0])
+    dedup.reconcile(s)
+    row = s.db.execute("SELECT * FROM offers").fetchone()
+    assert row["state"] == "duplicate" and row["vote"] == 1
+    assert json.loads(row["items"])[0]["key"] == a["key"]
+    assert not publishing.due(s)

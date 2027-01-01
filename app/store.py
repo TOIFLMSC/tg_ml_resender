@@ -434,7 +434,7 @@ class Store:
         self.put("round", number + 1)
         return True
 
-    def review(self, p, revision, votes, groups, *, pending=False):
+    def review(self, p, revision, votes, groups, *, pending=False, hidden=()):
         with self.db:
             if self.reviewed() >= modes.round_limit(self):
                 raise Conflict("Раунд заполнен. Обновите сверку.")
@@ -456,6 +456,8 @@ class Store:
             ):
                 raise Conflict("Проверьте все вложения")
             data = {"votes": votes, "groups": ["-"] if n == 1 else groups}
+            if hidden:
+                data["hidden"] = hidden
             if pending:
                 data["pending"] = True
                 # A later Inbox copy cannot have influenced the already pinned panel.
@@ -506,17 +508,23 @@ class Store:
         if self.is_rated(p) and not sealed:
             return False
         cutoff = r["review"].get("inbox_cutoff") if sealed else None
-        seen = self.db.execute(
+        seen = {row[0] for row in self.db.execute(
             """
-            SELECT 1 FROM posts p, json_each(p.items) i
+            SELECT json_extract(i.value,'$.key') FROM posts p, json_each(p.items) i
             WHERE p.invalid=0 AND p.id<>?
             AND (history OR review IS NOT NULL OR EXISTS (SELECT 1 FROM offers WHERE post=p.id))
+            AND NOT EXISTS(SELECT 1 FROM json_each(p.review,'$.hidden') h WHERE h.value=i.key)
             AND (? IS NULL OR p.rowid<=? OR json_extract(p.review,'$.inbox') IS NOT 1)
             AND json_extract(i.value,'$.key') IN
-            (SELECT json_extract(value,'$.key') FROM json_each(?)) LIMIT 1
+            (SELECT json_extract(value,'$.key') FROM json_each(?))
         """,
             (p, cutoff, cutoff, dump(r["items"])),
-        ).fetchone()
+        )}
+        # A mixed album has blind scores for the novel positions only. Repeated
+        # positions are hidden from voting and have no label in the evaluation.
+        hidden = (r["review"] or {}).get("hidden", ())
+        fresh = [item["key"] not in seen for i, item in enumerate(r["items"]) if i not in hidden]
+        blind = all(fresh) if sealed else any(fresh)
         offered = self.db.execute("SELECT 1 FROM offers WHERE post=?", (p,)).fetchone()
         self.db.execute(
             "INSERT OR IGNORE INTO predictions VALUES(?,?,?,?,?,?)",
@@ -526,7 +534,7 @@ class Store:
                 dump(scores),
                 dump(groups),
                 int(time.time()),
-                int((sealed or not r["review"]) and not seen and not offered),
+                int((sealed or not r["review"]) and blind and not offered),
             ),
         )
         return True
@@ -622,8 +630,9 @@ class Store:
                 continue
             items = [
                 i
-                for i, keep, v in zip(r["items"], mask, votes, strict=True)
+                for pos, (i, keep, v) in enumerate(zip(r["items"], mask, votes, strict=True))
                 if (v == 1 or (v == 0 and keep)) and i["key"] not in seen
+                and pos not in (r["review"] or {}).get("hidden", ())
             ]
             items = self.photos.unique(items, seen)
             if items:
@@ -688,7 +697,11 @@ class Store:
             return len(batch["rows"])
 
     def reserved_keys(self, exclude=""):
-        seen = set()
+        from . import dedup
+
+        seen = dedup.published(self)
+        for key in list(seen):
+            seen.update(self.photos.links.get(key, ()))
         for row in self.db.execute(
             """SELECT items, NULL, 'history' FROM posts WHERE history=1 AND invalid=0
             UNION ALL SELECT items, json_extract(payload,'$.removed'),state FROM offers WHERE id!=?""",
@@ -812,7 +825,7 @@ class Store:
                 return post, original, payload, ""
             if vote == -1 or payload.get("immediate") or not publishing.config(self)["scheduled"]:
                 payload["clear_buttons"] = True
-            if vote == 1 and any(k in self.photos.links for k in chosen):
+            if vote == 1:
                 from .dedup import conflicts
                 if oid in conflicts(self, override=(oid, chosen)):
                     raise Conflict("Есть повтор. Уберите его из состава перед публикацией.")

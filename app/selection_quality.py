@@ -38,10 +38,12 @@ def _reviews(s):
     ):
         if number in dependent:
             continue
-        votes = json.loads(review)["votes"]
+        decision = json.loads(review)
+        votes = decision["votes"]
         items = json.loads(raw)
         if not any(votes) or len(votes) != len(items):
             continue
+        items = [item for i, item in enumerate(items) if i not in decision.get("hidden", ())]
         # An excluded, partly overlapping album must not consume unseen media.
         if any(item["key"] in seen for item in items):
             continue

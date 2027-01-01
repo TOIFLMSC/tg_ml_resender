@@ -3,7 +3,7 @@
 import json
 from collections import deque
 
-from . import active_learning, clips
+from . import active_learning, clips, dedup
 
 
 def enabled(store):
@@ -31,30 +31,22 @@ def available(store, items):
 def window(store):
     """Preserve the already issued order while new channels or previews arrive."""
     learning = active(store)
-    used = {
-        r[0]
-        for r in store.db.execute("""
-        SELECT json_extract(i.value,'$.key') FROM posts p,json_each(p.items) i
-        WHERE p.invalid=0 AND (p.history OR p.review IS NOT NULL
-            OR EXISTS(SELECT 1 FROM offers WHERE post=p.id))
-    """)
-    }
+    used = dedup.review_used(store)
     supports = store.get("supports", ["photo", "video"])
     channels = {}
     by_id = {}
     media = {}
-    excluded = set()
+    positions = {}
+    excluded = {r[0] for r in store.db.execute("""
+        SELECT post FROM predictions WHERE blind=0 AND version IN (SELECT value FROM json_each(?))
+    """, (json.dumps(store.get("panel", [])),))}
     if learning:
         # A prior Telegram decision also disqualifies an otherwise unrated duplicate.
         used.update(r[0] for r in store.db.execute("""
             SELECT json_extract(i.value,'$.key') FROM posts p,json_each(p.items) i
             WHERE EXISTS(SELECT 1 FROM events WHERE post=p.id AND kind='telegram')
         """))
-        excluded.update(r[0] for r in store.db.execute("""
-            SELECT post FROM events WHERE kind='telegram'
-            UNION SELECT post FROM predictions WHERE blind=0
-            AND version IN (SELECT value FROM json_each(?))
-        """, (json.dumps(store.get("panel", [])),)))
+        excluded.update(r[0] for r in store.db.execute("SELECT post FROM events WHERE kind='telegram'"))
     for post, source, raw in store.db.execute("""
         SELECT id,source,items FROM posts p WHERE history=0 AND invalid=0 AND review IS NULL
         AND NOT EXISTS(SELECT 1 FROM offers WHERE post=p.id)
@@ -62,20 +54,22 @@ def window(store):
         ORDER BY source,stamp,rowid
     """):
         items = json.loads(raw)
-        keys = {it["key"] for it in items}
+        indices = dedup.visible(store, items, used)
+        keys = {items[i]["key"] for i in indices}
         if post in excluded:
             continue
         if any(("photo" if i["kind"] == "photo" else "video") not in supports for i in items):
             excluded.add(post)
             continue
-        if used & keys:
+        if not keys:
             excluded.add(post)
             continue
-        if not available(store, items):
+        if not available(store, [items[i] for i in indices]):
             continue
         by_id[post] = (source, keys)
         if learning:
             media[post] = items
+            positions[post] = indices
         channels.setdefault(source, deque()).append(post)
 
     order = []
@@ -92,7 +86,8 @@ def window(store):
             excluded.add(post)
             return
         chosen.add(post)
-        used.update(keys)
+        for key in keys:
+            store.photos.reserve(used, key)
         order.append(post)
         if len(order) <= remaining:
             last = source
@@ -115,7 +110,7 @@ def window(store):
         if q:
             turns.append(source)
     if learning:
-        return active_learning.deck(store, order, media, remaining), len(order), excluded
+        return active_learning.deck(store, order, media, remaining, positions), len(order), excluded
     return order[:remaining], len(order), excluded
 
 
