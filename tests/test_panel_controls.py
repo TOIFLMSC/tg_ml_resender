@@ -153,6 +153,21 @@ async def test_sources_and_flow(monkeypatch, tmp_path, account):
         assert db.flow.mode == "paused"
 
 
+async def test_live_unread_requires_collection(monkeypatch, tmp_path, account):
+    async with remote(monkeypatch, tmp_path, account, "collection") as (post, client, headers, conn):
+        db = conn.s
+        data = {"ids": ["a"], "rev": db.get("rev"), "start": "connected"}
+        await post("sources", {**data, "live_unread": True})
+        state = await (await client.get("/api/state", headers=headers)).json()
+        assert state["live_unread"] is True
+        await post("sources", {**data, "live_unread": False}, 409)
+        data.update(ids=["a", "b"], rev=state["rev"], start="date", day="2025-01-01")
+        await post("sources", data)
+        assert db.get("live_unread") is True
+        await post("sources", {**data, "rev": db.get("rev"), "live_unread": False})
+        assert db.get("live_unread") is False
+
+
 async def test_basic_operations(monkeypatch, tmp_path, account):
     async with remote(monkeypatch, tmp_path, account, "basic") as (post, client, headers, conn):
         db = conn.s
@@ -162,6 +177,8 @@ async def test_basic_operations(monkeypatch, tmp_path, account):
         await post("control", {"op": "paused"})
         await post("sources", {**data, "ids": ["b"]}, 403)
         await post("sources", {**data, "start": "unread"}, 403)
+        await post("sources", {**data, "live_unread": True}, 403)
+        assert db.get("live_unread", False) is False
         await post("sources", data)
         assert set(db.get("sources")) == {"a", "b"}
         assert db.get("model") == "cpu" and db.get("mode") == "review"

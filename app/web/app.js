@@ -34,7 +34,7 @@ function sourceHint(){
  const mode=$('sourceStart').value
  $('startDay').hidden=mode!=='date'
  $('pickInfo').textContent={
-  unread:'Начнём с непрочитанных постов и продолжим собирать новые.',
+  unread:'При добавлении канала начнём с непрочитанных постов.',
   date:'Начнём с 00:00 по Москве выбранного дня. Уже подключённые каналы продолжат с прежней позиции.',
   connected:'Возьмём только посты, опубликованные после сохранения выбора.'
  }[mode]+' При сборе Telegram отметит прочитанными все сообщения до последнего полностью скачанного поста включительно.'
@@ -53,13 +53,25 @@ function sourceBadge(i){
 }
 $('sourceStart').onchange=()=>{sourceHint();showSources()}
 $('sourceDay').oninput=()=>showSources()
+function resetLiveUnread(){
+ const available=typeof state.live_unread==='boolean'
+ $('liveUnreadSettings').hidden=training||!available
+ $('liveUnread').disabled=!available||!permitted('collection')
+ $('liveUnread').checked=state.live_unread===true
+ $('liveUnreadStatus').textContent=available?'Сохранено · '+(state.live_unread?'включено':'выключено')+
+  (permitted('collection')?'':' · Изменение доступно с правом на сбор'):''
+}
+function liveUnreadChanged(){
+ return !training&&permitted('collection')&&typeof state.live_unread==='boolean'&&$('liveUnread').checked!==state.live_unread
+}
+$('liveUnread').onchange=()=>{$('note').textContent='';updateCommit()}
 function updateCommit(){
- const dirty=selected.size!==committed.size||[...selected].some(i=>!committed.has(i)||training&&dayFor(i)!==savedDay(i))
+ const dirty=liveUnreadChanged()||selected.size!==committed.size||[...selected].some(i=>!committed.has(i)||training&&dayFor(i)!==savedDay(i))
  const added=[...selected].filter(i=>!committed.has(i)).length
  const invalid=training?[...selected].some(i=>!dayFor(i)||dayFor(i)<"2013-01-01"||dayFor(i)>state.today)
   :added>0&&$('sourceStart').value==='date'&&!$('sourceDay').validity.valid
  $('selectedCount').textContent='Выбрано каналов · '+selected.size
- $('msg').textContent=invalid?'Проверьте даты выбранных каналов':dirty?(selected.size?'Есть несохранённые изменения':(training?'Сохранение очистит выбор для обучения':'Сохранение остановит сбор со всех внешних каналов')):'Изменений нет'
+ $('msg').textContent=invalid?'Проверьте даты выбранных каналов':dirty?(selected.size||!committed.size?'Есть несохранённые изменения':(training?'Сохранение очистит выбор для обучения':'Сохранение остановит сбор со всех внешних каналов')):'Изменений нет'
  $('undo').disabled=!dirty
  const addOnly=!training&&permitted('basic')&&state.collection_paused&&
   $('sourceStart').value!=='unread'&&[...committed].every(i=>selected.has(i))
@@ -181,7 +193,15 @@ $('folders').onclick=e=>{let b=e.target.closest('button');if(b){pickFolder(+b.da
 $('folders').onchange=e=>{let t=e.target;members(+t.dataset.check).forEach(i=>t.checked?selected.add(i):selected.delete(i));$('note').textContent='';showSources()}
 $('catalog').onclick=e=>{let b=e.target.closest('button');if(!b)return;if(b.id==='allSources'){pickFolder(0);$('query').focus();return}let i=+b.dataset.peer;selected.has(i)?selected.delete(i):selected.add(i);$('note').textContent='';showSources(i)}
 
-$('undo').onclick=()=>{if(!training){$('sourceStart').value=permitted('collection')?'unread':'connected';$('sourceDay').value=state.today;sourceHint()}days.clear();$('since').value=state.default_day||state.today;selected=new Set(committed);pickFolder(0);$('query').focus()}
+$('undo').onclick=()=>{
+ if(!training){
+  $('sourceStart').value=permitted('collection')?'unread':'connected'
+  $('sourceDay').value=state.today
+  sourceHint()
+  resetLiveUnread()
+ }
+ days.clear();$('since').value=state.default_day||state.today;selected=new Set(committed);pickFolder(0);$('query').focus()
+}
 action('apply',async()=>{
  let next=new Set(selected)
  if((training&&committed.size||[...committed].some(i=>!next.has(i)))&&!confirm('Сохранить изменения? Выдача остановится, прогнозы будут пересчитаны, ожидающие предложения будут отозваны.'))return
@@ -189,12 +209,14 @@ action('apply',async()=>{
  if(training)payload.dates=Object.fromEntries([...next].map(i=>[catalog[i][3],dayFor(i)]))
  else{
   payload.start=$('sourceStart').value
-  if(payload.start==='date')payload.day=$('sourceDay').value
+  if(payload.start==='date'&&$('sourceDay').validity.valid)payload.day=$('sourceDay').value
+  if(liveUnreadChanged())payload.live_unread=$('liveUnread').checked
  }
  $('sources').inert=true
  try{
   await request(training?'training':'sources',payload)
-  await load('Список сохранён');$('note').textContent='Список сохранён';showSources()
+  const message='live_unread' in payload?'Настройки сбора сохранены':'Список сохранён'
+  await load(message);$('note').textContent=message;showSources()
  }finally{$('sources').inert=false}
 })
 let inSources=false,catalogSync=null
@@ -207,6 +229,7 @@ function initSources(){
  $('trainingTab').setAttribute('aria-pressed',training)
  $('pickTitle').textContent=training?'Каналы для обучения':'Каналы Telegram'
  $('startTools').hidden=training
+ resetLiveUnread()
  $('sourceStart').value=permitted('collection')?'unread':'connected'
  $('sourceDay').max=$('sourceDay').value=state.today
  if(training)$('pickInfo').textContent='История начинается в 00:00 по Москве, включая выбранный день. Дату можно изменить под карточкой канала. Если канал есть в «Новых постах», история заканчивается перед началом внешнего сбора.'

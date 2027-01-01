@@ -539,7 +539,24 @@ class Reader:
             s.get("mode", "closed"),
             s.get("round", 1),
             s.flow.limits["round_posts"],
+            s.get("live_unread", False),
         )
+
+    async def unread_boundary(self, source, last):
+        """Read the current dialog immediately before committing a whole post."""
+        request = functions.messages.GetPeerDialogsRequest([int(source)])
+        async with asyncio.timeout(15):
+            response = await self.client(request)
+        for dialog in getattr(response, "dialogs", None) or ():
+            if not getattr(dialog, "peer", None) or str(utils.get_peer_id(dialog.peer)) != source:
+                continue
+            count = getattr(dialog, "unread_count", None)
+            top = getattr(dialog, "top_message", None)
+            after = getattr(dialog, "read_inbox_max_id", None) if count else top
+            if (type(count) is int and count >= 0 and type(top) is int and top >= last
+                    and type(after) is int and 0 <= after <= top):
+                return after
+        raise FetchError("Нет подтверждённой границы непрочитанных")
 
     async def collect(self, source, history):
         """Consume a single source without multiplexing, including training history."""
@@ -556,6 +573,9 @@ class Reader:
         """Keep one Telegram page in memory, yielding only after a usable post."""
         s = self.s
         inbox = source == s.inbox_source
+        live = not history and not inbox and s.get("live_unread", False)
+        if live and cycle is None:
+            cycle = self._collection_key()
         if inbox and (history or s.flow.mode not in ("inventory", "running")):
             return
         if source not in self.allowed or source == str(self.cfg.get("review")):
@@ -581,6 +601,7 @@ class Reader:
             if version is None or source == str(self.cfg.get("target")):
                 return
         active = False
+        read_through = 0
         while True:
             if self.flood_delay():
                 return
@@ -616,6 +637,15 @@ class Reader:
                 if history and s.get("training", {}).get(source) != version:
                     return
                 part = list(group)
+                if live and (cycle != self._collection_key() or self.flood_delay()
+                             or s.get("sources", {}).get(source) != version):
+                    return
+                if live and part[0].id <= (s.get(cursor_key) or 0):
+                    # A stale page cannot replay a post or rewind the saved position.
+                    if part[-1].id > s.get(cursor_key):
+                        with s.db:
+                            s.put(cursor_key, part[-1].id)
+                    continue
                 if history and part[0].date.timestamp() > end:
                     s.complete_history(source, version)
                     return
@@ -630,12 +660,34 @@ class Reader:
                     part[0].date.timestamp() >= since
                     and (not history or part[-1].date.timestamp() <= end)
                     and not any(getattr(m, "noforwards", False) for m in part)
+                    and (not live or part[0].id > read_through)
                 ):
-                    try:
-                        accepted = await self.ingest(source, part, history, version)
-                    except MediaSkipped as exc:
-                        with s.db:
-                            s.event(f"{source}:{part[0].id}", "skip", str(exc))
+                    if live and part[0] is batch[0] and part[0].grouped_id:
+                        # The saved cursor may fall inside an album with nonconsecutive IDs.
+                        previous = await self.client.get_messages(
+                            int(source), limit=1, max_id=part[0].id, reverse=False
+                        )
+                        if (self.flood_delay() or cycle != self._collection_key()
+                                or s.get("sources", {}).get(source) != version
+                                or part[0].id <= (s.get(cursor_key) or 0)):
+                            return
+                        if previous and not previous[0]:
+                            raise FetchError("Нет предыдущего сообщения для проверки альбома")
+                        if previous and previous[0].grouped_id == part[0].grouped_id:
+                            read_through = part[-1].id
+                    if live and part[0].id > read_through and any(kind(m) for m in part):
+                        read_through = await self.unread_boundary(source, part[-1].id)
+                        if (self.flood_delay() or cycle != self._collection_key()
+                                or s.get("sources", {}).get(source) != version
+                                or part[0].id <= (s.get(cursor_key) or 0)
+                                or source not in self.allowed or s.flow.round_room() == 0):
+                            return
+                    if not live or part[0].id > read_through:
+                        try:
+                            accepted = await self.ingest(source, part, history, version)
+                        except MediaSkipped as exc:
+                            with s.db:
+                                s.event(f"{source}:{part[0].id}", "skip", str(exc))
                 if not history and s.get("sources", {}).get(source) != version:
                     return
                 if history or not accepted:
@@ -672,7 +724,7 @@ class Reader:
                 return accepted
             except (FloodWaitError, UnauthorizedError, AuthKeyError):
                 raise
-            except (RPCError, ValueError, OSError) as exc:
+            except (RPCError, ValueError, OSError, TypeError) as exc:
                 issue = type(exc).__name__
         with self.s.db:
             self.s.put("issue:" + source, issue)
@@ -721,8 +773,11 @@ class Reader:
                 return
             await self._advance(source)
         versions = s.get("sources", {})
+        live = s.get("live_unread", False)
+        changed = live != getattr(self, "live_unread", False)
+        self.live_unread = live
         for key in list(self.source_polls):
-            if versions.get(key[0]) != key[1]:
+            if versions.get(key[0]) != key[1] or (changed and key[0] != s.inbox_source):
                 del self.source_polls[key]
         if not versions or s.flow.mode not in ("inventory", "running"):
             return

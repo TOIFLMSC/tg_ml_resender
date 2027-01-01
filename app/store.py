@@ -283,7 +283,8 @@ class Store:
             .get("since", self.get("sources", {}).get(source))
         )
 
-    def sources(self, ids, expected, allowed, start="connected", day=None, borders=None):
+    def sources(self, ids, expected, allowed, start="connected", day=None, borders=None,
+                *, live_unread=None):
         if not isinstance(ids, list) or not all(isinstance(i, str) and i in allowed for i in ids):
             raise Conflict("Источник недоступен")
         if expected != self.get("rev", 0):
@@ -295,7 +296,8 @@ class Store:
         if inbox in old and inbox not in ids:
             ids = [*ids, inbox]
         added = set(ids) - old.keys()
-        if not added and set(ids) == old.keys():
+        change_filter = live_unread is not None and live_unread != self.get("live_unread", False)
+        if set(ids) == old.keys() and not change_filter:
             return
         if start == "unread" and added and (not borders or set(borders) != added):
             raise Conflict("Не удалось определить границу непрочитанных постов")
@@ -326,7 +328,10 @@ class Store:
                 }
                 self.put("cursor:" + source, cursor)
             self.put("sources", new)
-            self.put("read_report", {})
+            if change_filter:
+                self.put("live_unread", live_unread)
+            if set(ids) != old.keys():
+                self.put("read_report", {})
             self.put("rev", expected + 1)
             for i in old.keys() - new.keys():
                 self.db.execute("UPDATE posts SET invalid=1 WHERE source=? AND history=0", (i,))

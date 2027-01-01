@@ -469,6 +469,7 @@ def make_app(root, cfg):
             "active_learning": db.get("active_learning", False),
             "catalog": catalog,
             "sources": list(sources),
+            "live_unread": db.get("live_unread", False),
             "source_starts": inbox_channel.visible(db, db.get("source_starts", {})),
             "training": list(db.get("training", {})),
             "training_rev": db.get("training_rev", 0),
@@ -568,14 +569,20 @@ def make_app(root, cfg):
                 data["ids"], data["rev"], allowed, data.get("dates"), cfg.get("history_since")
             )
         elif name == "sources":
-            allowed = {x["id"] for x in inbox_channel.catalog(db)["channels"]} - {
-                str(cfg.get(k)) for k in ["target", "review"]
-            }
+            excluded = {str(cfg.get(k)) for k in ("target", "review")}
+            allowed = {x["id"] for x in inbox_channel.catalog(db)["channels"]} - excluded
             start = data.get("start", "connected")
+            live_unread = data.get("live_unread", db.get("live_unread", False))
+            if type(live_unread) is not bool:
+                raise Conflict("Проверьте режим сбора непрочитанных")
             ids = data["ids"]
-            if not isinstance(ids, list) or not all(
-                isinstance(i, str) and i in allowed for i in ids
-            ):
+            if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+                raise Conflict("Источник недоступен")
+            # Changing only the filter must also work during a catalog refresh.
+            current = inbox_channel.visible(db, db.get("sources", {}))
+            if "live_unread" in data and set(ids) == current.keys():
+                allowed |= current.keys() - excluded
+            if not set(ids) <= allowed:
                 raise Conflict("Источник недоступен")
             if data["rev"] != db.get("rev", 0):
                 raise Conflict("Список изменился. Обновите страницу.")
@@ -591,7 +598,8 @@ def make_app(root, cfg):
                 if not connection.ready or connection.reader is not reader:
                     raise Conflict("Сессия изменилась. Повторите сохранение.")
                 allowed &= {x["id"] for x in db.get("catalog", {}).get("channels", [])}
-            db.sources(ids, data["rev"], allowed, start, data.get("day"), borders)
+            db.sources(ids, data["rev"], allowed, start, data.get("day"), borders,
+                       live_unread=live_unread)
         elif name == "refresh":
             if connection.connected:
                 connection.reader.request_catalog()
@@ -981,7 +989,8 @@ def make_app(root, cfg):
                     if (not isinstance(data["ids"], list)
                             or not all(isinstance(i, str) for i in data["ids"])):
                         raise ValueError()
-                    if (db.flow.mode != "paused" or data["start"] not in ("connected", "date")
+                    if ("live_unread" in data or db.flow.mode != "paused"
+                            or data["start"] not in ("connected", "date")
                             or not set(inbox_channel.visible(db, db.get("sources", {}))) <= set(data["ids"])):
                         raise web.HTTPForbidden()
                 if name == "settings" and (type(data["footer_only"]) is not bool or
@@ -1002,7 +1011,10 @@ def make_app(root, cfg):
 
             controls[name] = invoke
 
-        allow("sources", "collection", ({"ids", "rev", "start"}, {"ids", "rev", "start", "day"}))
+        allow("sources", "collection", tuple(
+            {"ids", "rev", "start"} | extra
+            for extra in (set(), {"day"}, {"live_unread"}, {"day", "live_unread"})
+        ))
         allow("training", "collection", ({"ids", "rev", "dates"},))
         allow("refresh", "telegram", (set(),))
         allow("telegram", "telegram", ({"op", "attempt"}, {"op", "attempt", "password"}))
