@@ -527,6 +527,12 @@ def cancel(s, oid, control=None):
         (int(time.time()), oid, control, control),
     )
     if not changed.rowcount:
+        if s.db.execute(
+            """SELECT 1 FROM offers WHERE id=? AND state='approved'
+               AND (? IS NULL OR control=?) AND json_type(payload,'$.queue_edit') IS NOT NULL""",
+            (oid, control, control),
+        ).fetchone():
+            raise Conflict("Сначала сохраните или отмените изменения в карточке Resend.")
         raise Conflict("Отмена недоступна. Обновите очередь.")
 
 
@@ -586,7 +592,7 @@ def queue_cards(s, oid=None):
         album = (len(payload["scope"]) if payload.get("scope") else total) > 1
         cards[key] = {
             "control": control,
-            "editable": True,
+            "editable": "reserved" not in payload,
             "rev": payload.get("edit_rev", 0),
             "editing": "queue_edit" in payload,
             "album": album,

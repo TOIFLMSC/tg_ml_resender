@@ -39,7 +39,7 @@ def selection_rows(oid, post, draft, rev, prefix=""):
     cols = columns(len(items))
     rows = [buttons[i : i + cols] for i in range(0, len(items), cols)]
     origin = items[0].get("origin")
-    if not prefix and origin and post["source"].startswith("-100") and post["source"][4:].isdigit():
+    if origin and post["source"].startswith("-100") and post["source"][4:].isdigit():
         url = f"https://t.me/c/{post['source'][4:]}/{origin[0]}"
         rows.append([InlineKeyboardButton(text="Открыть исходный альбом", url=url)])
     return rows

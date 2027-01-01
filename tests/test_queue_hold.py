@@ -75,8 +75,10 @@ def test_hold_wins_if_claim_uses_an_outdated_plan(tmp_path, monkeypatch):
     hold(s, first)
     monkeypatch.setattr(publishing, "due", lambda *_: {first: 0})
     assert s.claim() is None
-    with pytest.raises(Conflict), s.db:
+    with pytest.raises(Conflict, match="Resend"), s.db:
         publishing.cancel(s, first, 11)
+    with pytest.raises(Conflict, match="Resend"), s.db:
+        publishing.cancel(s, first)
 
 
 def test_palette_change_invalidates_draft_and_preserves_original(tmp_path, monkeypatch):
@@ -118,3 +120,43 @@ def test_save_checks_exact_history_even_without_photo_index(tmp_path, monkeypatc
     with pytest.raises(Conflict, match="повтор"):
         queue_edit.apply(s, first, 11, "qsave", "1")
     assert publishing.queue_cards(s)[first]["editing"]
+
+
+async def test_scheduled_delivery_consumes_only_saved_edit_once(tmp_path, monkeypatch):
+    from app import reactions
+
+    from .test_card_actions import prepared
+    from .test_composition import press
+
+    pub, q, oid = await prepared(tmp_path)
+    s = pub.s
+    with s.db:
+        publishing.schedule(s, dict(publishing.config(s), reactions=True))
+    for action in (
+        "openrx",
+        reactions.token("❤") + "+",
+        "queueyes",
+        "qedit",
+        "qpick1",
+        "qopenrx",
+        "qclear",
+        "q" + reactions.token("🔥") + "+",
+        "qsave",
+    ):
+        pub.pace.at -= 5
+        await press(pub, q, action)
+    slot = publishing.due(s)[oid]
+    monkeypatch.setattr(publishing.time, "time", lambda: slot)
+    pub.bot.send_media_group.reset_mock()
+    pub.bot.send_media_group.return_value = pub.bot.send_media_group.return_value[:3]
+    pub.pace.at -= 5
+    row = s.claim()
+    assert row["state"] == "publishing" and row["id"] == oid
+    assert not s.claim()
+    await pub.send(row)
+    pub.bot.send_media_group.assert_awaited_once()
+    call = pub.bot.send_media_group.await_args
+    assert call.args[0] == pub.cfg["target"]
+    assert [i.media for i in call.kwargs["media"]] == ["1", "2", "3"]
+    assert s.get("react:" + oid)["icons"] == ["🔥"]
+    assert not s.claim()
