@@ -79,6 +79,25 @@ def test_replacement_and_class_balance():
     assert y[13, 0] == 1 and y[13, -1] == 1
 
 
+def test_three_reactions_share_one_companion_and_still_recommend_a_pair():
+    row = label(1, ["a", "b", "custom:1"], prediction=["a", "b"], predicted=True)
+    y, support = learning.targets([row], VOCAB)
+    assert y[0].tolist() == [1, 0, 0, 0, 0, 0.5, 0.5, 0, 0, 1]
+    assert support.tolist() == [1, 1, 1, 0]
+
+    head = learning.learn([(np.ones(1), row)], VOCAB, 0)
+    assert head["w"].shape == (1, 2 * len(VOCAB) + 2)
+    assert head["b"].tolist() == y[0].tolist()
+    compatibility = np.asarray(head["compatibility"])
+    # A manual decision weighs 1.5, split equally before row-wise shrinkage.
+    assert compatibility[0].tolist() == pytest.approx([0, 0.75 / 2.5, 0.75 / 2.5, 0])
+    assert compatibility[:, 0].tolist() == pytest.approx([0, 0.75 / 1.75, 0.75 / 1.75, 0])
+    assert compatibility[1, 2] == compatibility[2, 1] == 0
+    selected, top = learning.recommend(head, head["b"], VOCAB, 3)
+    assert selected == ["a", "b"]
+    assert top == ["a", "b", "custom:1"]
+
+
 def test_preference_changes_ranking_and_rejected_companion():
     rows = [label(i, ["a"]) for i in range(20)]
     rows += [label(i, ["b"], prediction=["a"], predicted=True) for i in range(20, 23)]
