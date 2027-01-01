@@ -105,7 +105,7 @@ def forecasts(store, pool, panel, items):
     }
 
 
-def deck(store, order, items, remaining):
+def deck(store, order, items, remaining, positions=None):
     """Keep issued cards immutable. Freeze the pool until a cohort can be drawn."""
     number = store.get("round", 1)
     key = f"active:{number}"
@@ -138,6 +138,12 @@ def deck(store, order, items, remaining):
     limit = max(size, min(200, size * 3))
     pool = [p for p in order if p not in chosen][:limit] if slots else []
     ready = forecasts(store, pool, panel, items)
+    if positions:
+        ready = {
+            post: ([album[i] for i in positions[post]],
+                   [[scores[i] for i in positions[post]] for scores in predictions])
+            for post, (album, predictions) in ready.items()
+        }
     now = int(time.time())
     deadline = saved.get("deadline", now + WAIT_SECONDS)
     if slots and ready and (len(ready) == len(pool) or now >= deadline):

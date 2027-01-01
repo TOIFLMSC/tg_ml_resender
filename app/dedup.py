@@ -1,4 +1,5 @@
-"""Direct, conservative photo matches. Never infer A=C solely through B."""
+"""Direct media matches. Never infer A=C solely through B."""
+import asyncio
 import json
 import time
 from io import BytesIO
@@ -41,6 +42,8 @@ def matches(left, right):
 
 class Index:
     def __init__(self, db):
+        from . import video_dedup
+
         self.db = db
         db.execute("""CREATE TABLE IF NOT EXISTS photo_index_v1(
             key TEXT PRIMARY KEY, aspect REAL, bits TEXT, detail BLOB)""")
@@ -50,6 +53,10 @@ class Index:
         self.links = {}
         for a, b in db.execute("SELECT a,b FROM photo_pairs_v1"):
             self.link(a, b)
+        self.video = video_dedup.Index(db, self.link)
+
+    def pairs(self):
+        return sorted((a, b) for a, others in self.links.items() for b in others if a < b)
 
     def link(self, a, b):
         self.links.setdefault(a, set()).add(b)
@@ -90,12 +97,92 @@ class Index:
         return [item for item in items if self.reserve(seen, item["key"])]
 
 
+async def index_media(s, key, kind, path):
+    from . import video_dedup
+
+    if kind == "photo":
+        index, decode = s.photos, describe
+    elif kind in ("video", "animation"):
+        index, decode = s.photos.video, video_dedup.describe
+    else:
+        return False
+    if key not in index.known:
+        if kind != "photo" and s.get("video_retry:" + key, 0) > time.time():
+            return None
+        try:
+            descriptor = await asyncio.to_thread(decode, path)
+        except OSError:
+            if kind == "photo":
+                raise
+            with s.db:
+                s.put("video_retry:" + key, int(time.time()) + 3600)
+            return None
+        if descriptor is not None:
+            index.add(key, descriptor)
+            if key in s.photos.links:
+                s.dedup_dirty = True
+        elif kind != "photo":
+            # Some files have no usable motion. Do not repeatedly fetch them.
+            with s.db:
+                s.put("video_exact:" + key, True)
+    return key in index.known
+
+
+def unindexed_clips(s):
+    """Prefer already issued albums, then history and the most recent candidates."""
+    todo = set()
+    for source, history, raw in s.db.execute("""
+        SELECT source,history,items FROM posts p WHERE invalid=0
+        AND (items LIKE '%"video"%' OR items LIKE '%"animation"%')
+        ORDER BY EXISTS(SELECT 1 FROM offers WHERE post=p.id) DESC,history DESC,stamp DESC
+    """):
+        for item in json.loads(raw):
+            key = item["key"]
+            if (item["kind"] in ("video", "animation") and key not in todo
+                    and key not in s.photos.video.known and not s.get("video_exact:" + key)
+                    and s.get("video_retry:" + key, 0) <= time.time()):
+                todo.add(key)
+                yield source, history, item
+
+
+def published(s):
+    from . import target_history
+
+    return target_history.keys(s)
+
+
+def review_used(s):
+    """Include previously assessed posts. A hidden item never becomes a new anchor."""
+    used = published(s)
+    used.update(row[0] for row in s.db.execute("""
+        SELECT json_extract(i.value,'$.key') FROM posts p,json_each(p.items) i
+        WHERE p.invalid=0 AND (p.history OR p.review IS NOT NULL
+            OR EXISTS(SELECT 1 FROM offers WHERE post=p.id))
+        AND NOT EXISTS(SELECT 1 FROM json_each(p.review,'$.hidden') h WHERE h.value=i.key)
+    """))
+    for key in list(used):
+        used.update(s.photos.links.get(key, ()))
+    return used
+
+
+def visible(s, items, used):
+    inside = set()
+    return [i for i, item in enumerate(items) if item["key"] not in used
+            and s.photos.reserve(inside, item["key"])]
+
+
+def card_revision(post, indices):
+    # Bind a partial card to its exact positions, even if a late match changes
+    # which of two equal-length subsets is visible. Full cards retain the old API.
+    n = len(post["items"])
+    if len(indices) == n:
+        return post["revision"]
+    return -((post["revision"] + 1) << n | sum(1 << i for i in indices))
+
+
 def conflicts(s, override=None):
     """Prioritize delivery receipts, then owner approvals, then existing cards."""
-    # A newly saved selection also needs an exact-key check without a photo index.
-    if not s.photos.links and override is None:
-        return {}
-    used = set()
+    used = published(s)
     for raw, in s.db.execute("SELECT items FROM posts WHERE history=1 AND invalid=0"):
         for item in json.loads(raw):
             used.add(item["key"])

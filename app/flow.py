@@ -6,7 +6,7 @@ import re
 import shutil
 import time
 
-from . import clips, parallel
+from . import clips, dedup, parallel
 from .store import Conflict, dump
 
 GB = 10**9
@@ -297,7 +297,15 @@ class Flow:
                 "video_room": limits["pc"] - clips.MAX_VIDEO,
             },
         )
-        excluded = set(self.s.get("duplicates", [])) if parallel.enabled(self.s) else set()
+        if parallel.enabled(self.s):
+            excluded = set(self.s.get("duplicates", []))
+        else:
+            used = dedup.review_used(self.s)
+            excluded = {
+                p for p, raw in self.db.execute(
+                    "SELECT id,items FROM posts WHERE invalid=0 AND history=0 AND review IS NULL"
+                ) if not dedup.visible(self.s, json.loads(raw), used)
+            }
         return (row[0] for row in pending if row[0] not in excluded)
 
     def batch(self):
@@ -370,6 +378,8 @@ class Flow:
             issue = "fetch:" + issue
         n = r["tries"] + 1
         stage = "failed" if n >= self.limits["attempts"] else "retry"
+        if stage == "failed":
+            self.s.dedup_dirty = True
         release = []
         with self.db:
             self.db.execute(

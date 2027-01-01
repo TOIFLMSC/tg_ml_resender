@@ -13,6 +13,7 @@ from pathlib import Path
 from aiohttp import web
 
 from . import (
+    dedup,
     inbox_channel,
     palette,
     parallel,
@@ -21,11 +22,12 @@ from . import (
     selection,
     selection_modes,
     selection_quality,
+    target_history,
 )
 from .clips import Playback
 from .connection import TelegramConnection
 from .store import MOSCOW, Conflict, Store
-from .telegram import Publisher
+from .telegram import Publisher, backfill_clips
 
 STATIC = Path(__file__).with_name("web")
 VERSION = re.compile(r"[a-zA-Z0-9._-]{1,85}")
@@ -84,6 +86,9 @@ def make_app(root, cfg):
     playback = Playback(db.flow)
     with sql:
         db.finish_round()  # A previous release may have stopped at the limit.
+        # The last target-history commit may have preceded a restart. Rebuild
+        # the saved deck before the first owner request, even without a bot.
+        parallel.refresh(db)
     if not cfg.get("collection_allowed", cfg.get("processing_enabled")):
         db.flow.control("paused", {})
     connection = TelegramConnection(db, cfg)
@@ -200,14 +205,15 @@ def make_app(root, cfg):
 
     def candidates():
         auto = db.get("mode") == "auto"
+        used = dedup.review_used(db)
         for row in sql.execute(
-            """SELECT id,source FROM posts WHERE history=0 AND invalid=0 AND review IS NULL
+            """SELECT id,source,items FROM posts WHERE history=0 AND invalid=0 AND review IS NULL
             AND NOT EXISTS(SELECT 1 FROM offers WHERE post=posts.id)
             ORDER BY source<=?,source,stamp,rowid""",
             (db.get("last_reviewed_source", ""),),
         ):
-            if not auto or db.get("audit:" + row[0]):
-                yield row
+            if (not auto or db.get("audit:" + row[0])) and dedup.visible(db, json.loads(row[2]), used):
+                yield row[0], row[1]
 
     def ready_deck(limit):
         if parallel.enabled(db):
@@ -238,11 +244,12 @@ def make_app(root, cfg):
                 "SELECT review FROM posts WHERE round=? AND review IS NOT NULL AND invalid=0",
                 (number - 1,),
             ):
-                votes = json.loads(row[0])["votes"]
+                decision = json.loads(row[0])
+                votes = decision["votes"]
                 previous["posts"] += 1
                 previous["yes"] += votes.count(1)
                 previous["no"] += votes.count(-1)
-                previous["skip"] += votes.count(0)
+                previous["skip"] += votes.count(0) - len(decision.get("hidden", ()))
         return previous
 
     def expected_labels():
@@ -336,6 +343,10 @@ def make_app(root, cfg):
         }
 
     def round_state():
+        if getattr(db, "dedup_dirty", False):
+            with sql:
+                parallel.refresh(db)
+            db.dedup_dirty = False
         if parallel.active(db):
             pool = db.get(f"active_pool:{db.get('round', 1)}", {})
             if pool.get("ready") and time.time() >= pool["deadline"]:
@@ -346,16 +357,23 @@ def make_app(root, cfg):
         round_limit = selection_modes.round_limit(db)
         cards = []
         if panel or db.get("mode") == "auto" or not cfg.get("collection_allowed", cfg.get("processing_enabled")):
+            used = dedup.review_used(db)
             for post in ready_deck(min(17, round_limit - reviewed)):
                 p = db.post(post)
+                indices = dedup.visible(db, p["items"], used)
+                if not indices:
+                    continue
+                for i in indices:
+                    db.photos.reserve(used, p["items"][i]["key"])
                 pred = sql.execute(
                     "SELECT series FROM predictions WHERE post=? ORDER BY version=? DESC LIMIT 1",
                     (p["id"], db.get("model")),
                 ).fetchone()
+                groups = json.loads(pred[0]) if pred else ["?"] * len(p["items"])
                 cards.append(
                     {
                         "id": p["id"],
-                        "revision": p["revision"],
+                        "revision": dedup.card_revision(p, indices),
                         "items": [
                             {k: it[k] for k in ("key", "kind", "pos", "mime") if k in it}
                             | (
@@ -363,11 +381,9 @@ def make_app(root, cfg):
                                 if it["kind"] == "video" and it.get("transfer")
                                 else {}
                             )
-                            for it in p["items"]
+                            for it in (p["items"][i] for i in indices)
                         ],
-                        "groups": ["-"]
-                        if len(p["items"]) == 1
-                        else (json.loads(pred[0]) if pred else ["?"] * len(p["items"])),
+                        "groups": ["-"] if len(indices) == 1 else [groups[i] for i in indices],
                     }
                 )
         current = cards[0] if cards else None
@@ -395,19 +411,13 @@ def make_app(root, cfg):
         if data["round"] != db.get("round", 1):
             raise Conflict("Раунд закрыт")
         concurrent = parallel.enabled(db)
+        with sql:
+            parallel.refresh(db)
+        post = db.post(data["id"])
+        indices = dedup.visible(db, post["items"], dedup.review_used(db))
+        if not indices or data["revision"] != dedup.card_revision(post, indices):
+            raise Conflict("Состав изменился или найден повтор, включая Inbox. Обновите сверку.")
         if concurrent:
-            # The collector can finish an Inbox copy between rendering the card
-            # and this vote. A duplicate can no longer get a blind forecast.
-            if db.inbox_source and sql.execute(
-                """SELECT 1 FROM posts p, json_each(p.items) i WHERE p.source=?
-                   AND p.invalid=0 AND json_extract(p.review,'$.inbox')=1
-                   AND json_extract(i.value,'$.key') IN (
-                      SELECT json_extract(j.value,'$.key') FROM posts q,json_each(q.items) j
-                      WHERE q.id=?) LIMIT 1""", (db.inbox_source, data["id"])
-            ).fetchone():
-                with sql:
-                    parallel.refresh(db)
-                raise Conflict("Этот пост уже добавлен через Inbox. Обновите сверку.")
             if not db.get("panel") or data["id"] not in db.get("lineup", []):
                 raise Conflict("Пост не входит в текущую сверку")
         elif (
@@ -417,8 +427,16 @@ def make_app(root, cfg):
             raise Conflict("Ожидаем прогнозы моделей")
         if db.get("mode") == "auto" and not db.get("audit:" + data["id"]):
             raise Conflict("Пост больше не участвует в сверке")
-        db.review(data["id"], data["revision"], data["votes"], data["groups"],
-                  pending=concurrent)
+        hidden = sorted(set(range(len(post["items"]))) - set(indices))
+        votes, groups = data["votes"], data["groups"]
+        if hidden:
+            if not all(isinstance(x, list) and len(x) == len(indices) for x in (votes, groups)):
+                raise Conflict("Проверьте все вложения")
+            votes, groups = votes.copy(), groups.copy()
+            for i in hidden:
+                votes.insert(i, 0)
+                groups.insert(i, "-")
+        db.review(data["id"], post["revision"], votes, groups, pending=concurrent, hidden=hidden)
         if concurrent:
             with sql:
                 parallel.refresh(db)
@@ -754,6 +772,12 @@ def make_app(root, cfg):
             and [trained[r] for r in recipes] == versions
         )
 
+    def worker_review(review):
+        # Legacy train_series ignores "?" only. Keep the archive grouping intact.
+        for i in review.get("hidden", ()):
+            review["groups"][i] = "?"
+        return review
+
     async def sync(req):
         data = await req.json()
         if not isinstance(data, dict):
@@ -768,6 +792,8 @@ def make_app(root, cfg):
         rated = []
         with sql:
             db.put("worker", int(time.time()))
+            if current and bool(db.get("masked_review")) != (data.get("masked_review") == 1):
+                db.put("masked_review", data.get("masked_review") == 1)
             if (current and data.get("parallel") == 1 and db.get("history_done")
                     and db.get("mode", "closed") != "auto" and not parallel.enabled(db)):
                 db.put("parallel", True)
@@ -809,11 +835,23 @@ def make_app(root, cfg):
                         ready = []
                 if ready and (not initial or first_panel_matches(ready)):
                     db.put("panel", ready)
+            masked = any(isinstance(p, dict) and "masked" in p for p in predictions)
+            if masked and current:
+                assigned = parallel.jobs(db) if parallel.enabled(db) else {}
+                masks = parallel.work_hidden(db, assigned)
             for pred in predictions if current else ():
                 if not isinstance(pred, dict) or not VERSION.fullmatch(pred["version"]):
                     raise ValueError()
+                if "masked" in pred:
+                    slots = pred["masked"]
+                    if (pred["version"] not in assigned.get(pred["post"], ())
+                            or not isinstance(slots, list) or not slots
+                            or any(type(i) is not int or i not in masks.get(pred["post"], ())
+                                   or pred["scores"][i] != 0 or pred["groups"][i] != "?"
+                                   for i in slots)):
+                        raise Conflict("Изменились скрытые позиции прогноза")
                 if db.record_prediction(
-                    pred["post"], pred["version"], pred["scores"], pred["groups"]
+                    pred["post"], pred["version"], pred["scores"], pred["groups"], pred.get("masked")
                 ):
                     decided[pred["post"]] = None
                 else:
@@ -853,6 +891,8 @@ def make_app(root, cfg):
         for post in posts:
             if (post.get("review") or {}).get("pending"):
                 post["review"] = None
+            elif post.get("review"):
+                worker_review(post["review"])
         events = [
             dict(x)
             for x in sql.execute(
@@ -860,12 +900,18 @@ def make_app(root, cfg):
                 (int(data.get("event", 0)),),
             )
         ]
+        for event in events:
+            if event["kind"] == "review" and '"hidden"' in event["data"]:
+                event["data"] = json.dumps(worker_review(json.loads(event["data"])))
+        work = parallel.jobs(db) if parallel.enabled(db) else None
         return web.json_response(
             {
                 "posts": posts,
                 "events": events,
+                "visual_pairs": db.photos.pairs(),
                 "rated": rated,
-                "work": parallel.jobs(db) if parallel.enabled(db) else None,
+                "work": work,
+                "work_hidden": parallel.work_hidden(db, work),
                 "round": db.get("round", 1),
                 "model": db.get("model"),
                 "epoch": db.get("epoch", 0),
@@ -887,6 +933,9 @@ def make_app(root, cfg):
         tasks = []
         connection.restore()
         tasks.append(asyncio.create_task(reactions.run(db,connection,cfg)))
+        if cfg.get("processing_enabled"):
+            tasks.append(asyncio.create_task(target_history.run(db, connection, cfg)))
+            tasks.append(asyncio.create_task(backfill_clips(db, connection)))
         if cfg.get("delivery_enabled"):
             tasks.append(asyncio.create_task(palette.run(db,connection,cfg)))
             tasks.append(asyncio.create_task(Publisher(db, cfg, reader=connection).run()))

@@ -38,10 +38,15 @@ def _reviews(s):
     ):
         if number in dependent:
             continue
-        votes = json.loads(review)["votes"]
+        decision = json.loads(review)
+        votes = decision["votes"]
         items = json.loads(raw)
         if not any(votes) or len(votes) != len(items):
             continue
+        size = len(items)
+        indices = [i for i in range(size) if i not in decision.get("hidden", ())]
+        items = [items[i] for i in indices]
+        votes = [votes[i] for i in indices]
         # An excluded, partly overlapping album must not consume unseen media.
         if any(item["key"] in seen for item in items):
             continue
@@ -51,7 +56,7 @@ def _reviews(s):
         seen.update(keys)
         sources[source]["posts"] += 1
         sources[source]["useful"] += int(1 in votes)
-        rounds[number][post] = votes
+        rounds[number][post] = votes, indices, size
     return sources, rounds
 
 
@@ -93,7 +98,7 @@ def _controls(s, rounds, threshold):
     size = s.flow.limits["round_posts"]
     for number in sorted(rounds, reverse=True):
         reviewed = rounds[number]
-        if len(reviewed) != size or any(not all(votes) for votes in reviewed.values()):
+        if len(reviewed) != size or any(not all(votes) for votes, _, _ in reviewed.values()):
             continue
         panel = s.get(f"panel:{number}", [])
         if not panel or len({family(v) for v in panel}) != len(panel):
@@ -105,10 +110,11 @@ def _controls(s, rounds, threshold):
             AND m.version IN (SELECT value FROM json_each(?))""",
             (json.dumps(list(reviewed)), json.dumps(panel)),
         ):
-            votes = reviewed[post]
+            votes, indices, original_size = reviewed[post]
             scores = json.loads(raw)
-            if len(scores) != len(votes):
+            if len(scores) != original_size:
                 continue
+            scores = [scores[i] for i in indices]
             stats = by_version[version]
             stats["posts"] += 1
             stats["likes"] += votes.count(1)

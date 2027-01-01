@@ -57,9 +57,11 @@ class Replica:
         self.epoch = None
         self.rated = set()
         self.work = None
+        self.work_hidden = {}
         self.failed_history = set()
         self.model = None
         self.history_done = False
+        self.visual_pairs = ()
         self.db = sqlite3.connect(self.root / "worker.sqlite3")
         self.db.executescript("""
          CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value INTEGER);
@@ -108,6 +110,7 @@ class Replica:
                 "predictions": predictions,
                 "ready": ready,
                 "parallel": 1,
+                "masked_review": 1,
                 "supports": self.supported(ready or getattr(self, "panel", [])),
                 "pinned": ready or getattr(self, "panel", []),
                 "epoch": self.epoch,
@@ -116,6 +119,10 @@ class Replica:
         ) as r:
             res = json.load(r)
         epoch = res.get("epoch", 0)
+        # Each sync supplies the full set, independently of post/event cursors.
+        visual_pairs = sorted({
+            tuple(sorted((a, b))) for a, b in res.get("visual_pairs", ()) if a != b
+        })
         stale = bool(predictions or ready) and (epoch != self.epoch or res["round"] != self.round)
         with d:
             last = d.execute("SELECT value FROM meta WHERE key='epoch'").fetchone()
@@ -160,11 +167,16 @@ class Replica:
         self.rated.update(e["post"] for e in res["events"] if e["kind"] in ("review", "telegram"))
         self.panel = res.get("panel", [])
         self.work = res.get("work")
+        self.work_hidden = {
+            post: indices for post, indices in res.get("work_hidden", {}).items()
+            if self.work and post in self.work
+        }
         self.failed_history = set(res.get("failed_history", []))
         self.round = res["round"]
         self.model = res.get("model")
         self.history_done = res.get("history_settled", res.get("history_done", False))
         self.epoch = epoch
+        self.visual_pairs = visual_pairs
         if stale:
             raise Conflict("Dataset changed")
         self.evaluation = res.get("evaluation")
@@ -372,16 +384,52 @@ def partition(vectors, t):
     return out
 
 
-def train_series(posts, features):
+def representatives(keys, visual_pairs):
+    """Greedy direct matches in priority order. A skipped key never blocks a neighbour."""
+    links = {}
+    for a, b in visual_pairs:
+        links.setdefault(a, []).append(b)
+        links.setdefault(b, []).append(a)
+    result = {}
+    for key in keys:
+        if key in result:
+            continue
+        result[key] = key
+        for other in links.get(key, ()):
+            result.setdefault(other, key)
+    return result
+
+
+def reviewed_groups(post):
+    review = post.get("review") or {}
+    hidden = set(review.get("hidden", ()))
+    return [
+        (item["key"], group)
+        for i, (item, group) in enumerate(zip(post["items"], review.get("groups", ())))
+        if i not in hidden and group != "?"
+    ]
+
+
+def train_series(posts, features, visual_pairs=()):
     pos = []
     neg = []
-    for p in posts:
-        labels = (p.get("review") or {}).get("groups", [])
-        for i, g in enumerate(labels):
-            for j, h in enumerate(labels[:i]):
-                if "?" in (g, h):
-                    continue
-                a, b = [features[p["items"][k]["key"]] for k in [i, j]]
+    seen = set()
+    albums = [reviewed_groups(p) for p in posts]
+    sources = {}
+    if visual_pairs:
+        keys = (key for album in albums for key, _ in album)
+        sources = representatives(keys, visual_pairs)
+    for album in albums:
+        for i, (key, g) in enumerate(album):
+            for other, h in album[:i]:
+                left, right = key, other
+                if sources:
+                    left, right = sources[key], sources[other]
+                    pair = frozenset((left, right))
+                    if left == right or pair in seen:
+                        continue
+                    seen.add(pair)
+                a, b = features[left], features[right]
                 (pos if g == h and g != "-" else neg).append(float(a @ b))
     if not pos or not neg:
         return 0.82
@@ -391,13 +439,15 @@ def train_series(posts, features):
     )
 
 
-def samples(posts, features, kind, *, pairs=None):
+def samples(posts, features, kind, *, pairs=None, visual_pairs=()):
     import numpy as np
 
     x = []
     y = []
     w = []
-    used = set()
+    rows = {}
+    albums = []
+    linked = {key for pair in visual_pairs for key in pair}
     # A confirmed edit overrides weaker labels for the same media, even on a prior post.
     edits = {
         key: (p["id"], vote)
@@ -409,38 +459,87 @@ def samples(posts, features, kind, *, pairs=None):
         review = p.get("review") or {}
         votes = review.get("votes", [])
         groups = review.get("groups", [])
-        series = {}
+        hidden = set(review.get("hidden", ()))
+        series = []
         tg = p.get("telegram", {})
         for i, item in enumerate(p["items"]):
             if ("photo" if item["kind"] == "photo" else "video") != kind:
                 continue
             key = item["key"]
-            label = 1 if p["history"] else votes[i] if votes else 0
+            label = 1 if p["history"] else votes[i] if votes and i not in hidden else 0
+            priority = 0 if p["history"] else 2
             weight = (1.15 if newest - p["stamp"] < 30 * 86400 else 1) / len(p["items"])
             if key in edits:
                 source, label = edits[key]
                 if p["id"] != source:
                     continue
+                priority = 4
             elif key in tg.get("keys", []) and (len(tg["keys"]) == 1 or not label):
                 label = tg["vote"]
                 weight /= len(tg["keys"])
-            if not label or key in used:
+                priority = 3 if len(tg["keys"]) == 1 else 1
+            if not label or key not in features:
                 continue
-            used.add(key)
-            x.append(features[key])
-            y.append(int(label > 0))
-            w.append(weight)
-            if (pairs is not None and kind == "photo" and not p["history"]
+            target = int(label > 0)
+            if key in rows and (key not in linked or priority <= rows[key][0]):
+                continue
+            rows[key] = (priority, target, weight)
+            if (pairs is not None and kind == "photo" and not p["history"] and i not in hidden
                     and not review.get("pending") and votes and votes[i] in (-1, 1)
                     and i < len(groups) and groups[i] in "ABCDEFGHIJ" and len(groups[i]) == 1):
-                series.setdefault(groups[i], ([], []))[y[-1]].append(len(y) - 1)
+                series.append((groups[i], key, target))
         if series:
-            comparisons = [(a, b) for negative, positive in series.values()
-                           for a in positive for b in negative]
-            # Album length and the number of split series must not multiply its weight.
-            for a, b in comparisons:
-                pairs.append((a, b, min(w[a], w[b]) / len(comparisons)))
+            albums.append(series)
+    ordered = sorted(rows, key=lambda key: -rows[key][0]) if visual_pairs else rows
+    sources = representatives(ordered, visual_pairs)
+    indices = {}
+    for key, (_, target, weight) in rows.items():
+        if sources[key] == key:
+            indices[key] = len(x)
+            x.append(features[key])
+            y.append(target)
+            w.append(weight)
+    seen = set()
+    for album in albums:
+        series = {}
+        for group, key, target in album:
+            index = indices[sources[key]]
+            if y[index] == target:
+                series.setdefault(group, ([], []))[target].append(index)
+        comparisons = []
+        for negative, positive in series.values():
+            for a in positive:
+                for b in negative:
+                    if (a, b) not in seen:
+                        seen.add((a, b))
+                        comparisons.append((a, b))
+        # Album length and the number of split series must not multiply its weight.
+        for a, b in comparisons:
+            pairs.append((a, b, min(w[a], w[b]) / len(comparisons)))
     return np.asarray(x), y, w
+
+
+def training_pairs(posts, visual_pairs):
+    """Ignore unseen candidates and members skipped by both classification and grouping."""
+    if not visual_pairs:
+        return []
+    labelled = set()
+    for post in posts:
+        items = post["items"]
+        review = post.get("review") or {}
+        telegram = post.get("telegram") or {}
+        if post["history"]:
+            labelled.update(i["key"] for i in items)
+        labelled.update(telegram.get("votes", {}))
+        labelled.update(telegram.get("keys", ()))
+        hidden = set(review.get("hidden", ()))
+        for i, vote in enumerate(review.get("votes", ())):
+            if vote and i not in hidden:
+                labelled.add(items[i]["key"])
+        grouped = reviewed_groups(post)
+        if len(grouped) > 1:
+            labelled.update(key for key, _ in grouped)
+    return [(a, b) for a, b in visual_pairs if a in labelled and b in labelled]
 
 
 def cycle(rep, gate, recipe, extract):
@@ -488,10 +587,21 @@ def cycle(rep, gate, recipe, extract):
             if it["kind"] != "photo" or not name.startswith(("motion", "audio"))
         )
 
-    posts = [p for p in posts if all(complete(i) for i in p["items"])]
+    # The live mask expires when the round closes. The recorded review then
+    # identifies the only positions that may lack features during training.
+    rankable = []
+    eligible = []
+    for post in posts:
+        hidden = set((post.get("review") or {}).get("hidden", ()))
+        if all(complete(item) for i, item in enumerate(post["items"]) if i not in hidden):
+            eligible.append(post)
+            rankable.append(post)
+        elif post["id"] in rep.work_hidden:
+            rankable.append(post)
+    posts = eligible
     if not posts:
         return
-    items = {i["key"]: i for p in posts for i in p["items"]}
+    items = {i["key"]: i for p in rankable for i in p["items"] if complete(i)}
     base = vec[recipe["encoders"][0]]
     features = {k: np.concatenate([d[k] for d in vec.values() if k in d]) for k in items}
     for k, v in features.items():
@@ -504,11 +614,27 @@ def cycle(rep, gate, recipe, extract):
     ]
     if not snapshot:
         return
+    visual_pairs = [
+        (a, b) for a, b in training_pairs(posts, rep.visual_pairs)
+        if a in features and b in features
+    ]
+    visual = hashlib.sha256(dump(visual_pairs).encode()).hexdigest() if visual_pairs else None
+    # An explicit Telegram vote can supersede a hidden review position.
+    # The event count stays fixed when its features finally arrive.
+    deferred = sorted({
+        key for _, _, _, tg in snapshot if tg
+        for key in tg.get("votes", tg.get("keys", ())) if key not in features
+    })
+    missing_votes = hashlib.sha256(dump(deferred).encode()).hexdigest() if deferred else None
     pairs = []
-    photo = samples(posts, features, "photo", pairs=pairs)
+    photo = samples(posts, features, "photo", pairs=pairs, visual_pairs=visual_pairs)
     # Preserve the old recipe byte for byte when there is no usable comparison.
     # The server still sees the original family, with a distinct snapshot hash.
     fit_recipe = {**recipe, "preference": PAIR_RECIPE} if pairs else recipe
+    if visual:
+        fit_recipe = {**fit_recipe, "visual": visual}
+    if missing_votes:
+        fit_recipe = {**fit_recipe, "missing_votes": missing_votes}
     version = (
         recipe["id"]
         + "-"
@@ -534,8 +660,10 @@ def cycle(rep, gate, recipe, extract):
         and rep.request == prev["request"]
         and db.execute(
             """SELECT 1 FROM runs WHERE version=? AND recipe=?
-               AND json_extract(weights,'$.preference') IS ?""",
-            (prev["version"], dump(recipe), PAIR_RECIPE if pairs else None),
+               AND json_extract(weights,'$.preference') IS ?
+               AND json_extract(weights,'$.visual') IS ?
+               AND json_extract(weights,'$.missing_votes') IS ?""",
+            (prev["version"], dump(recipe), PAIR_RECIPE if pairs else None, visual, missing_votes),
         ).fetchone()
     ):
         version = prev["version"]
@@ -544,18 +672,24 @@ def cycle(rep, gate, recipe, extract):
     record = db.execute("SELECT weights FROM runs WHERE version=?", (version,)).fetchone()
     if not record:
         with gate.job("series-fit", 1):
-            threshold = train_series(posts, base)
+            threshold = train_series(posts, base, visual_pairs)
         with gate.job("fit-" + device, 2) as check:
             heads = {}
             for j, k in enumerate(("photo", "video")):
                 check(j)
-                x, y, w = photo if k == "photo" else samples(posts, features, k)
+                x, y, w = photo if k == "photo" else samples(
+                    posts, features, k, visual_pairs=visual_pairs
+                )
                 if any(y):
                     if k == "photo" and pairs:
                         heads[k] = fit_head(x, y, w, device, check, pairs=pairs)
                     else:
                         heads[k] = fit_head(x, y, w, device, check)
         weights = {"heads": heads, "threshold": threshold}
+        if visual:
+            weights["visual"] = visual
+        if missing_votes:
+            weights["missing_votes"] = missing_votes
         if pairs:
             # Keep the original recipe lookup for workers that can score this
             # coefficient vector but do not know the additional training loss.
@@ -575,7 +709,7 @@ def cycle(rep, gate, recipe, extract):
             continue
         weights = json.loads(raw)
         pending = []
-        for p in posts:
+        for p in rankable:
             if p["history"] or p["id"] in rep.rated:
                 continue
             if rep.work is not None:
@@ -586,7 +720,9 @@ def cycle(rep, gate, recipe, extract):
             ).fetchone():
                 continue
             try:
-                prediction = rank_post(p, ver, weights, base, features, device, gate)
+                prediction = rank_assignment(
+                    p, ver, weights, base, features, device, gate, rep.work_hidden.get(p["id"])
+                )
             except Exception:
                 # Keep completed posts if the next ML Hub grant is deferred.
                 if pending:
@@ -605,6 +741,28 @@ def cycle(rep, gate, recipe, extract):
                 return
 
     return version
+
+
+def rank_assignment(p, ver, weights, base, features, device, gate, hidden):
+    """Only an assigned hidden slot may stand in for a missing head or vector."""
+    items = p["items"]
+    masked = [
+        i for i, item in enumerate(items)
+        if item["key"] not in features
+        or not weights["heads"].get("photo" if item["kind"] == "photo" else "video")
+    ]
+    if not masked:
+        return rank_post(p, ver, weights, base, features, device, gate)
+    if not hidden or not set(masked).issubset(hidden) or len(masked) == len(items):
+        return None
+    visible = [item for i, item in enumerate(items) if i not in masked]
+    prediction = rank_post({**p, "items": visible}, ver, weights, base, features, device, gate)
+    if prediction:
+        for index in masked:
+            prediction["scores"].insert(index, 0)
+            prediction["groups"].insert(index, "?")
+        prediction["masked"] = masked
+    return prediction
 
 
 def rank_post(p, ver, weights, base, features, device, gate):
@@ -742,7 +900,7 @@ def main():
                     delayed(exc)
                 except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
                     print("reaction",type(exc).__name__,flush=True)
-            round_id = (rep.round, rep.epoch)
+            round_id = (rep.round, rep.epoch, rep.visual_pairs)
             ready = []
             for recipe in cfg["recipes"]:
                 if rep.pipeline_mode != "running":
@@ -766,7 +924,7 @@ def main():
             if (
                 ready
                 and len(ready) == len(cfg["recipes"])
-                and round_id == (rep.round, rep.epoch)
+                and round_id == (rep.round, rep.epoch, rep.visual_pairs)
                 and not rep.panel
             ):
                 rep.sync(ready=ready)

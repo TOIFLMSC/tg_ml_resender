@@ -42,6 +42,7 @@ def closed_posts(store, number):
     """One row per reviewed post. Missing scores exclude a post from paired comparisons."""
     panel = set(store.get(f"panel:{number}", []))
     posts = {}
+    visible = {}
     for post, raw, review, version, scores in store.db.execute(
         """SELECT p.id,p.items,p.review,m.version,m.scores
         FROM posts p LEFT JOIN predictions m ON m.post=p.id AND m.blind=1
@@ -51,9 +52,13 @@ def closed_posts(store, number):
     ):
         if post not in posts:
             decision = json.loads(review)
-            posts[post] = (json.loads(raw), decision["votes"], {})
+            items = json.loads(raw)
+            visible[post] = [i for i in range(len(items)) if i not in decision.get("hidden", ())]
+            posts[post] = ([items[i] for i in visible[post]],
+                           [decision["votes"][i] for i in visible[post]], {})
         if version and version in panel:
-            posts[post][2][family(version)] = json.loads(scores)
+            values = json.loads(scores)
+            posts[post][2][family(version)] = [values[i] for i in visible[post]]
     return posts
 
 
