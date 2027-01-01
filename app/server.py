@@ -247,8 +247,10 @@ def make_app(root, cfg):
 
     def expected_labels():
         return sql.execute(
-            """SELECT (SELECT count(*) FROM posts WHERE invalid=0 AND history=0 AND source=?
-                       AND json_extract(review,'$.inbox')=1) + count(*)
+            """SELECT (SELECT count(*) FROM posts i WHERE i.invalid=0 AND i.history=0 AND i.source=?
+                       AND json_extract(i.review,'$.inbox')=1
+                       AND NOT EXISTS (SELECT 1 FROM parts t WHERE t.post=i.id
+                                       AND t.stage NOT IN ('extracted','completed'))) + count(*)
             FROM events e JOIN posts p ON p.id=e.post
             WHERE p.invalid=0 AND (e.kind='telegram' OR (e.kind='review' AND p.round<?))""",
             (db.get("inbox", {}).get("source"), db.get("round", 1)),
@@ -1039,7 +1041,7 @@ def make_app(root, cfg):
         async def panel_avatar(params):
             peer, photo = params["peer"], params["photo"]
             if not any(c["id"] == peer and str(c.get("photo")) == photo
-                       for c in db.get("catalog", {}).get("channels", [])):
+                       for c in inbox_channel.catalog(db)["channels"]):
                 raise web.HTTPNotFound()
             if not connection.ready:
                 raise web.HTTPNotFound()

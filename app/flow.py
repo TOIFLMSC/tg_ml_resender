@@ -370,11 +370,25 @@ class Flow:
             issue = "fetch:" + issue
         n = r["tries"] + 1
         stage = "failed" if n >= self.limits["attempts"] else "retry"
+        release = []
         with self.db:
             self.db.execute(
                 "UPDATE parts SET tries=?,stage=?,issue=?,at=?,retry=? WHERE id=?",
                 (n, stage, issue[:120], now(), now() + min(600, 10 * 2 ** min(n, 6)), r["id"]),
             )
+            if (stage == "failed" and r["source"] == self.s.inbox_source
+                    and not self.db.execute("SELECT 1 FROM posts WHERE id=?", (r["post"],)).fetchone()):
+                # A terminal fetch failure may leave earlier slots holding space forever.
+                # Retries download the whole album against fresh Telegram metadata.
+                release = self.db.execute(
+                    "SELECT key FROM parts WHERE post=? AND hold=1", (r["post"],)
+                ).fetchall()
+                self.db.execute(
+                    """UPDATE parts SET hold=0,key=NULL,stage='waiting'
+                    WHERE post=? AND hold=1 AND stage='downloaded'""", (r["post"],)
+                )
+        for row in release:
+            self.drop(row[0])
 
     def downloaded(self, r, key):
         with self.db:
@@ -402,7 +416,7 @@ class Flow:
             rows = [r for r in rows if r["stage"] != "oversize"]
         if not rows or not self.current(rows[0]) or any(not r["key"] for r in rows):
             return
-        if inbox and any(r["stage"] in ("failed", "oversize", "retired") for r in rows):
+        if inbox and any(r["stage"] != "downloaded" or not r["hold"] for r in rows):
             return
         if self.db.execute("SELECT 1 FROM posts WHERE id=?", (post,)).fetchone():
             return

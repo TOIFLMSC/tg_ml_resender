@@ -120,3 +120,60 @@ async def test_token_required_and_no_creation_on_startup(tmp_path):
         assert r.status == 200 and not (await r.json())["linked"]
         r = await client.post("/api/inbox", json=CREATE, headers=owner)
         assert r.status == 409
+
+
+async def test_inbox_to_resend_to_saved_album_has_one_approval_and_all_likes(tmp_path):
+    from app import publishing, queue_edit, reactions
+    from app.album import keyboard, publication_buttons
+
+    from .test_flow import items
+
+    s, conn, source = setup(tmp_path)
+    await inbox.provision(s, conn, ENABLED, CREATE)
+    s.flow.control("running", {})
+    with s.db:
+        s.put("mode", "review")
+        s.put("reaction_icons", [{"id": "🔥"}])
+        s.put("reaction_cap", 1)
+        s.put("reaction_inventory", {"state": "done"})
+        s.put("reaction_history", [{"keys": ["prior"], "icons": ["🔥"]}])
+        publishing.schedule(s, dict(publishing.DEFAULT, scheduled=True, reactions=True))
+    album = items(3)
+    for item in album:
+        (s.media / item["key"]).write_bytes(b"ok")
+    s.add("manual", source, 1000, False, album, "Never include this text")
+    publishing.refill(s)
+    assert not s.claim()
+    work = reactions.exchange(s, {"protocol": 2})
+    (task,) = work["work"]
+    assert task["keys"] == [i["key"] for i in album]
+    reactions.exchange(
+        s,
+        {
+            "protocol": 2,
+            "save": True,
+            "stamp": work["stamp"],
+            "results": [{**task, "icons": ["🔥"], "top3": ["🔥"]}],
+        },
+    )
+    publishing.refill(s)
+    offer = s.claim()
+    assert offer["state"] == "sending" and offer["vote"] is None
+    assert s.post("manual")["caption"] == "" and not publishing.due(s)
+    oid = offer["id"]
+    with s.db:
+        s.db.execute("UPDATE offers SET state='pending',control=71 WHERE id=?", (oid,))
+    _, _, payload = s.pending_offer(oid, 71)
+    assert payload["choice"]["icons"] == ["🔥"] and payload["footer_only"]
+    mark = publication_buttons(keyboard(oid, True), oid, payload, ["🔥"], True)
+    assert any("Inbox" in b.text for row in mark.inline_keyboard for b in row)
+    s.compose(oid, 71, "yes", "0")
+    for n, action in enumerate(("qedit", "qpick1", "qsave")):
+        queue_edit.apply(s, oid, 71, action, str(n))
+    assert publishing.queue_cards(s)[oid]["selected"] == [2, 3]
+    assert s.post("manual")["review"]["votes"] == [1, 1, 1] and s.reviewed() == 0
+    assert not s.db.execute("SELECT 1 FROM events WHERE kind='telegram'").fetchone()
+    assert s.db.execute("SELECT count(*) FROM events WHERE kind='publication'").fetchone()[0] == 1
+    publishing.refill(s)
+    assert list(publishing.due(s)) == [oid]
+    assert s.db.execute("SELECT count(*) FROM offers").fetchone()[0] == 1

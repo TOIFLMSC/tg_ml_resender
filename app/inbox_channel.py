@@ -35,6 +35,13 @@ def status(s, connection):
         "title": TITLE,
         "linked": bool(source),
         "ready": ready,
+        "poll": getattr(connection.reader, "inbox_polled_at", None) if ready else None,
+        "issue": bool(source and s.get("issue:" + source)),
+        "collection": s.flow.mode,
+        "blocked_albums": s.db.execute(
+            """SELECT count(DISTINCT post) FROM parts WHERE source=?
+               AND stage IN ('oversize','failed')""", (source,)
+        ).fetchone()[0],
         "pending": bool(not source and s.get("inbox_creation")),
         "collected": s.db.execute(
             "SELECT count(*) FROM posts WHERE source=? AND invalid=0 AND history=0", (source,)

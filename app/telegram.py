@@ -302,6 +302,7 @@ class AccountMismatch(ValueError):
 class Reader:
     catalog_task = None
     inbox_task = None
+    inbox_polled_at = 0
     retrying = False
     poll_delays = (100, 200, 300, 600)
 
@@ -584,6 +585,8 @@ class Reader:
                 return
             if inbox and (s.flow.mode not in ("inventory", "running") or self.flood_delay()):
                 return
+            if inbox:
+                self.inbox_polled_at = int(time.time())
             if not batch:
                 if history:
                     s.complete_history(source, version)
@@ -685,6 +688,10 @@ class Reader:
                 except (UnauthorizedError, AuthKeyError):
                     self.ready = False
                     raise
+                except Exception as exc:  # noqa: BLE001 - isolate a single failed source
+                    logger.error("Telegram inbox poll error=%s", type(exc).__name__)
+                    with self.s.db:
+                        self.s.put("issue:" + self.s.inbox_source, type(exc).__name__)
             await asyncio.sleep(5)
 
     async def collect_sources(self):
@@ -1021,12 +1028,11 @@ class Reader:
 
     async def run(self):
         retry_delay = 10
-        self.inbox_task = asyncio.create_task(self.watch_inbox())
         try:
             while True:
                 stage = "connect"
                 try:
-                    if self.inbox_task.done():
+                    if self.inbox_task is not None and self.inbox_task.done():
                         self.inbox_task.result()
                     if delay := self.flood_delay():
                         await asyncio.sleep(delay)
@@ -1046,6 +1052,8 @@ class Reader:
                                 self.catalog_task = None
                     if not self.ready or self.flood_delay():
                         continue
+                    if self.inbox_task is None and self.s.inbox_source:
+                        self.inbox_task = asyncio.create_task(self.watch_inbox())
                     stage = "cleanup"
                     self.s.flow.clean()
                     if self.s.flow.mode in ("inventory", "running"):
@@ -1099,9 +1107,10 @@ class Reader:
                 await asyncio.sleep(10)
         finally:
             self.ready = False
-            self.inbox_task.cancel()
-            await asyncio.gather(self.inbox_task, return_exceptions=True)
-            self.inbox_task = None
+            if self.inbox_task is not None:
+                self.inbox_task.cancel()
+                await asyncio.gather(self.inbox_task, return_exceptions=True)
+                self.inbox_task = None
             await self.cancel_catalog()
             await self.client.disconnect()
 
