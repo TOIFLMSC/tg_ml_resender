@@ -16,6 +16,11 @@
  <label id="startDay" hidden>С <input type="date" id="sourceDay" min="2013-01-01" required aria-label="Начало сбора по Москве"></label>
 </div>
 <p class="intro" id="pickInfo"></p>
+<div id="liveUnreadSettings" hidden>
+ <label><input id="liveUnread" type="checkbox" aria-describedby="liveUnreadHint liveUnreadStatus"> Только непрочитанные на момент сбора</label>
+ <small id="liveUnreadStatus" role="status"></small>
+ <small id="liveUnreadHint">Для всех подключённых и будущих обычных каналов. Перед взятием поста сверяем границу прочтения в Telegram. Уже собранные посты и очередь сохраняются. Inbox и обучение на истории работают отдельно.</small>
+</div>
 <div id="dateTools" hidden><label for="since">Начало истории для новых каналов</label><input type="date" id="since" required min="2013-01-01"><button id="applyDay" class="plain">Применить к выбранным</button></div>
 <div class="row"><small id="reader"></small><button class="primary" id="connect" hidden>Войти по QR-коду</button><button class="plain" id="refresh">Обновить список</button></div><div id="folders" role="group" aria-label="Папки Telegram"></div>
 <div class="tools"><input type="search" placeholder="Название или @username" aria-label="Поиск каналов" autocomplete="off" id="query"><span class="dim" id="found" role="status"></span></div>

@@ -138,6 +138,28 @@ async function run() {
     await page.waitForTimeout(1100)
     await unlock()
     assert.equal(await page.locator('nav a').count(), 6)
+    // Basic access can add channels while paused, but cannot change the global policy.
+    await page.route('**/api/state', async route => {
+      const response = await route.fetch({url: 'http://127.0.0.1:' + port + '/api/state',
+        headers: {...await route.request().allHeaders(), host, 'x-forwarded-host': host,
+          'x-forwarded-proto': 'https', 'x-forwarded-for': '192.0.2.1'}})
+      const data = await response.json()
+      await route.fulfill({json: {...data, permissions: ['basic'], collection_paused: true,
+        live_unread: true, rev: 3, catalog: {folders: [], channels: [{id: '1', name: 'Образец', folders: []}]}}})
+    }, {times: 1})
+    await page.click('#reload')
+    await page.waitForSelector('#liveUnread:visible')
+    assert(await page.isChecked('#liveUnread'))
+    assert(await page.isDisabled('#liveUnread'))
+    await page.click('.tile')
+    await page.route('**/api/panel/sources', route => route.fulfill({status: 403}), {times: 1})
+    const added = page.waitForRequest('**/api/panel/sources')
+    await page.click('#apply')
+    assert.deepEqual((await added).postDataJSON(), {ids: ['1'], rev: 3, start: 'connected'})
+    await page.waitForSelector('#alert:visible')
+    await page.click('#undo')
+    await page.click('#reload')
+    await page.waitForSelector('#liveUnreadSettings', {state: 'hidden'})
     await page.click('nav a[href="#round"]')
     assert.deepEqual(await checkIcon(), beforeLogin)
     await page.waitForSelector('#grid:visible')

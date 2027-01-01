@@ -77,6 +77,40 @@ async def test_unread_snapshot_at_save(tmp_path, monkeypatch):
     rd.s.db.close()
 
 
+async def test_live_unread_switch_keeps_existing_subscriptions_and_progress(tmp_path):
+    s = Store(tmp_path)
+    ids = [f"-1008{i}" for i in range(1, 34)]
+    with s.db:
+        s.put("catalog", {"channels": [{"id": i} for i in ids], "folders": []})
+    s.sources(ids, 0, set(ids), "unread", borders=dict.fromkeys(ids, (11, 10)))
+    with s.db:
+        s.put("cursor:" + ids[0], 99)
+        s.put("source_reads", {ids[0]: {"upto": 91}})
+        s.put("inbox", {"source": "-10099"})
+        s.put("sources", {**s.get("sources"), "-10099": 101})
+    sources, starts = s.get("sources"), s.get("source_starts")
+    s.db.close()
+    request = {"ids": ids, "rev": 1, "start": "unread", "live_unread": True}
+    async with TestClient(TestServer(make_app(tmp_path, CFG)), headers=HEADERS) as c:
+        assert (await (await c.get("/api/state")).json())["live_unread"] is False
+        for bad in (1, "false", None, []):
+            r = await c.post("/api/sources", json={**request, "live_unread": bad})
+            assert r.status == 409
+        response = await c.post("/api/sources", json=request)
+        assert response.status == 200, await response.text()
+        assert (await c.post("/api/sources", json={**request, "live_unread": False})).status == 409
+        assert (await c.post("/api/sources", json={**request, "rev": 2})).status == 200
+        state = await (await c.get("/api/state")).json()
+        assert state["rev"] == 2 and state["live_unread"] is True
+        assert set(state["sources"]) == set(ids)
+    s = Store(tmp_path)
+    assert s.get("live_unread") is True
+    assert s.get("sources") == sources and s.get("source_starts") == starts
+    assert s.get("cursor:" + ids[0]) == 99 and s.get("cursor:" + ids[1]) == 11
+    assert s.get("source_reads")[ids[0]]["upto"] == 91
+    s.db.close()
+
+
 async def test_windows_and_round_budget(tmp_path):
     s = Store(tmp_path)
     rd = reader(s)
