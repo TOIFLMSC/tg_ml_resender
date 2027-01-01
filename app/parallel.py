@@ -132,12 +132,12 @@ def refresh(store):
             store.put(name, value)
 
 
-def invalidate_masks(store, post=None):
+def invalidate_masks(store):
     """A newly visible position needs a real score, not the old placeholder."""
     rows = store.db.execute("""
         SELECT m.post,m.version,m.slots,p.items FROM prediction_masks m JOIN posts p ON p.id=m.post
-        WHERE p.invalid=0 AND p.review IS NULL AND (? IS NULL OR p.id=?)
-    """, (post, post)).fetchall()
+        WHERE p.invalid=0 AND p.review IS NULL
+    """).fetchall()
     if not rows:
         return
     used = dedup.review_used(store)

@@ -235,6 +235,39 @@ def test_revealed_position_requests_real_forecast(tmp_path):
     assert s.ready("album")
 
 
+@pytest.mark.parametrize("before_start", [False, True])
+async def test_unavailable_newly_visible_member_cannot_seal_vote(tmp_path, before_start):
+    s = prepare(tmp_path)
+    a, b, _, c = items(4)
+    link(s, a, b)
+    link(s, a, c)
+    add(s, "album", a, b)
+    with s.db:
+        s.put("masked_review", True)
+        s.db.execute("INSERT INTO parts(post,slot,key,stage) VALUES('album',2,?,'failed')",
+                     (b["key"],))
+        parallel.refresh(s)
+        assert s.get("lineup") == ["album"]
+        assert s.record_prediction("album", "cpu", [.9, 0], ["-", "?"], [1])
+    revision = dedup.card_revision(s.post("album"), [1])
+    if before_start:
+        published(s, c)
+    s.db.close()
+    async with TestClient(TestServer(make_app(tmp_path, CFG))) as client:
+        state = await (await client.get("/api/state", headers=UI)).json()
+        if before_start:
+            assert not state["current"]
+        else:
+            assert state["current"]["items"][0]["key"] == a["key"]
+            writer = Store(tmp_path, [23, -1001, -1002])
+            published(writer, c)
+            writer.db.close()
+        vote = {"round": 1, "id": "album", "revision": revision, "votes": [1], "groups": ["-"]}
+        assert (await client.post("/api/review", headers=UI, json=vote)).status == 409
+        state = await (await client.get("/api/state", headers=UI)).json()
+        assert not state["reviewed"] and not state["current"]
+
+
 async def test_transient_video_failure_retries_after_restart(tmp_path, monkeypatch):
     from app import video_dedup
 

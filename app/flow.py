@@ -378,6 +378,8 @@ class Flow:
             issue = "fetch:" + issue
         n = r["tries"] + 1
         stage = "failed" if n >= self.limits["attempts"] else "retry"
+        if stage == "failed":
+            self.s.dedup_dirty = True
         release = []
         with self.db:
             self.db.execute(

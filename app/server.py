@@ -86,6 +86,9 @@ def make_app(root, cfg):
     playback = Playback(db.flow)
     with sql:
         db.finish_round()  # A previous release may have stopped at the limit.
+        # The last target-history commit may have preceded a restart. Rebuild
+        # the saved deck before the first owner request, even without a bot.
+        parallel.refresh(db)
     if not cfg.get("collection_allowed", cfg.get("processing_enabled")):
         db.flow.control("paused", {})
     connection = TelegramConnection(db, cfg)
@@ -409,12 +412,10 @@ def make_app(root, cfg):
             raise Conflict("Раунд закрыт")
         concurrent = parallel.enabled(db)
         with sql:
-            parallel.invalidate_masks(db, data["id"])
+            parallel.refresh(db)
         post = db.post(data["id"])
         indices = dedup.visible(db, post["items"], dedup.review_used(db))
         if not indices or data["revision"] != dedup.card_revision(post, indices):
-            with sql:
-                parallel.refresh(db)
             raise Conflict("Состав изменился или найден повтор, включая Inbox. Обновите сверку.")
         if concurrent:
             if not db.get("panel") or data["id"] not in db.get("lineup", []):
