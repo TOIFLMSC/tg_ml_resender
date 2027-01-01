@@ -396,6 +396,18 @@ def make_app(root, cfg):
             raise Conflict("Раунд закрыт")
         concurrent = parallel.enabled(db)
         if concurrent:
+            # The collector can finish an Inbox copy between rendering the card
+            # and this vote. A duplicate can no longer get a blind forecast.
+            if db.inbox_source and sql.execute(
+                """SELECT 1 FROM posts p, json_each(p.items) i WHERE p.source=?
+                   AND p.invalid=0 AND json_extract(p.review,'$.inbox')=1
+                   AND json_extract(i.value,'$.key') IN (
+                      SELECT json_extract(j.value,'$.key') FROM posts q,json_each(q.items) j
+                      WHERE q.id=?) LIMIT 1""", (db.inbox_source, data["id"])
+            ).fetchone():
+                with sql:
+                    parallel.refresh(db)
+                raise Conflict("Этот пост уже добавлен через Inbox. Обновите сверку.")
             if not db.get("panel") or data["id"] not in db.get("lineup", []):
                 raise Conflict("Пост не входит в текущую сверку")
         elif (

@@ -68,6 +68,39 @@ async def test_create_private_once_keep_out_of_catalog_and_normal_edits(tmp_path
     sender.assert_awaited_once()
 
 
+async def test_inbox_arrival_after_render_rejects_stale_http_vote(tmp_path):
+    from app import parallel
+
+    from .test_flow import items
+
+    s, conn, source = setup(tmp_path)
+    await inbox.provision(s, conn, ENABLED, CREATE)
+    media = items(2)
+    with s.db:
+        s.put("parallel", True)
+        s.put("history_done", True)
+        s.put("mode", "review")
+        s.put("panel", ["pinned"])
+    for n, item in enumerate(media):
+        s.add(str(n), "ordinary", n, False, [dict(item, transfer=n + 1)])
+        (s.flow.preview / item["key"]).write_bytes(b"RIFF")
+    with s.db:
+        parallel.refresh(s)
+    assert s.get("lineup")[0] == "0"
+    s.db.close()
+    ui = {"Authorization": "Bearer " + CFG["ui_key"]}
+    async with TestClient(TestServer(make_app(tmp_path, CFG))) as client:
+        assert (await (await client.get("/api/state", headers=ui)).json())["current"]["id"] == "0"
+        writer = Store(tmp_path, [23, -1001, -1002])
+        writer.add("copy", source, 3, False, [media[0]])
+        writer.db.close()
+        data = {"round": 1, "id": "0", "revision": 0, "votes": [1], "groups": ["-"]}
+        res = await client.post("/api/review", headers=ui, json=data)
+        assert res.status == 409 and "Inbox" in await res.text()
+        state = await (await client.get("/api/state", headers=ui)).json()
+        assert state["reviewed"] == 0 and state["current"]["id"] == "1"
+
+
 async def test_channel_activation_during_legacy_sealed_vote(tmp_path):
     from .test_flow import items
 
@@ -128,6 +161,38 @@ async def test_concurrent_create_and_lost_response_never_repeat_rpc(tmp_path):
         await inbox.provision(s, conn, ENABLED, CREATE)
     conn.reader.client._sender.send.assert_awaited_once()
     assert inbox.status(s, conn)["pending"] and not s.get("inbox")
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_reconnect_replays_reads_only_even_after_client_cancels(tmp_path, cancel):
+    s, conn, _ = setup(tmp_path)
+    sender = conn.reader.client._sender
+    del sender.send  # Use the pinned library's real request queue, never connect.
+    sender._user_connected = True
+    sender._connect = AsyncMock()
+    sender._auto_reconnect_callback = None
+    queue = sender._send_queue
+    original = queue.extend
+    task = asyncio.create_task(inbox.provision(s, conn, ENABLED, CREATE))
+    await asyncio.sleep(0)
+    reading = sender.send(functions.help.GetConfigRequest())
+    creation = queue._deque.popleft()
+    read = queue._deque.popleft()
+    sender._pending_state.update({1: creation, 2: read})
+    if cancel:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    await sender._reconnect(OSError("lost reply"))
+    await asyncio.sleep(0)
+    if not cancel:
+        with pytest.raises(Conflict):
+            await task
+    assert list(queue._deque) == [read]
+    assert queue.extend == original
+    assert s.get("inbox_creation") and not s.get("inbox")
+    reading.cancel()
+    sender._user_connected = False
 
 
 async def test_telethon_server_error_cannot_retry_create(tmp_path):

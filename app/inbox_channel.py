@@ -41,7 +41,8 @@ def status(s, connection):
         "collection": s.flow.mode,
         "blocked_albums": s.db.execute(
             """SELECT count(DISTINCT post) FROM parts WHERE source=?
-               AND stage IN ('oversize','failed')""", (source,)
+               AND stage IN ('oversize','failed')""",
+            (source,),
         ).fetchone()[0],
         "pending": bool(not source and s.get("inbox_creation")),
         "collected": s.db.execute(
@@ -104,6 +105,43 @@ def attach(s, reader, channel, started):
     reader.allowed.add(source)
 
 
+async def create_once(client):
+    """One channel RPC on the current connection, even if the reply is lost."""
+    request = functions.channels.CreateChannelRequest(title=TITLE, about=ABOUT, broadcast=True)
+    wrapped = functions.InvokeWithoutUpdatesRequest(request)
+    # Telethon 1.46 appends a single request, then extends the packer with
+    # pending states on reconnect. Only this exact RPC must never be replayed.
+    sender = client._sender
+    queue = sender._send_queue
+    extend = queue.extend
+
+    def resume(states):
+        others = []
+        for state in states:
+            if state.request is not wrapped:
+                others.append(state)
+            elif not state.future.done():
+                state.future.set_exception(ConnectionError("Channel creation interrupted"))
+        if others:
+            extend(others)
+
+    def finished(future):
+        if queue.extend is resume:
+            queue.extend = extend
+        if not future.cancelled():
+            future.exception()  # A response can arrive after the HTTP timeout.
+
+    # send() enqueues synchronously. Keep the guard until the transport settles,
+    # including on handler cancellation. Normal reads retain their retry policy.
+    future = asyncio.ensure_future(sender.send(wrapped))
+    queue.extend = resume
+    future.add_done_callback(finished)
+    async with asyncio.timeout(30):
+        result = await asyncio.shield(future)
+    await utils.maybe_async(client.session.process_entities(result))
+    return result
+
+
 async def provision(s, connection, cfg, data):
     """A durable intent precedes the RPC. Never retry a possibly successful create."""
     if data == {"op": "status"}:
@@ -126,12 +164,7 @@ async def provision(s, connection, cfg, data):
     with s.db:
         s.put("inbox_creation", {"started": started, "owner": owner})
     try:
-        # Telethon's normal client() retries server errors even for non-idempotent
-        # methods. Submit this RPC once on the existing no-updates connection.
-        request = functions.channels.CreateChannelRequest(title=TITLE, about=ABOUT, broadcast=True)
-        async with asyncio.timeout(30):
-            result = await reader.client._sender.send(functions.InvokeWithoutUpdatesRequest(request))
-        await utils.maybe_async(reader.client.session.process_entities(result))
+        result = await create_once(reader.client)
     except FloodWaitError as exc:
         reader.note_flood(exc)
         with s.db:
