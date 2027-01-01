@@ -153,6 +153,10 @@ class Store:
     def put(self, k, v):
         self.db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", (k, dump(v)))
 
+    @property
+    def inbox_source(self):
+        return self.get("inbox", {}).get("source")
+
     def event(self, p, kind, data):
         self.db.execute(
             "INSERT INTO events(post,kind,data,stamp) VALUES(?,?,?,?)",
@@ -210,6 +214,8 @@ class Store:
     def training(self, ids, expected, allowed, dates=None, default_since=None):
         if not isinstance(ids, list) or not all(isinstance(i, str) and i in allowed for i in ids):
             raise Conflict("Источник обучения недоступен")
+        if self.inbox_source in ids:
+            raise Conflict("Inbox нельзя выбрать для сбора истории")
         with self.db:
             old = self.get("training", {})
             if expected != self.get("training_rev", 0):
@@ -281,6 +287,9 @@ class Store:
         if start not in ("connected", "unread", "date"):
             raise Conflict("Выберите начало сбора")
         old = self.get("sources", {})
+        inbox = self.inbox_source
+        if inbox in old and inbox not in ids:
+            ids = [*ids, inbox]
         added = set(ids) - old.keys()
         if not added and set(ids) == old.keys():
             return
@@ -326,11 +335,25 @@ class Store:
             self.put("source_starts", starts)
             if old.keys() - new.keys():
                 self.reset_learning()
-            self.event(None, "sources", list(new))
+            self.event(None, "sources", [src for src in new if src != inbox])
 
     def add(self, p, source, stamp, history, items, caption="", entities=None):
         if not items or len(items) > 10 or len({i["key"] for i in items}) != len(items):
             raise Conflict("Некорректный состав")
+        review = None
+        if source == self.inbox_source:
+            if history or any(i["kind"] not in ("photo", "video", "animation") for i in items):
+                raise Conflict("Некорректный пост Inbox")
+            caption, entities = "", []
+            # The replica reads the embedded label immediately. Keep SQL round NULL
+            # so the post is outside the ordinary review, archive and metrics.
+            count = len(items)
+            review = dump({
+                "votes": [1] * count,
+                "groups": ["A" if count > 1 else "-"] * count,
+                "round": -1,
+                "inbox": True,
+            })
         with self.db:
             old = self.db.execute(
                 "SELECT items,caption,entities FROM posts WHERE id=?", (p,)
@@ -344,7 +367,8 @@ class Store:
                     )
                 return False
             self.db.execute(
-                "INSERT INTO posts(id,source,stamp,history,caption,entities,items,created) VALUES(?,?,?,?,?,?,?,?)",
+                """INSERT INTO posts(id,source,stamp,history,caption,entities,items,created,review)
+                VALUES(?,?,?,?,?,?,?,?,?)""",
                 (
                     p,
                     source,
@@ -354,6 +378,7 @@ class Store:
                     dump(entities or []),
                     dump(items),
                     int(time.time()),
+                    review,
                 ),
             )
             return True
@@ -569,7 +594,8 @@ class Store:
                     channels[choice["post"]] = self.post(choice["post"])["source"]
         for row in self.db.execute(
             """SELECT p.id,scores,series FROM posts p JOIN predictions m ON m.post=p.id
-          WHERE p.history=0 AND p.invalid=0 AND m.version=? AND
+          WHERE p.history=0 AND p.invalid=0 AND m.version=?
+          AND json_extract(p.review,'$.inbox') IS NOT 1 AND
           (? OR NOT EXISTS (SELECT 1 FROM offers o WHERE o.post=p.id))
           ORDER BY p.stamp,p.id""",
             (version,auto),
@@ -793,7 +819,9 @@ class Store:
             )
             if vote == 1:
                 publishing.label(self, post["id"], final_items, payload.get("choice", {}))
-            if payload.get("origin")=="archive" and action!="publish":
+            if payload.get("origin") == "inbox" or (
+                payload.get("origin") == "archive" and action != "publish"
+            ):
                 self.event(post["id"],"publication",{"vote":vote,"offer":oid})
             else:
                 self.event(post["id"], "telegram", feedback)

@@ -262,11 +262,18 @@ def samples(s, *, legacy=False):
 
 
 def tasks(s):
+    inbox = set()
+    for row in pub.inbox_rows(s):
+        if row["extracted"]:
+            inbox.add(pub.signature(row["items"]))
+            yield row["items"]
     for row in pub.archive(s):
-        yield row["items"]
+        if not inbox or pub.signature(row["items"]) not in inbox:
+            yield row["items"]
     if s.get("mode") == "auto":
         for row in s.preview(s.get("model"), s.get("threshold", 70), auto=True)[:50]:
-            yield row["items"]
+            if not inbox or pub.signature(row["items"]) not in inbox:
+                yield row["items"]
 
 
 def label_colors(s, labels):
@@ -330,11 +337,7 @@ def pending_work(s, after, version, stamp):
     return following or first
 
 
-def exchange(s, data):
-    v2 = type(data.get("protocol")) is int and data["protocol"] == 2
-    protocol = {"protocol": 2} if v2 else {}
-    if s.get("reaction_inventory", {}).get("state") != "done":
-        return protocol
+def _inputs(s, v2):
     labels = samples(s, legacy=not v2)
     model = s.get("reaction_model", "Hybrid")
     colors = label_colors(s, labels) if v2 else s.get("reaction_colors", {})
@@ -344,6 +347,39 @@ def exchange(s, data):
     vocab = [v for v in active if v in observed]
     inputs = [dataset, model, vocab, s.get("reaction_cap")]
     stamp = pub.fingerprint([*inputs, 2] if v2 else inputs)
+    return labels, model, colors, dataset, vocab, stamp
+
+
+def inbox_choice(s, row, stamps):
+    """Only a current forecast or an explicit owner decision may skip the wait."""
+    choice = pub.choices(s, row["items"])
+    if choice["origin"] not in ("manual", "confirmed", "model"):
+        return None
+    try:
+        allowed(s, choice["icons"])
+    except Conflict:
+        return None
+    if choice["origin"] != "model":
+        return choice
+    if not row["extracted"] or s.get("reaction_inventory", {}).get("state") != "done":
+        return None
+    version = s.get("reaction_report", {}).get("version")
+    if version and choice.get("version") != version:
+        return None
+    for v2 in (True, False):
+        if v2 not in stamps:
+            stamps[v2] = _inputs(s, v2)[-1]
+        if choice.get("stamp") == stamps[v2]:
+            return choice
+    return None
+
+
+def exchange(s, data):
+    v2 = type(data.get("protocol")) is int and data["protocol"] == 2
+    protocol = {"protocol": 2} if v2 else {}
+    if s.get("reaction_inventory", {}).get("state") != "done":
+        return protocol
+    labels, model, colors, dataset, vocab, stamp = _inputs(s, v2)
     if data.get("save"):
         if data.get("stamp") != stamp:
             raise Conflict("Изменилась разметка реакций")
@@ -362,9 +398,14 @@ def exchange(s, data):
                     continue
                 before = pub.choices(s, items)
                 if (
-                    before["origin"] not in ("empty", "model") or before["rev"] != row["rev"]
-                    or not set(row["icons"]).issubset(vocab)
+                    before["origin"] not in ("empty", "model") or before["rev"] != row.get("rev")
+                    or not isinstance(row.get("icons"), list)
+                    or not all(isinstance(v, str) and v in vocab for v in row["icons"])
                 ):
+                    continue
+                try:
+                    allowed(s, row["icons"])
+                except Conflict:
                     continue
                 value = save(s, items, row["rev"], row["icons"], "model")
                 value.update(stamp=stamp, **result_metadata(row, report, model, v2, vocab))

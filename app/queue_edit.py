@@ -78,7 +78,8 @@ def _save(s, oid, post, original, payload, edit):
         forced = dedup.conflicts(s, override=(oid, original)).get(oid, ())
         votes = {key: 1 for key in draft}
         votes.update({key: -1 for key in removed if key not in forced})
-        s.event(post["id"], "telegram", {"votes": votes})
+        if payload.get("origin") != "inbox":
+            s.event(post["id"], "telegram", {"votes": votes})
         previous = payload.get("removed", [])
         payload["removed"] = [key for key in previous + removed if key not in draft]
         # A changed set has a partial selection on at least one side. Never introduce

@@ -8,12 +8,14 @@ import time
 from datetime import datetime
 
 from . import reaction_feedback
-from .store import MOSCOW, Conflict, dump, series_rows
+from .store import MOSCOW, Conflict, dump, series_rows, upload_limit
 
 START_RATE = 15
 MAX_RATE = 20
 MAX_CHANGE = 3
 MAX_BATCH = 50
+INBOX_WAIT = 15 * 60
+QUEUED_ORDER = "coalesce(json_extract(o.payload,'$.origin')='inbox',0) DESC,p.stamp,p.id,o.rowid"
 
 DEFAULT = {
     "refill": False,
@@ -77,9 +79,92 @@ def signature(items):
     return fingerprint([i["key"] for i in items])
 
 
+def queued_filter(s):
+    """The budget check and the claim must see the same next album."""
+    if s.flow.mode == "running":
+        return "o.state='queued'"
+    return "o.state='queued' AND json_extract(o.payload,'$.origin') IS NOT 'inbox'"
+
+
+def _inbox_ready(s, post, items):
+    """Return whether the whole album is available and whether the PC has its features."""
+    parts = s.db.execute(
+        "SELECT * FROM parts WHERE post=? ORDER BY slot", (post["id"],)
+    ).fetchall()
+    if parts and len(parts) != len(items):
+        return False, False
+    extracted = True
+    for index, item in enumerate(items):
+        if (item["kind"] not in ("photo", "video", "animation")
+                or not 0 < item["bytes"] <= upload_limit(item)):
+            return False, False
+        path = s.media / item["key"]
+        if path.parent != s.media:
+            return False, False
+        if parts:
+            part = parts[index]
+            if (part["id"] != item.get("transfer") or part["slot"] != item["pos"]
+                    or part["key"] != item["key"] or part["size"] != item["bytes"]
+                    or part["source"] != post["source"] or not s.flow.current(part)):
+                return False, False
+            if part["stage"] in ("extracted", "completed"):
+                # The reader can restore an extracted original after normal cleanup.
+                if not path.exists() and item.get("origin") and item.get("fingerprint"):
+                    continue
+            elif part["stage"] in ("downloaded", "verified") and part["hold"]:
+                # The hold survives a Resend receipt until the PC extracts features.
+                extracted = False
+            else:
+                return False, False
+        elif item.get("transfer"):
+            return False, False
+        try:
+            if not path.is_file() or path.stat().st_size != item["bytes"]:
+                return False, False
+        except OSError:
+            return False, False
+    return True, extracted
+
+
+def inbox_rows(s):
+    source = s.inbox_source
+    if (not source or source not in s.get("sources", {}) or s.flow.mode != "running"
+            or s.get("mode", "closed") == "closed" or config(s)["pause"]):
+        return
+    pending = s.db.execute(
+        """SELECT id,source,items,revision,review FROM posts p
+           WHERE source=? AND history=0 AND invalid=0 AND round IS NULL
+           AND json_extract(review,'$.inbox')=1
+           AND NOT EXISTS (SELECT 1 FROM offers WHERE post=p.id)
+           ORDER BY stamp,id""", (source,)
+    ).fetchall()
+    if not pending:
+        return
+    reserved = s.reserved_keys()
+    for post in pending:
+        items = json.loads(post["items"])
+        review = json.loads(post["review"])
+        if not items or review.get("votes") != [1] * len(items):
+            continue
+        ready, extracted = _inbox_ready(s, post, items)
+        if not ready:
+            continue
+        # Never let a partial match silently turn an album into a shorter proposal.
+        seen = reserved.copy()
+        if len(s.photos.unique(items, seen)) != len(items):
+            continue
+        reserved = seen
+        yield {
+            "post": post["id"], "items": items, "revision": post["revision"],
+            "inbox_ref": fingerprint([post["id"], source, post["revision"], items]),
+            "extracted": extracted,
+        }
+
+
 def archive(s):
     reserved = s.reserved_keys()
     sources = s.get("sources", {})
+    inbox = s.inbox_source
     panel = {}
     for r in s.db.execute(
         """SELECT id,round,review,items,revision,source,stamp FROM posts
@@ -87,7 +172,7 @@ def archive(s):
         ORDER BY stamp ASC,id""",
         (s.get("round", 1),),
     ):
-        if r["source"] not in sources:
+        if r["source"] not in sources or r["source"] == inbox:
             continue
         review = json.loads(r["review"])
         if review.get("pending") or 1 not in review["votes"]:
@@ -125,9 +210,15 @@ def batch(s, limit, auto=False, *, count_all=True):
     if type(limit) is not int or not 1 <= limit <= MAX_BATCH:
         raise Conflict(f"Размер партии от 1 до {MAX_BATCH}")
     source = s.preview(s.get("model"), s.get("threshold", 70), auto=True) if auto else archive(s)
+    waiting = set()
+    for candidate in inbox_rows(s):
+        for item in candidate["items"]:
+            s.photos.reserve(waiting, item["key"])
     rows = []
     count = 0
     for row in source:
+        if waiting and any(item["key"] in waiting for item in row["items"]):
+            continue
         count += 1
         if len(rows) < limit:
             rows.append({**row, "choice": choices(s, row["items"]), "ref": signature(row["items"])})
@@ -163,6 +254,9 @@ def _enqueue(s, b, auto):
             "origin": "auto" if model_proposal else "archive",
             "choice": row["choice"],
         }
+        if "inbox_ref" in row:
+            payload.update(origin="inbox", footer_only=True, version="inbox",
+                           inbox_fallback=row["choice"]["origin"] == "fallback")
         s.db.execute(
             """INSERT INTO offers(id,post,items,state,payload,updated)
             VALUES(?,?,?,'queued',?,?)""",
@@ -242,15 +336,41 @@ def refresh_pace(s, now=None):
         })
 
 
+def _refill_inbox(s):
+    from . import reactions
+
+    now = int(time.time())
+    stamps = {}
+    with s.db:
+        for row in inbox_rows(s):
+            key = "inbox_ready:" + row["post"]
+            ready = s.get(key)
+            if not ready or ready["ref"] != row["inbox_ref"]:
+                ready = {"ref": row["inbox_ref"], "since": now}
+                s.put(key, ready)
+            choice = reactions.inbox_choice(s, row, stamps)
+            if choice is None:
+                if now - ready["since"] < INBOX_WAIT:
+                    continue
+                choice = {"origin": "fallback", "icons": []}
+            _enqueue(s, {"rows": [{**row, "choice": choice}]}, False)
+            s.db.execute("DELETE FROM settings WHERE key=?", (key,))
+
+
 def refill(s):
     refresh_pace(s)
     c = limits(s)
-    if not c["refill"] or c["pause"] or s.get("mode", "closed") == "closed":
+    if c["pause"] or s.get("mode", "closed") == "closed":
+        return
+    if s.inbox_source:
+        _refill_inbox(s)
+    if not c["refill"]:
         return
     free = (
         c["stock"]
         - s.db.execute(
-            "SELECT count(*) FROM offers WHERE state IN ('sending','pending','queued','uncertain')"
+            """SELECT count(*) FROM offers WHERE state IN ('sending','pending','queued','uncertain')
+               AND json_extract(payload,'$.origin') IS NOT 'inbox'"""
         ).fetchone()[0]
     )
     if free > 0:
@@ -342,13 +462,13 @@ def claim(s):
     selected = next((k for k, v in plan.items() if v <= now), None)
     with s.db:
         row = s.db.execute(
-            """UPDATE offers SET
+            f"""UPDATE offers SET
           state=CASE state WHEN 'approved' THEN 'publishing' ELSE 'sending' END,
           payload=CASE state WHEN 'approved' THEN json_set(payload,'$.reserved',?) ELSE payload END
           WHERE id=(SELECT o.id FROM offers o JOIN posts p ON p.id=o.post
-          WHERE (state='queued' OR (state='approved' AND o.id=? AND vote=1
+          WHERE (({queued_filter(s)}) OR (state='approved' AND o.id=? AND vote=1
                  AND json_type(o.payload,'$.queue_edit') IS NULL))
-          AND invalid=0 AND history=0 ORDER BY state='approved' DESC,p.stamp,p.id,o.rowid LIMIT 1)
+          AND invalid=0 AND history=0 ORDER BY state='approved' DESC,{QUEUED_ORDER} LIMIT 1)
           RETURNING *""",
             (now, selected),
         ).fetchone()
@@ -502,6 +622,7 @@ def queue(s):
             "card_synced": r["id"] in cards and known.get(r["id"]) == cards[r["id"]],
             "reaction": s.get("react:" + r["id"], {}).get("state"),
             "origin": json.loads(r["payload"]).get("origin"),
+            "inbox_fallback": json.loads(r["payload"]).get("inbox_fallback", False),
             "choice": json.loads(r["payload"]).get("choice"),
         }
         for r in s.db.execute("""SELECT o.*,p.stamp AS source_stamp FROM offers o JOIN posts p ON p.id=o.post WHERE state IN

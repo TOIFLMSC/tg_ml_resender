@@ -113,7 +113,7 @@ async def sheet_media(post, preview, reader, text):
 async def display(msg, oid, post, original, payload, preview, reader, *, permit, icons=(), scheduled=False):
     text, mark = picker(oid, post, original, payload)
     publication_buttons(mark,oid,payload,icons,scheduled)
-    if payload.get("origin")=="archive":
+    if payload.get("origin") in ("archive", "inbox"):
         text=text.replace("Модель выбрала","Выбрано").replace("Выбор модели","Ваш выбор")
     if msg.photo:
         if not await permit():
@@ -178,7 +178,8 @@ def reaction_rows(oid, payload, icons, prefix=""):
 def publication_buttons(mark,oid,payload,icons,scheduled):
     """Render only the current revision. Callback payloads contain no Telegram data."""
     rev=payload.get("edit_rev",0)
-    archive=payload.get("origin")=="archive"
+    inbox = payload.get("origin") == "inbox"
+    archive = inbox or payload.get("origin") == "archive"
     for row in mark.inline_keyboard:
         for b in row:
             op=(b.callback_data or "").split(":")[0]
@@ -187,8 +188,15 @@ def publication_buttons(mark,oid,payload,icons,scheduled):
                 b.callback_data="queue"+b.callback_data
             if archive and op=="no":
                 b.text="Не публиковать"
-    if icons:
-        mark.inline_keyboard.extend(reaction_rows(oid, payload, icons))
+    if icons or inbox:
+        rows = reaction_rows(oid, payload, icons)
+        if inbox:
+            title = rows[0][0]
+            if payload.get("choice", {}).get("origin") == "fallback":
+                title.text = "Inbox · Нет прогноза · Реакции" if icons else "Inbox · Реакции недоступны"
+            else:
+                title.text = "Inbox · " + title.text
+        mark.inline_keyboard.extend(rows)
     if scheduled and "draft" not in payload:
         mark.inline_keyboard.append([button("Опубликовать сейчас","now",oid,rev)])
     return mark

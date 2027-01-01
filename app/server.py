@@ -13,6 +13,7 @@ from pathlib import Path
 from aiohttp import web
 
 from . import (
+    inbox_channel,
     palette,
     parallel,
     publishing,
@@ -246,9 +247,11 @@ def make_app(root, cfg):
 
     def expected_labels():
         return sql.execute(
-            """SELECT count(*) FROM events e JOIN posts p ON p.id=e.post
+            """SELECT (SELECT count(*) FROM posts WHERE invalid=0 AND history=0 AND source=?
+                       AND json_extract(review,'$.inbox')=1) + count(*)
+            FROM events e JOIN posts p ON p.id=e.post
             WHERE p.invalid=0 AND (e.kind='telegram' OR (e.kind='review' AND p.round<?))""",
-            (db.get("round", 1),),
+            (db.get("inbox", {}).get("source"), db.get("round", 1)),
         ).fetchone()[0]
 
     def round_wait(panel, remaining):
@@ -312,7 +315,7 @@ def make_app(root, cfg):
             "queued": queued,
             "scored": scored,
             "mode": db.flow.mode,
-            "sources": len(db.get("sources", {})),
+            "sources": len(inbox_channel.visible(db, db.get("sources", {}))),
             "online": now - db.get("worker", 0) < 120,
             "reported": now - db.get("pc_reported", 0) < 120,
             "blocked": hub.get("reason", ""),
@@ -422,18 +425,19 @@ def make_app(root, cfg):
                 "reader_retry_at": db.get("reader_retry_at", 0),
             }
             if stamp and connection.connected:
-                result["catalog"] = db.get("catalog", {"channels": [], "folders": []})
+                result["catalog"] = inbox_channel.catalog(db)
             return result
         models = [
             r[0] for r in sql.execute("SELECT DISTINCT version FROM predictions ORDER BY version")
         ]
-        catalog = db.get("catalog", {"channels": [], "folders": []})
+        catalog = inbox_channel.catalog(db)
+        sources = inbox_channel.visible(db, db.get("sources", {}))
         return {
             **round_state(),
             "active_learning": db.get("active_learning", False),
             "catalog": catalog,
-            "sources": list(db.get("sources", {})),
-            "source_starts": db.get("source_starts", {}),
+            "sources": list(sources),
+            "source_starts": inbox_channel.visible(db, db.get("source_starts", {})),
             "training": list(db.get("training", {})),
             "training_rev": db.get("training_rev", 0),
             "training_dates": db.get("training_dates", {}),
@@ -453,7 +457,7 @@ def make_app(root, cfg):
             ],
             "issues": [
                 db.get("issue:" + k)
-                for k in [*db.get("training", {}), *db.get("sources", {})]
+                for k in [*db.get("training", {}), *sources]
                 if db.get("issue:" + k)
             ],
             "history": sql.execute(
@@ -490,6 +494,9 @@ def make_app(root, cfg):
         return web.json_response(state_data(req.query.get("scope")))
 
     async def action(req):
+        if req.match_info["name"] == "inbox":
+            result = await inbox_channel.provision(db, connection, cfg, await req.json())
+            return web.json_response(result)
         return await perform(req.match_info["name"], await req.json())
 
     async def perform(name, data, permit=None):
@@ -520,7 +527,7 @@ def make_app(root, cfg):
         if name == "telegram":
             return web.json_response(await connection.action(data, permit=permit))
         if name == "training":
-            allowed = {x["id"] for x in db.get("catalog", {}).get("channels", [])} - {
+            allowed = {x["id"] for x in inbox_channel.catalog(db)["channels"]} - {
                 str(cfg.get("review"))
             }
             if "dates" in data and not isinstance(data["dates"], dict):
@@ -529,7 +536,7 @@ def make_app(root, cfg):
                 data["ids"], data["rev"], allowed, data.get("dates"), cfg.get("history_since")
             )
         elif name == "sources":
-            allowed = {x["id"] for x in db.get("catalog", {}).get("channels", [])} - {
+            allowed = {x["id"] for x in inbox_channel.catalog(db)["channels"]} - {
                 str(cfg.get(k)) for k in ["target", "review"]
             }
             start = data.get("start", "connected")
@@ -759,7 +766,7 @@ def make_app(root, cfg):
             if (
                 initial
                 and db.get("panel")
-                and not db.get("sources")
+                and not inbox_channel.visible(db, db.get("sources", {}))
                 and not db.reviewed()
                 and not first_panel_matches(db.get("panel"))
             ):
@@ -912,7 +919,7 @@ def make_app(root, cfg):
                             or not all(isinstance(i, str) for i in data["ids"])):
                         raise ValueError()
                     if (db.flow.mode != "paused" or data["start"] not in ("connected", "date")
-                            or not set(db.get("sources", {})) <= set(data["ids"])):
+                            or not set(inbox_channel.visible(db, db.get("sources", {}))) <= set(data["ids"])):
                         raise web.HTTPForbidden()
                 if name == "settings" and (type(data["footer_only"]) is not bool or
                                            not isinstance(data["model"], str)):
