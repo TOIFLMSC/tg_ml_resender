@@ -92,7 +92,8 @@ class Index:
 
 def conflicts(s, override=None):
     """Prioritize delivery receipts, then owner approvals, then existing cards."""
-    if not s.photos.links:
+    # A newly saved selection also needs an exact-key check without a photo index.
+    if not s.photos.links and override is None:
         return {}
     used = set()
     for raw, in s.db.execute("SELECT items FROM posts WHERE history=1 AND invalid=0"):
@@ -130,6 +131,9 @@ def reconcile(s, sending=None):
     for oid, repeated in conflicts(s).items():
         row = s.db.execute("SELECT * FROM offers WHERE id=?", (oid,)).fetchone()
         if row["state"] in ("sending", "publishing") and oid != sending:
+            continue
+        if row["state"] == "approved" and "queue_edit" in json.loads(row["payload"]):
+            # Save checks the draft for conflicts. Discard restores normal reconciliation.
             continue
         remaining = [i for i in json.loads(row["items"]) if i["key"] not in repeated]
         with s.db:

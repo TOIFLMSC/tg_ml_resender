@@ -190,7 +190,16 @@ def install(s, icons, cap):
             )
             if visible:
                 invalidate(info)
-            if removed or visible or saved:
+            edit = info.get("queue_edit")
+            if edit:
+                if obsolete(edit["choice"]):
+                    edit["choice"] = clear(edit["choice"])
+                for key, cached in edit.get("choices", {}).items():
+                    if obsolete(cached):
+                        edit["choices"][key] = clear(cached)
+                invalidate(edit)
+                info["edit_rev"] = edit["edit_rev"]
+            if removed or visible or saved or edit:
                 s.db.execute("UPDATE offers SET payload=? WHERE id=?", (dump(info), oid))
 
 
