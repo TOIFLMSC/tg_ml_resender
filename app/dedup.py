@@ -137,7 +137,9 @@ def reconcile(s, sending=None):
             continue
         remaining = [i for i in json.loads(row["items"]) if i["key"] not in repeated]
         with s.db:
-            if not remaining:
+            if not remaining or (
+                row["state"] in ("queued", "sending") and json.loads(row["payload"]).get("origin") == "inbox"
+            ):
                 s.db.execute("""UPDATE offers SET state='duplicate',updated=?,error='duplicate'
                              WHERE id=?""", (int(time.time()), oid))
             elif row["state"] in ("queued", "sending"):

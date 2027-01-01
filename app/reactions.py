@@ -261,12 +261,21 @@ def samples(s, *, legacy=False):
     return list(rows.values())
 
 
-def tasks(s):
+def tasks(s, *, priority=None):
+    inbox = set()
+    for row in pub.inbox_rows(s):
+        if row["extracted"]:
+            inbox.add(pub.signature(row["items"]))
+            if priority is not None:
+                priority[tuple(i["key"] for i in row["items"])] = row["inbox_ref"]
+            yield row["items"]
     for row in pub.archive(s):
-        yield row["items"]
+        if not inbox or pub.signature(row["items"]) not in inbox:
+            yield row["items"]
     if s.get("mode") == "auto":
         for row in s.preview(s.get("model"), s.get("threshold", 70), auto=True)[:50]:
-            yield row["items"]
+            if not inbox or pub.signature(row["items"]) not in inbox:
+                yield row["items"]
 
 
 def label_colors(s, labels):
@@ -312,8 +321,11 @@ def result_metadata(row, report, model, v2, vocab):
 def pending_work(s, after, version, stamp):
     """Scan each current composition once, including a cursor just ranked."""
     first, following = [], []
+    priority = {}
+    issued = set(s.get("inbox_reaction_issued", [])) if s.inbox_source else set()
+    fresh = []
     page = first
-    for items in tasks(s):
+    for items in tasks(s, priority=priority):
         keys = [i["key"] for i in items]
         if keys == after:
             page = following
@@ -323,18 +335,29 @@ def pending_work(s, after, version, stamp):
             continue
         if prev.get("stamp") == stamp and (not version or prev.get("version") == version):
             continue
+        task = (items, {"keys": keys, "rev": prev["rev"]})
+        if tuple(keys) in priority and priority[tuple(keys)] not in issued and len(fresh) < 5:
+            fresh.append(task)
         if len(page) < 5:
-            page.append((items, {"keys": keys, "rev": prev["rev"]}))
+            page.append(task)
         if len(following) == 5 or (after is None and len(first) == 5):
             break
-    return following or first
+    work = following or first
+    if after is not None and tuple(after) not in priority and fresh:
+        # Interrupt an ordinary cursor once per new inbox composition. A worker
+        # missing vectors must still advance through ordinary pages on its next scan.
+        work = fresh
+    if priority or issued:
+        current = issued.intersection(priority.values())
+        current.update(priority[tuple(task["keys"])] for _, task in work
+                       if tuple(task["keys"]) in priority)
+        if issued != current:
+            with s.db:
+                s.put("inbox_reaction_issued", sorted(current))
+    return work
 
 
-def exchange(s, data):
-    v2 = type(data.get("protocol")) is int and data["protocol"] == 2
-    protocol = {"protocol": 2} if v2 else {}
-    if s.get("reaction_inventory", {}).get("state") != "done":
-        return protocol
+def _inputs(s, v2):
     labels = samples(s, legacy=not v2)
     model = s.get("reaction_model", "Hybrid")
     colors = label_colors(s, labels) if v2 else s.get("reaction_colors", {})
@@ -344,6 +367,39 @@ def exchange(s, data):
     vocab = [v for v in active if v in observed]
     inputs = [dataset, model, vocab, s.get("reaction_cap")]
     stamp = pub.fingerprint([*inputs, 2] if v2 else inputs)
+    return labels, model, colors, dataset, vocab, stamp
+
+
+def inbox_choice(s, row, stamps):
+    """Only a current forecast or an explicit owner decision may skip the wait."""
+    choice = pub.choices(s, row["items"])
+    if choice["origin"] not in ("manual", "confirmed", "model"):
+        return None
+    try:
+        allowed(s, choice["icons"])
+    except Conflict:
+        return None
+    if choice["origin"] != "model":
+        return choice
+    if not row["extracted"] or s.get("reaction_inventory", {}).get("state") != "done":
+        return None
+    version = s.get("reaction_report", {}).get("version")
+    if version and choice.get("version") != version:
+        return None
+    for v2 in (True, False):
+        if v2 not in stamps:
+            stamps[v2] = _inputs(s, v2)[-1]
+        if choice.get("stamp") == stamps[v2]:
+            return choice
+    return None
+
+
+def exchange(s, data):
+    v2 = type(data.get("protocol")) is int and data["protocol"] == 2
+    protocol = {"protocol": 2} if v2 else {}
+    if s.get("reaction_inventory", {}).get("state") != "done":
+        return protocol
+    labels, model, colors, dataset, vocab, stamp = _inputs(s, v2)
     if data.get("save"):
         if data.get("stamp") != stamp:
             raise Conflict("Изменилась разметка реакций")
@@ -362,9 +418,14 @@ def exchange(s, data):
                     continue
                 before = pub.choices(s, items)
                 if (
-                    before["origin"] not in ("empty", "model") or before["rev"] != row["rev"]
-                    or not set(row["icons"]).issubset(vocab)
+                    before["origin"] not in ("empty", "model") or before["rev"] != row.get("rev")
+                    or not isinstance(row.get("icons"), list)
+                    or not all(isinstance(v, str) and v in vocab for v in row["icons"])
                 ):
+                    continue
+                try:
+                    allowed(s, row["icons"])
+                except Conflict:
                     continue
                 value = save(s, items, row["rev"], row["icons"], "model")
                 value.update(stamp=stamp, **result_metadata(row, report, model, v2, vocab))
@@ -373,6 +434,8 @@ def exchange(s, data):
     work = []
     recent_colors = {}
     after = data.get("after") if v2 else None
+    if not isinstance(after, list) or not all(isinstance(k, str) for k in after):
+        after = None
     version = data.get("version") if v2 else None
     for items, task in pending_work(s, after, version, stamp):
         recent_colors.update({it["key"]: it["rgb"] for it in items if it.get("rgb")})

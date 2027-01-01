@@ -27,6 +27,7 @@ def enabled(reader):
 def eligible(reader, source, version):
     return (
         source in reader.allowed
+        and source != reader.s.get("inbox", {}).get("source")
         and source.startswith("-100")
         and source not in {str(reader.cfg.get(k)) for k in ("target", "review")}
         and reader.s.get("sources", {}).get(source) == version

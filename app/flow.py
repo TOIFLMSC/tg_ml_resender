@@ -138,11 +138,35 @@ class Flow:
             return "Размер неизвестен"
         return "Превышен лимит файла" if size > self.limits["file"] else None
 
+    def inbox_issue(self, items):
+        # An incomplete album cannot enter training or free its originals.
+        for item in items:
+            if issue := self.size_issue(item["bytes"]):
+                return issue
+        size = sum(i["bytes"] for i in items)
+        videos = sum(i["kind"] == "video" for i in items)
+        if size + clips.MAX_VIDEO * videos + self.preview_reserve() > self.limits["vps"]:
+            return "Альбом превышает буфер сервера"
+
+    def reject_inbox(self, post, issue):
+        keys = self.db.execute("SELECT key FROM parts WHERE post=? AND hold=1", (post,)).fetchall()
+        with self.db:
+            self.db.execute(
+                "UPDATE parts SET stage='oversize',hold=0,issue=?,at=? WHERE post=?",
+                (issue, now(), post),
+            )
+        for row in keys:
+            self.drop(row[0])
+
     def register(self, post, source, version, history, doc, items):
+        inbox = source == self.s.inbox_source
+        album_issue = self.inbox_issue(items) if inbox else None
+        if inbox:
+            doc = {**doc, "caption": "", "entities": []}
         accepted = False
         for it in items:
             size = it["bytes"]
-            issue = self.size_issue(size)
+            issue = album_issue or self.size_issue(size)
             inserted = self.db.execute(
                 """INSERT OR IGNORE INTO parts(post,source,version,history,slot,doc,size,stage,issue,at)
                 VALUES(?,?,?,?,?,?,?,?,?,?)""",
@@ -258,12 +282,14 @@ class Flow:
                 SELECT r.post FROM parts r JOIN settings s ON s.key='sources'
                   JOIN json_each(s.value) j ON j.key=r.source AND j.value=r.version
                 WHERE r.history=0 AND r.stage NOT IN ('retired','oversize')
+                  AND r.source IS NOT :inbox
                   AND NOT EXISTS (SELECT 1 FROM posts WHERE id=r.post)
                   AND NOT EXISTS (SELECT 1 FROM blocked WHERE post=r.post)
             )
         """,
             {
                 "missing": missing,
+                "inbox": self.s.inbox_source,
                 "file": limits["file"],
                 "batch": limits["batch"],
                 "download": limits["vps"] - self.preview_reserve(),
@@ -291,12 +317,21 @@ class Flow:
         last = self.s.get("last_download", {})
         rows = self.db.execute(
             """
-            WITH pending AS (
+            WITH inbox_ready AS (
+              SELECT post FROM parts WHERE source=:inbox AND history=0
+              GROUP BY post HAVING
+                max(stage IN ('failed','oversize','retired'))=0
+                AND max(size)<=:file
+                AND sum(CASE WHEN hold THEN 0 ELSE size +
+                    CASE WHEN json_extract(doc,'$.item.kind')='video' THEN :clip ELSE 0 END
+                    END)<=:available
+            ), pending AS (
               SELECT r.id,r.post,r.history,r.source FROM parts r
               JOIN settings s ON s.key=CASE r.history WHEN 1 THEN 'training' ELSE 'sources' END
               JOIN json_each(s.value) j ON j.key=r.source AND j.value=r.version
               WHERE (r.stage='waiting' OR (r.stage='retry' AND (r.key IS NULL OR r.issue LIKE 'fetch:%')))
                 AND r.retry<=:now AND r.size<=:capacity
+                AND (r.source IS NOT :inbox OR r.post IN (SELECT post FROM inbox_ready))
                 AND (r.history=1 OR json_extract(r.doc,'$.item.kind') IS NOT 'video' OR r.size<=:video_room)
             ), turns AS (
               SELECT post, row_number() OVER (
@@ -304,11 +339,15 @@ class Flow:
               ) AS turn FROM pending WHERE history=0 GROUP BY post
             )
             SELECT r.* FROM pending p JOIN parts r ON r.id=p.id LEFT JOIN turns t ON t.post=p.post
-            ORDER BY p.history DESC, CASE WHEN p.history=1 THEN p.id END,
+            ORDER BY (p.source IS :inbox) DESC, p.history DESC, CASE WHEN p.history=1 THEN p.id END,
               (p.post=:tail) DESC, t.turn, p.source<=:last,p.source,p.id LIMIT 150
             """,
             {
                 "now": now(),
+                "inbox": self.s.inbox_source,
+                "file": self.limits["file"],
+                "available": available,
+                "clip": clips.MAX_VIDEO,
                 "tail": last.get("post", ""),
                 "last": last.get("source", ""),
                 "capacity": min(available, self.limits["batch"], self.limits["file"]),
@@ -331,11 +370,25 @@ class Flow:
             issue = "fetch:" + issue
         n = r["tries"] + 1
         stage = "failed" if n >= self.limits["attempts"] else "retry"
+        release = []
         with self.db:
             self.db.execute(
                 "UPDATE parts SET tries=?,stage=?,issue=?,at=?,retry=? WHERE id=?",
                 (n, stage, issue[:120], now(), now() + min(600, 10 * 2 ** min(n, 6)), r["id"]),
             )
+            if (stage == "failed" and r["source"] == self.s.inbox_source
+                    and not self.db.execute("SELECT 1 FROM posts WHERE id=?", (r["post"],)).fetchone()):
+                # A terminal fetch failure may leave earlier slots holding space forever.
+                # Retries download the whole album against fresh Telegram metadata.
+                release = self.db.execute(
+                    "SELECT key FROM parts WHERE post=? AND hold=1", (r["post"],)
+                ).fetchall()
+                self.db.execute(
+                    """UPDATE parts SET hold=0,key=NULL,stage='waiting'
+                    WHERE post=? AND hold=1 AND stage='downloaded'""", (r["post"],)
+                )
+        for row in release:
+            self.drop(row[0])
 
     def downloaded(self, r, key):
         with self.db:
@@ -356,9 +409,14 @@ class Flow:
 
     def assemble(self, post):
         rows = self.db.execute(
-            "SELECT * FROM parts WHERE post=? AND stage!='oversize' ORDER BY slot", (post,)
+            "SELECT * FROM parts WHERE post=? ORDER BY slot", (post,)
         ).fetchall()
+        inbox = bool(rows) and rows[0]["source"] == self.s.inbox_source
+        if not inbox:
+            rows = [r for r in rows if r["stage"] != "oversize"]
         if not rows or not self.current(rows[0]) or any(not r["key"] for r in rows):
+            return
+        if inbox and any(r["stage"] != "downloaded" or not r["hold"] for r in rows):
             return
         if self.db.execute("SELECT 1 FROM posts WHERE id=?", (post,)).fetchone():
             return
@@ -366,6 +424,9 @@ class Flow:
         for r in rows:
             doc = json.loads(r["doc"])
             unique.setdefault(r["key"], {**doc["item"], "key": r["key"], "transfer": r["id"]})
+        if inbox and (len(unique) != len(rows) or len(rows) != len(doc["item"]["origin"])):
+            self.reject_inbox(post, "Неполный альбом или повтор файла")
+            return
         self.s.add(
             post,
             r["source"],
@@ -413,7 +474,8 @@ class Flow:
         AND COALESCE(issue,'') NOT LIKE 'fetch:%' AND retry<=? AND (?=0 OR hold=1 AND stage!='verified')
             AND size<=CASE WHEN stage='verified' THEN ? ELSE ? END
             AND (? IS NULL OR stage='verified' OR size<=?)
-            ORDER BY CASE WHEN post IN (
+            AND (source IS NOT ? OR EXISTS (SELECT 1 FROM posts WHERE id=parts.post AND invalid=0))
+            ORDER BY (source IS ?) DESC, CASE WHEN post IN (
                 SELECT id FROM posts WHERE round=? AND invalid=0 AND json_extract(review,'$.pending')=1
             ) THEN 0 WHEN post IN (SELECT value FROM json_each(?)) THEN 1 ELSE 2 END,
                      CASE WHEN stage='verified' AND retry=0 THEN 0
@@ -429,6 +491,8 @@ class Flow:
                 self.limits["file"],
                 room,
                 room,
+                self.s.inbox_source,
+                self.s.inbox_source,
                 self.s.get("round", 1),
                 dump(self.s.get("lineup", [])) if parallel.enabled(self.s) else "[]",
                 now(),
@@ -592,15 +656,18 @@ class Flow:
 
     def status(self):
         used, free, room = self.space()
+        inbox = self.s.inbox_source
         issues = [
             dict(x)
             for x in self.db.execute("""SELECT id,post,slot,issue,stage,tries,size,at,retry,json_extract(doc,'$.item.kind') kind FROM parts
-            WHERE stage IN ('retry','failed','oversize') ORDER BY at DESC LIMIT 100""")
+            WHERE source IS NOT ? AND stage IN ('retry','failed','oversize')
+            ORDER BY at DESC LIMIT 100""", (inbox,))
         ]
         totals = [
             dict(r)
             for r in self.db.execute("""SELECT history,stage,source,json_extract(doc,'$.item.kind') kind,count(*) n,sum(size) bytes
-            FROM parts WHERE stage!='retired' GROUP BY history,stage,source,kind""")
+            FROM parts WHERE source IS NOT ? AND stage!='retired' GROUP BY history,stage,source,kind""",
+            (inbox,))
         ]
         return {
             "mode": self.mode,
@@ -644,7 +711,9 @@ class Flow:
             "sources": [
                 dict(r)
                 for r in self.db.execute(
-                    "SELECT source,history,count(DISTINCT post) posts, count(*) files,sum(size) bytes FROM parts WHERE stage!='retired' GROUP BY source,history"
+                    """SELECT source,history,count(DISTINCT post) posts, count(*) files,sum(size) bytes
+                    FROM parts WHERE source IS NOT ? AND stage!='retired' GROUP BY source,history""",
+                    (inbox,),
                 )
             ],
         }

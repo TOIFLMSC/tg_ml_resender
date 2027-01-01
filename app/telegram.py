@@ -206,6 +206,12 @@ def web_document(m):
     return getattr(getattr(m, "web_preview", None), "document", None)
 
 
+def inbox_media(m):
+    return (getattr(m, "action", None) is None
+            and getattr(m, "web_preview", None) is None
+            and kind(m) and m.file)
+
+
 def kind(m):
     doc = web_document(m)
     if doc:
@@ -268,7 +274,16 @@ class MediaSkipped(ValueError):
     pass
 
 
-def fingerprint(part):
+def fingerprint(part, *, inbox=False):
+    if inbox:
+        # Caption edits are irrelevant for a media-only import. Bind the entire
+        # album, including the type and size used by the download planner.
+        media = [
+            [m.id, m.grouped_id, getattr(m.photo or m.document, "id", None),
+             kind(m), m.file.size, m.file.mime_type]
+            for m in part
+        ]
+        return hashlib.sha256(dump(media).encode()).hexdigest()
     return hashlib.sha256(
         dump(
             [
@@ -292,6 +307,8 @@ class AccountMismatch(ValueError):
 
 class Reader:
     catalog_task = None
+    inbox_task = None
+    inbox_polled_at = 0
     retrying = False
     poll_delays = (100, 200, 300, 600)
 
@@ -517,7 +534,7 @@ class Reader:
 
     async def collect(self, source, history):
         """Consume a single source without multiplexing, including training history."""
-        room = None if history else self.s.flow.round_room()
+        room = None if history or source == self.s.inbox_source else self.s.flow.round_room()
         if room == 0:
             return
         async for _ in self._posts(source, history):
@@ -529,6 +546,9 @@ class Reader:
     async def _posts(self, source, history, cycle=None):
         """Keep one Telegram page in memory, yielding only after a usable post."""
         s = self.s
+        inbox = source == s.inbox_source
+        if inbox and (history or s.flow.mode not in ("inventory", "running")):
+            return
         if source not in self.allowed or source == str(self.cfg.get("review")):
             return
         version = s.get("training", {}).get(source) if history else None
@@ -565,9 +585,14 @@ class Reader:
             if cycle is not None and cycle != self._collection_key():
                 return
             if not history and (
-                s.get("sources", {}).get(source) != version or s.flow.round_room() == 0
+                s.get("sources", {}).get(source) != version
+                or (not inbox and s.flow.round_room() == 0)
             ):
                 return
+            if inbox and (s.flow.mode not in ("inventory", "running") or self.flood_delay()):
+                return
+            if inbox:
+                self.inbox_polled_at = int(time.time())
             if not batch:
                 if history:
                     s.complete_history(source, version)
@@ -629,7 +654,7 @@ class Reader:
             try:
                 accepted = False
                 if iterator is None:
-                    await self.collect(source, True)
+                    await self.collect(source, source != self.s.inbox_source)
                 else:
                     accepted = await anext(iterator, False)
                 if self.s.get("issue:" + source):
@@ -644,10 +669,45 @@ class Reader:
             self.s.put("issue:" + source, issue)
         return False
 
+    async def poll_inbox(self):
+        """Read one page independently of the review window and normal channel backoff."""
+        s = self.s
+        source = s.inbox_source
+        version = s.get("sources", {}).get(source)
+        if (version is None or self.flood_delay()
+                or s.flow.mode not in ("inventory", "running")):
+            return
+        key = (source, version)
+        if self.source_polls.get(key, (0, 0))[0] > monotonic():
+            return
+        self.source_polls[key] = (monotonic() + 25, 0)
+        await self._advance(source)
+
+    async def watch_inbox(self):
+        """A large history scan or a slow download must not delay fresh forwards."""
+        while True:
+            if self.ready and self.catalog_task is None and self.client.is_connected():
+                try:
+                    await self.poll_inbox()
+                except FloodWaitError as exc:
+                    self.note_flood(exc)
+                except (UnauthorizedError, AuthKeyError):
+                    self.ready = False
+                    raise
+                except Exception as exc:  # noqa: BLE001 - isolate a single failed source
+                    logger.error("Telegram inbox poll error=%s", type(exc).__name__)
+                    with self.s.db:
+                        self.s.put("issue:" + self.s.inbox_source, type(exc).__name__)
+            await asyncio.sleep(5)
+
     async def collect_sources(self):
         """One external post per source per turn, resuming after the last commit."""
         s = self.s
+        if self.inbox_task is None:
+            await self.poll_inbox()
         for source in s.get("training", {}):
+            if source == s.inbox_source:
+                continue
             if self.flood_delay() or s.flow.mode not in ("inventory", "running"):
                 return
             await self._advance(source)
@@ -666,7 +726,7 @@ class Reader:
         now = monotonic()
         sources = sorted(
             src for src, version in versions.items()
-            if self.source_polls.get((src, version), (0, 0))[0] <= now
+            if src != s.inbox_source and self.source_polls.get((src, version), (0, 0))[0] <= now
         )
         offset = bisect_right(sources, s.get("last_collected_source", ""))
         queue = deque(
@@ -687,9 +747,11 @@ class Reader:
                 budget -= 1
             queue.append((source, iterator))
 
-    def inventory(self, part):
+    def inventory(self, part, *, inbox=False):
         if len(part) > 10:
             raise MediaSkipped("Album too large")
+        if inbox and not all(inbox_media(m) for m in part):
+            raise MediaSkipped("Unsupported inbox media")
         if not all(kind(m) for m in part):
             raise MediaSkipped("Unsupported album item")
         files = [web_document(m) or m.file for m in part]
@@ -697,13 +759,11 @@ class Reader:
             (f.size or 0) > self.cfg["max_bytes"] for f in files
         ):
             raise MediaSkipped("Configured legacy limit")
-        caption = next((m for m in part if m.message), part[0])
-        doc = {
-            "stamp": int(part[0].date.timestamp()),
-            "caption": caption.message or "",
-            "entities": entities(caption),
-        }
-        signature = fingerprint(part)
+        doc = {"stamp": int(part[0].date.timestamp()), "caption": "", "entities": []}
+        if not inbox:
+            caption = next((m for m in part if m.message), part[0])
+            doc.update(caption=caption.message or "", entities=entities(caption))
+        signature = fingerprint(part, inbox=True) if inbox else fingerprint(part)
         items = [
             {
                 "kind": kind(m),
@@ -714,6 +774,7 @@ class Reader:
                 "rgb": reactions.color(m),
                 "bytes": f.size or 0,
                 "mime": f.mime_type or "application/octet-stream",
+                **({"inbox": True} if inbox else {}),
             }
             for i, (m, f) in enumerate(zip(part, files, strict=True))
         ]
@@ -721,6 +782,9 @@ class Reader:
 
     async def ingest(self, source, part, history, version=None):
         s = self.s
+        inbox = source == s.inbox_source
+        if inbox and history:
+            return
         if len(part) == 1 and not kind(part[0]):
             return
         if history and s.get("training", {}).get(source) != version:
@@ -729,7 +793,7 @@ class Reader:
             version = s.get("sources", {}).get(source)
             if version is None:
                 return
-        doc, items = self.inventory(part)
+        doc, items = self.inventory(part, inbox=inbox)
         generation = s.get("source_starts", {}).get(source, {}).get("generation")
         prefix = f"history:{version}:" if history else (f"new:{generation}:" if generation else "")
         post = prefix + f"{source}:{part[0].id}"
@@ -737,14 +801,16 @@ class Reader:
             accepted = s.flow.register(post, source, version, history, doc, items)
             if accepted and not history:
                 s.put("cursor:" + source, part[-1].id)
-                s.put("last_collected_source", source)
+                if not inbox:
+                    s.put("last_collected_source", source)
         return accepted
 
     def refresh_inventory(self, r, part):
         """Refresh an unassembled post atomically, then let the planner budget it again."""
         flow = self.s.flow
+        inbox = r["source"] == self.s.inbox_source
         try:
-            doc, items = self.inventory(part)
+            doc, items = self.inventory(part, inbox=inbox)
         except MediaSkipped as exc:
             if str(exc) == "Configured legacy limit":
                 raise FetchError("Обновлённый файл превышает лимит конфигурации") from exc
@@ -771,6 +837,9 @@ class Reader:
             return False
         if self.s.db.execute("SELECT 1 FROM posts WHERE id=?", (r["post"],)).fetchone():
             raise FetchError("Исходная публикация изменилась после обработки")
+        if inbox and (issue := flow.inbox_issue(items)):
+            flow.reject_inbox(r["post"], issue)
+            return True
         for old, data, item in zip(rows, docs, items, strict=True):
             prior = data["item"]
             if (old["key"] or old["hold"]) and (
@@ -821,7 +890,7 @@ class Reader:
                 if verified_at is None and self.flood_delay():
                     raise BufferError("Paused")
             check_origin(part, item["origin"])
-            if fingerprint(part) != item["fingerprint"]:
+            if not self.matches(part, item):
                 raise FetchError("Исходная публикация изменилась после обработки")
             m = part[item["pos"] - 1]
             tmp = self.s.media / "incoming.part"
@@ -911,6 +980,9 @@ class Reader:
             except (RPCError, OSError, ValueError, IndexError) as exc:
                 if flow.current(r):
                     flow.failed(r, fetch_reason(exc, phase))
+                    if r["source"] == self.s.inbox_source:
+                        # The batch is a snapshot. Do not download later slots after a failure.
+                        replanned.add(r["post"])
 
     async def album_thumbs(self, post, positions):
         """Only small Telegram thumbnails for videos and expired photo previews."""
@@ -922,7 +994,7 @@ class Reader:
                 first = post["items"][0]
                 part = await self.client.get_messages(int(post["source"]), ids=first["origin"])
                 if (not all(part) or any(getattr(m, "noforwards", False) for m in part)
-                        or fingerprint(part) != first["fingerprint"]):
+                        or not self.matches(part, first)):
                     return {}
                 for position in positions:
                     m = part[position - 1]
@@ -943,6 +1015,14 @@ class Reader:
             pass  # Original album link remains available.
         return result
 
+    @staticmethod
+    def matches(part, item):
+        if item.get("inbox"):
+            if not all(inbox_media(m) for m in part):
+                return False
+            return fingerprint(part, inbox=True) == item["fingerprint"]
+        return fingerprint(part) == item["fingerprint"]
+
     async def verify(self, post):
         source = int(post["source"])
         first = post["items"][0]
@@ -951,7 +1031,7 @@ class Reader:
             return False
         part = await self.client.get_messages(source, ids=first["origin"])
         if (not part or not all(m and not getattr(m, "noforwards", False) for m in part)
-                or fingerprint(part) != first["fingerprint"]):
+                or not self.matches(part, first)):
             return False
         return part
 
@@ -961,6 +1041,8 @@ class Reader:
             while True:
                 stage = "connect"
                 try:
+                    if self.inbox_task is not None and self.inbox_task.done():
+                        self.inbox_task.result()
                     if delay := self.flood_delay():
                         await asyncio.sleep(delay)
                         continue
@@ -979,6 +1061,8 @@ class Reader:
                                 self.catalog_task = None
                     if not self.ready or self.flood_delay():
                         continue
+                    if self.inbox_task is None and self.s.inbox_source:
+                        self.inbox_task = asyncio.create_task(self.watch_inbox())
                     stage = "cleanup"
                     self.s.flow.clean()
                     if self.s.flow.mode in ("inventory", "running"):
@@ -1032,6 +1116,10 @@ class Reader:
                 await asyncio.sleep(10)
         finally:
             self.ready = False
+            if self.inbox_task is not None:
+                self.inbox_task.cancel()
+                await asyncio.gather(self.inbox_task, return_exceptions=True)
+                self.inbox_task = None
             await self.cancel_catalog()
             await self.client.disconnect()
 
@@ -1691,10 +1779,10 @@ class Publisher:
         if recovery:
             return recovery
         # Budget a whole group, including its control message, before claiming it.
-        queued = self.s.db.execute("""SELECT json_array_length(o.items)
+        queued = self.s.db.execute(f"""SELECT json_array_length(o.items)
             FROM offers o JOIN posts p ON p.id=o.post
-            WHERE o.state='queued' AND p.invalid=0 AND p.history=0
-            ORDER BY p.stamp,p.id,o.rowid LIMIT 1""").fetchone()
+            WHERE {publishing.queued_filter(self.s)} AND p.invalid=0 AND p.history=0
+            ORDER BY {publishing.QUEUED_ORDER} LIMIT 1""").fetchone()
         if queued and self.pace.can_start_refill(queued[0] + 1):
             return self.s.claim()
         return None
